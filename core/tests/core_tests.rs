@@ -1,0 +1,366 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use slate_core::{
+    compute_stats, crc32c, find_all, highlight_markdown_line, next_grapheme, next_word,
+    prev_grapheme, prev_word, replace_all, word_range_at, ByteStore, CoalesceKind, HistoryTree,
+    Json, LineEnding, LogOp, MiniRegex, SafetyLog, SearchOptions, SpanKind, TextEngine,
+};
+
+struct VecStore(Vec<u8>);
+impl ByteStore for VecStore {
+    fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+fn temp_file(name: &str) -> PathBuf {
+    let ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!("slate-test-{name}-{ns}.slog"))
+}
+
+#[test]
+fn unicode_and_grapheme_safety() {
+    let sample = "Hi 👨‍👩‍👧‍👦 नमस्ते श्री 🇮🇳 مرحبا 日本語 1️⃣ end";
+    let mut eng = TextEngine::from_text(sample);
+
+    // Every single byte offset (including mid-codepoint!) must never panic.
+    for b in 0..=sample.len() {
+        let snapped = eng.snap_byte(b);
+        assert!(sample.is_char_boundary(snapped));
+    }
+    let mut test_eng = eng.clone();
+    test_eng.insert(7, "!"); // mid-emoji byte offset snaps safely
+    assert!(std::str::from_utf8(test_eng.to_string_full().as_bytes()).is_ok());
+
+    // Grapheme stepping treats ZWJ family emoji and flag pair as single clusters.
+    let fam_start = sample.find("👨‍👩‍👧‍👦").unwrap();
+    let fam_end = next_grapheme(sample, fam_start);
+    assert_eq!(&sample[fam_start..fam_end], "👨‍👩‍👧‍👦");
+    assert_eq!(prev_grapheme(sample, fam_end), fam_start);
+
+    let flag_start = sample.find("🇮🇳").unwrap();
+    let flag_end = next_grapheme(sample, flag_start);
+    assert_eq!(&sample[flag_start..flag_end], "🇮🇳");
+    assert_eq!(prev_grapheme(sample, flag_end), flag_start);
+
+    // Devanagari syllable/virama conjunct grouping.
+    let dev_start = sample.find("श्री").unwrap();
+    let dev_end = next_grapheme(sample, dev_start);
+    assert_eq!(&sample[dev_start..dev_end], "श्री");
+    assert_eq!(prev_grapheme(sample, dev_end), dev_start);
+
+    // UTF-16 round-trip matches Rust's exact encode_utf16 across emojis/CJK/Hindi.
+    let expected_u16 = sample.encode_utf16().count();
+    assert_eq!(eng.len_utf16(), expected_u16);
+    for (byte_idx, _) in sample.char_indices() {
+        let u16_idx = sample[..byte_idx].encode_utf16().count();
+        assert_eq!(eng.byte_to_utf16(byte_idx), u16_idx);
+        assert_eq!(eng.utf16_to_byte(u16_idx), byte_idx);
+    }
+
+    // Word jumps & double-click ranges.
+    let w = "alpha beta_2   gamma";
+    assert_eq!(next_word(w, 0), 5);
+    assert_eq!(prev_word(w, w.len()), 15);
+    assert_eq!(word_range_at(w, 8), (6, 12));
+
+    eng.replace(0, 2, "Yo");
+    assert!(eng.to_string_full().starts_with("Yo "));
+}
+
+#[test]
+fn crlf_seam_and_simd_stats_exactness() {
+    // Verify associativity across every possible split point including \r | \n.
+    let s = "line1\r\nline2\nline3\rline4\r\n\r\n👨‍👩‍👧‍👦end\r\n".repeat(4);
+    let whole = compute_stats(s.as_bytes());
+    for split in 0..=s.len() {
+        if !s.is_char_boundary(split) {
+            continue;
+        }
+        let a = compute_stats(&s.as_bytes()[..split]);
+        let b = compute_stats(&s.as_bytes()[split..]);
+        assert_eq!(a.combine(b), whole, "mismatch at split {split}");
+    }
+
+    // Exercise split strictly between \r and \n in TextEngine.
+    let mut eng = TextEngine::from_text("first\r");
+    eng.insert(eng.len_bytes(), "\nsecond\r\nthird");
+    assert_eq!(eng.line_count(), 3);
+    assert_eq!(eng.line_text(0), "first");
+    assert_eq!(eng.line_text(1), "second");
+    assert_eq!(eng.line_text(2), "third");
+    assert_eq!(eng.detect_line_ending(), LineEnding::CrLf);
+
+    let (l, c) = eng.byte_to_line_col(eng.line_start_byte(1));
+    assert_eq!((l, c), (1, 0));
+    let (l2, c2) = eng.byte_to_line_col(eng.line_start_byte(2) + 3);
+    assert_eq!((l2, c2), (2, 3));
+}
+
+#[test]
+fn avx2_and_scalar_agree_on_large_mixed_buffer() {
+    let mut buf = String::new();
+    for i in 0..2000 {
+        buf.push_str(&format!("row {i:04} नमस्ते 🚀 alpha\r\n"));
+        if i % 3 == 0 {
+            buf.push_str("bare lf line\n");
+        }
+        if i % 7 == 0 {
+            buf.push_str("bare cr\r");
+        }
+    }
+    let eng = TextEngine::from_text(&buf);
+    assert_eq!(eng.len_utf16(), buf.encode_utf16().count());
+    let expected_lines = count_lines_oracle(&buf);
+    assert_eq!(eng.line_count(), expected_lines);
+    assert_eq!(eng.to_string_full(), buf);
+
+    // Check random line starts match oracle.
+    let mut line_starts = vec![0usize];
+    let bytes = buf.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            line_starts.push(i);
+        } else if bytes[i] == b'\n' {
+            i += 1;
+            line_starts.push(i);
+        } else {
+            i += 1;
+        }
+    }
+    assert_eq!(eng.line_count(), line_starts.len());
+    for idx in (0..line_starts.len()).step_by(37) {
+        assert_eq!(eng.line_start_byte(idx), line_starts[idx], "line {idx}");
+    }
+}
+
+fn count_lines_oracle(s: &str) -> usize {
+    let b = s.as_bytes();
+    let mut lines = 1;
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\r' {
+            lines += 1;
+            i += if i + 1 < b.len() && b[i + 1] == b'\n' {
+                2
+            } else {
+                1
+            };
+        } else if b[i] == b'\n' {
+            lines += 1;
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    lines
+}
+
+#[test]
+fn random_edits_match_string_oracle() {
+    let mut eng = TextEngine::new();
+    let mut oracle = String::new();
+    let mut seed: u64 = 0xDEAD_BEEF_CAFE_BABE;
+    let mut next_rand = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let snippets = ["a", "hello ", "\n", "\r\n", "🚀", "नि", "中", "foo\nbar\nbaz"];
+
+    for _ in 0..2000 {
+        let op = next_rand() % 3;
+        if op < 2 || oracle.is_empty() {
+            let pos = eng.snap_byte((next_rand() as usize) % (oracle.len() + 1));
+            let s = snippets[(next_rand() as usize) % snippets.len()];
+            let actual = eng.insert(pos, s);
+            oracle.insert_str(actual, s);
+        } else {
+            let a = eng.snap_byte((next_rand() as usize) % (oracle.len() + 1));
+            let b = eng.snap_byte((next_rand() as usize) % (oracle.len() + 1));
+            let (s, e) = (a.min(b), a.max(b));
+            eng.delete_range(s, e);
+            oracle.replace_range(s..e, "");
+        }
+    }
+    assert_eq!(eng.to_string_full(), oracle);
+    assert_eq!(eng.len_bytes(), oracle.len());
+    assert_eq!(eng.len_utf16(), oracle.encode_utf16().count());
+    assert_eq!(eng.line_count(), count_lines_oracle(&oracle));
+}
+
+#[test]
+fn lazy_tail_indexing_matches_full() {
+    let mut data = Vec::new();
+    for i in 0..5000 {
+        data.extend_from_slice(format!("line {i}: hello 🌍\n").as_bytes());
+    }
+    let full = TextEngine::from_bytes(data.clone());
+    let mut lazy = TextEngine::from_store_lazy(Arc::new(VecStore(data)), 1024);
+    assert!(!lazy.is_fully_indexed());
+    assert!(lazy.len_bytes() >= 1024);
+
+    while let Some((block, start, total)) = lazy.lazy_tail_cursor() {
+        let end = (start + 4096).min(total);
+        let (chunks, new_end) = TextEngine::index_block_slice(&block, start, end);
+        assert!(lazy.attach_indexed_tail(chunks, new_end));
+    }
+    assert!(lazy.is_fully_indexed());
+    assert_eq!(lazy.len_bytes(), full.len_bytes());
+    assert_eq!(lazy.len_utf16(), full.len_utf16());
+    assert_eq!(lazy.line_count(), full.line_count());
+    assert_eq!(lazy.to_string_full(), full.to_string_full());
+}
+
+#[test]
+fn branching_history_preserves_alternate_timelines() {
+    let mut eng = TextEngine::from_text("base");
+    let mut hist = HistoryTree::new(eng.clone(), eng.len_bytes());
+    assert!(!hist.is_dirty());
+
+    eng.insert(4, " one");
+    let branch_a = hist.record(eng.clone(), 8, 8, "Branch A", CoalesceKind::None);
+    assert!(hist.is_dirty());
+
+    // Undo back to root and create a second branch without losing Branch A!
+    let back = hist.undo().unwrap();
+    eng = back.snapshot.clone();
+    assert_eq!(eng.to_string_full(), "base");
+    assert!(!hist.is_dirty());
+
+    eng.insert(4, " two");
+    let branch_b = hist.record(eng.clone(), 8, 8, "Branch B", CoalesceKind::None);
+    assert_ne!(branch_a, branch_b);
+    assert_eq!(hist.node_count(), 3);
+
+    // Jump directly back to Branch A!
+    let a = hist.jump_to(branch_a).unwrap();
+    assert_eq!(a.snapshot.to_string_full(), "base one");
+
+    hist.mark_saved();
+    assert!(!hist.is_dirty());
+
+    let b = hist.jump_to(branch_b).unwrap();
+    assert_eq!(b.snapshot.to_string_full(), "base two");
+    assert!(hist.is_dirty());
+}
+
+#[test]
+fn safety_log_recovers_after_simulated_crash_and_torn_tail() {
+    let path = temp_file("recovery");
+    let initial = TextEngine::from_text("Hello ");
+    let mut log = SafetyLog::rewrite_snapshot(&path, Some(r"C:\notes\a.md"), &initial).unwrap();
+    log.append(&LogOp::Insert {
+        byte_offset: 6,
+        data: b"World \xf0\x9f\x9a\x80!".to_vec(),
+    })
+    .unwrap();
+    log.append(&LogOp::Delete {
+        byte_offset: 0,
+        byte_len: 1,
+    })
+    .unwrap();
+    log.append(&LogOp::Insert {
+        byte_offset: 0,
+        data: b"h".to_vec(),
+    })
+    .unwrap();
+    log.sync().unwrap();
+    drop(log);
+
+    // Simulate power loss with a half-written trailing record!
+    let mut raw = std::fs::read(&path).unwrap();
+    raw.extend_from_slice(&[0x43, 0x52, 0x4C, 0x53, 9, 9, 9, 9, 9, 9]);
+    std::fs::write(&path, &raw).unwrap();
+
+    let rec = SafetyLog::replay(&path).unwrap();
+    assert_eq!(rec.file_path.as_deref(), Some(r"C:\notes\a.md"));
+    assert_eq!(rec.text.to_string_full(), "hello World 🚀!");
+    assert!(rec.skipped_corrupt_tail);
+    assert!(rec.dirty_after_save);
+
+    SafetyLog::clear(&path);
+    assert!(!path.exists());
+
+    // Sanity check CRC32C against standard test vector "123456789" -> 0xE3069283.
+    assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+}
+
+#[test]
+fn text_finder_literal_regex_and_redos_safety() {
+    // Force multiple chunks to verify cross-boundary literal matching.
+    let mut big = "x".repeat(65_530);
+    big.push_str("FINDME here\nनमस्ते world\nfoo123 bar45\n");
+    let mut eng = TextEngine::from_text(&big);
+
+    let hits = find_all(&eng, "findme", SearchOptions::default()).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(eng.slice_to_string(hits[0].start, hits[0].end), "FINDME");
+
+    let uni_hits = find_all(&eng, "नमस्ते", SearchOptions::default()).unwrap();
+    assert_eq!(uni_hits.len(), 1);
+
+    let re_hits = find_all(
+        &eng,
+        r"[a-z]+\d{2,3}",
+        SearchOptions {
+            regex: true,
+            case_sensitive: false,
+            max_results: 100,
+        },
+    )
+    .unwrap();
+    assert_eq!(re_hits.len(), 2);
+
+    let replaced = replace_all(
+        &mut eng,
+        r"foo\d+",
+        "FOO_X",
+        SearchOptions {
+            regex: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(replaced, 1);
+    assert!(eng.to_string_full().contains("FOO_X bar45"));
+
+    // Pathological ReDoS pattern finishes instantaneously with Thompson NFA.
+    let re = MiniRegex::compile("(a+)+b", true).unwrap();
+    let t0 = Instant::now();
+    let trap = "a".repeat(35);
+    assert!(re.find_in_line(&trap, 0).is_none());
+    assert!(t0.elapsed().as_millis() < 50);
+}
+
+#[test]
+fn markdown_hints_and_json_roundtrip() {
+    let spans = highlight_markdown_line("\u{00A0}# Heading", false);
+    assert!(spans.iter().any(|s| s.kind == SpanKind::Marker && s.utf16_start == 1));
+    assert!(spans.iter().any(|s| s.kind == SpanKind::Heading));
+
+    let inline = highlight_markdown_line("Use `code` and **bold** and [ok](https://x)", false);
+    assert!(inline.iter().any(|s| s.kind == SpanKind::Code));
+    assert!(inline.iter().any(|s| s.kind == SpanKind::Bold));
+    assert!(inline.iter().any(|s| s.kind == SpanKind::Link));
+
+    let mut obj = Json::obj();
+    obj.insert("text".into(), Json::Str("a\n\"b\"\\c 🚀".into()));
+    obj.insert("n".into(), Json::Int(42));
+    obj.insert("ok".into(), Json::Bool(true));
+    let encoded = Json::Obj(obj.clone()).to_json_string();
+    let parsed = Json::parse(&encoded).unwrap();
+    assert_eq!(parsed, Json::Obj(obj));
+}

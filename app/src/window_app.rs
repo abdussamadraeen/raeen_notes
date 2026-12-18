@@ -1,0 +1,2888 @@
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Instant;
+
+use slate_core::{
+    find_all, next_grapheme, next_word, prev_grapheme, prev_word, word_range_at, CoalesceKind,
+    HistoryTree, Json, LineEnding, SafetyLog, SearchOptions, TextEngine,
+};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{
+    HGLOBAL, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Dwm::{
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, EndPaint, InvalidateRect, ScreenToClient, HBRUSH, PAINTSTRUCT,
+};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
+    OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
+use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::HiDpi::{
+    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Input::Ime::{
+    ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow,
+    COMPOSITIONFORM, GCS_COMPSTR, GCS_RESULTSTR,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F3, VK_F5,
+    VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
+};
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
+    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement, IsZoomed, KillTimer,
+    LoadCursorW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage,
+    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT,
+    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, IDC_ARROW, IDC_IBEAM, IDNO, IDYES, MB_ICONQUESTION, MB_YESNOCANCEL,
+    MSG, NCCALCSIZE_PARAMS, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SM_CXPADDEDBORDER,
+    SM_CXSIZEFRAME, SM_CYSIZEFRAME, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, WINDOWPLACEMENT, WM_CHAR,
+    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_IME_COMPOSITION,
+    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_PAINT,
+    WM_SETFOCUS, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_ACCEPTFILES,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_THICKFRAME,
+};
+
+use crate::editor_state::{
+    filter_palette, CaptionBtn, HitRegion, OverlayKind, StatusAction, TabDoc, UiSnapshot,
+};
+use crate::file_reader::{file_stamp, load_file, save_atomic};
+use crate::live_bridge::{start_server, IpcRequest, WM_APP_INDEX_CHUNK, WM_APP_IPC};
+use crate::screen_painter::ScreenPainter;
+use crate::storage_dir::{AppPaths, AppSettings, SessionState, SessionTab};
+use crate::theme::ThemeKind;
+
+const TIMER_CARET: usize = 1;
+const TIMER_ANIM: usize = 2;
+const TIMER_WATCH: usize = 3;
+const TIMER_WAL: usize = 4;
+
+const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+const CFS_POINT: u32 = 0x0002;
+const CF_UNICODETEXT_U32: u32 = 13;
+
+struct IndexDoneMsg {
+    doc_id: String,
+    chunks: Vec<slate_core::TextChunk>,
+    new_end: usize,
+}
+
+struct WindowState {
+    hwnd: HWND,
+    paths: AppPaths,
+    settings: AppSettings,
+    painter: ScreenPainter,
+    tabs: Vec<TabDoc>,
+    ui: UiSnapshot,
+    untitled_seq: u64,
+    dragging_sel: bool,
+    dragging_scroll_offset: f32,
+    tracking_mouse: bool,
+    last_click_time: Instant,
+    click_count: u8,
+    last_click_pos: (f32, f32),
+    toast_started: Option<Instant>,
+    anim_running: bool,
+    wal_timer_armed: bool,
+    ipc_rx: mpsc::Receiver<IpcRequest>,
+    index_rx: mpsc::Receiver<IndexDoneMsg>,
+    index_tx: mpsc::Sender<IndexDoneMsg>,
+    index_in_flight: bool,
+    width_px: u32,
+    height_px: u32,
+    theme_kind: ThemeKind,
+}
+
+pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
+    let paths = AppPaths::resolve();
+    let settings = AppSettings::load(&paths.settings_file);
+    let theme_kind = ThemeKind::from_name(&settings.theme);
+
+    let hinst: HMODULE = unsafe { GetModuleHandleW(None) }.map_err(|e| format!("{e}"))?;
+    let class_name = w!("SlateWindowClass");
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+        lpfnWndProc: Some(wnd_proc),
+        hInstance: hinst.into(),
+        hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
+        hbrBackground: HBRUSH(std::ptr::null_mut()),
+        lpszClassName: class_name,
+        ..Default::default()
+    };
+    unsafe {
+        RegisterClassExW(&wc);
+    }
+
+    let x = settings.win_x.unwrap_or(140);
+    let y = settings.win_y.unwrap_or(90);
+    let style = WS_OVERLAPPEDWINDOW | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_ACCEPTFILES,
+            class_name,
+            w!("Slate"),
+            style,
+            x,
+            y,
+            settings.win_width,
+            settings.win_height,
+            None,
+            None,
+            Some(hinst.into()),
+            None,
+        )
+    }
+    .map_err(|e| format!("create window failed: {e}"))?;
+
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
+    let has_mica = apply_dwm_style(hwnd, theme_kind);
+    let painter = ScreenPainter::new(hwnd, dpi, theme_kind, settings.font_size)
+        .map_err(|e| format!("Direct2D init failed: {e}"))?;
+
+    let (ipc_tx, ipc_rx) = mpsc::channel();
+    let (index_tx, index_rx) = mpsc::channel();
+
+    let mut rect = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut rect);
+    }
+    let width_px = (rect.right - rect.left).max(1) as u32;
+    let height_px = (rect.bottom - rect.top).max(1) as u32;
+    let scale = dpi / 96.0;
+
+    let ui = UiSnapshot {
+        width: width_px as f32 / scale,
+        height: height_px as f32 / scale,
+        has_mica,
+        focused: true,
+        caret_visible: true,
+        ime_composition: String::new(),
+        word_wrap: settings.word_wrap,
+        line_numbers: settings.line_numbers,
+        markdown_tint: settings.markdown_tint,
+        font_size: settings.font_size,
+        active_tab: 0,
+        hover_tab: None,
+        hover_tab_close: None,
+        hover_new_tab: false,
+        hover_caption: None,
+        hover_scroll: false,
+        dragging_scroll: false,
+        hover_status: None,
+        overlay: OverlayKind::None,
+        overlay_input: String::new(),
+        palette_selected: 0,
+        history_open: false,
+        history_scroll: 0.0,
+        history_hover: None,
+        find: Default::default(),
+        toast: None,
+    };
+
+    let mut state = Box::new(WindowState {
+        hwnd,
+        paths,
+        settings,
+        painter,
+        tabs: Vec::new(),
+        ui,
+        untitled_seq: 1,
+        dragging_sel: false,
+        dragging_scroll_offset: 0.0,
+        tracking_mouse: false,
+        last_click_time: Instant::now(),
+        click_count: 0,
+        last_click_pos: (0.0, 0.0),
+        toast_started: None,
+        anim_running: false,
+        wal_timer_armed: false,
+        ipc_rx,
+        index_rx,
+        index_tx,
+        index_in_flight: false,
+        width_px,
+        height_px,
+        theme_kind,
+    });
+
+    state.restore_session();
+    for path in initial_files {
+        state.open_path(&path, true, None);
+    }
+    if state.tabs.is_empty() {
+        let id = AppPaths::new_untitled_id(state.untitled_seq);
+        state.untitled_seq += 1;
+        state.tabs.push(TabDoc::new_empty(id, "Untitled".to_owned()));
+    }
+
+    let maximized = state.settings.maximized;
+    let raw_ptr = Box::into_raw(state);
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_ptr as isize);
+        DragAcceptFiles(hwnd, true);
+        let _ = ShowWindow(hwnd, if maximized { SW_MAXIMIZE } else { SW_SHOW });
+        let _ = SetForegroundWindow(hwnd);
+        SetTimer(Some(hwnd), TIMER_CARET, 530, None);
+        SetTimer(Some(hwnd), TIMER_WATCH, 2000, None);
+    }
+
+    start_server(hwnd.0 as isize, ipc_tx);
+
+    unsafe {
+        let st = &mut *raw_ptr;
+        st.kick_lazy_indexer_if_needed();
+        st.request_redraw();
+    }
+
+    let mut msg = MSG::default();
+    unsafe {
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        // Cleanly drop WindowState after WM_DESTROY.
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState;
+        if !ptr.is_null() {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(Box::from_raw(ptr));
+        }
+    }
+    let _ = GetCurrentThreadId;
+    Ok(())
+}
+
+fn apply_dwm_style(hwnd: HWND, theme: ThemeKind) -> bool {
+    let dark: i32 = if theme.is_dark() { 1 } else { 0 };
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const i32 as *const c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+        // DWMWCP_ROUND = 2
+        let round: i32 = 2;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &round as *const i32 as *const c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+        // Full-frame extension lets Mica show behind the top tab strip.
+        let margins = MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        // DWMSBT_MAINWINDOW = 2 (Mica). Succeeds on Windows 11 22H2+.
+        let backdrop: i32 = if theme == ThemeKind::Oled { 1 } else { 2 };
+        let res = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &backdrop as *const i32 as *const c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+        res.is_ok() && theme != ThemeKind::Oled
+    }
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
+    if ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    let st = unsafe { &mut *ptr };
+
+    match msg {
+        WM_NCCALCSIZE => {
+            if wparam.0 != 0 {
+                if unsafe { IsZoomed(hwnd) }.as_bool() {
+                    let params = unsafe { &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS) };
+                    let pad = unsafe { GetSystemMetrics(SM_CXPADDEDBORDER) };
+                    let fx = unsafe { GetSystemMetrics(SM_CXSIZEFRAME) } + pad;
+                    let fy = unsafe { GetSystemMetrics(SM_CYSIZEFRAME) } + pad;
+                    params.rgrc[0].left += fx;
+                    params.rgrc[0].top += fy;
+                    params.rgrc[0].right -= fx;
+                    params.rgrc[0].bottom -= fy;
+                }
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_NCHITTEST => {
+            let x_scr = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y_scr = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut pt = POINT { x: x_scr, y: y_scr };
+            unsafe {
+                let _ = ScreenToClient(hwnd, &mut pt);
+            }
+            let (xd, yd) = st.painter.px_to_dip(pt.x, pt.y);
+            let maximized = unsafe { IsZoomed(hwnd) }.as_bool();
+            if !maximized {
+                let b = 6.0;
+                let w = st.ui.width;
+                let h = st.ui.height;
+                let left = xd < b;
+                let right = xd >= w - b;
+                let top = yd < b;
+                let bottom = yd >= h - b;
+                if top && left {
+                    return LRESULT(HTTOPLEFT as isize);
+                }
+                if top && right {
+                    return LRESULT(HTTOPRIGHT as isize);
+                }
+                if bottom && left {
+                    return LRESULT(HTBOTTOMLEFT as isize);
+                }
+                if bottom && right {
+                    return LRESULT(HTBOTTOMRIGHT as isize);
+                }
+                if left {
+                    return LRESULT(HTLEFT as isize);
+                }
+                if right {
+                    return LRESULT(HTRIGHT as isize);
+                }
+                if top {
+                    return LRESULT(HTTOP as isize);
+                }
+                if bottom {
+                    return LRESULT(HTBOTTOM as isize);
+                }
+            }
+            let hit = st.painter.hit_test_chrome(xd, yd, st.ui.width, st.ui.height, &st.tabs, &st.ui);
+            match hit {
+                HitRegion::DragBar => LRESULT(HTCAPTION as isize),
+                // Returning HTMAXBUTTON unlocks native Windows 11 Snap Layouts flyout!
+                HitRegion::Caption(CaptionBtn::Maximize) => {
+                    if st.ui.hover_caption != Some(CaptionBtn::Maximize) {
+                        st.ui.hover_caption = Some(CaptionBtn::Maximize);
+                        st.request_redraw();
+                    }
+                    LRESULT(HTMAXBUTTON as isize)
+                }
+                _ => LRESULT(HTCLIENT as isize),
+            }
+        }
+        WM_NCLBUTTONDOWN => {
+            if wparam.0 as u32 == HTMAXBUTTON {
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_NCLBUTTONUP => {
+            if wparam.0 as u32 == HTMAXBUTTON {
+                st.toggle_maximize();
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_NCMOUSELEAVE => {
+            if st.ui.hover_caption == Some(CaptionBtn::Maximize) {
+                st.ui.hover_caption = None;
+                st.request_redraw();
+            }
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_SIZE => {
+            let w = (lparam.0 & 0xFFFF) as u32;
+            let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
+            if w > 0 && h > 0 {
+                st.width_px = w;
+                st.height_px = h;
+                let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
+                let scale = dpi / 96.0;
+                st.ui.width = w as f32 / scale;
+                st.ui.height = h as f32 / scale;
+                st.painter.is_maximized = unsafe { IsZoomed(hwnd) }.as_bool();
+                st.painter.resize(w, h);
+                st.request_redraw();
+            }
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as f32;
+            st.painter.set_dpi(new_dpi);
+            let scale = new_dpi / 96.0;
+            st.ui.width = st.width_px as f32 / scale;
+            st.ui.height = st.height_px as f32 / scale;
+            st.request_redraw();
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            unsafe {
+                let _ = BeginPaint(hwnd, &mut ps);
+            }
+            st.painter.is_maximized = unsafe { IsZoomed(hwnd) }.as_bool();
+            st.painter.render(st.width_px, st.height_px, &st.tabs, &st.ui);
+            unsafe {
+                let _ = EndPaint(hwnd, &ps);
+            }
+            LRESULT(0)
+        }
+        WM_SETFOCUS => {
+            st.ui.focused = true;
+            st.ui.caret_visible = true;
+            unsafe {
+                SetTimer(Some(hwnd), TIMER_CARET, 530, None);
+            }
+            st.check_active_disk_change();
+            st.request_redraw();
+            LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            st.ui.focused = false;
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_CARET);
+            }
+            st.request_redraw();
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            match wparam.0 {
+                TIMER_CARET => {
+                    if st.ui.focused && st.ui.overlay == OverlayKind::None {
+                        st.ui.caret_visible = !st.ui.caret_visible;
+                        st.request_redraw();
+                    }
+                }
+                TIMER_ANIM => st.step_animation(),
+                TIMER_WATCH => {
+                    if st.ui.focused {
+                        st.check_active_disk_change();
+                    }
+                }
+                TIMER_WAL => {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), TIMER_WAL);
+                    }
+                    st.wal_timer_armed = false;
+                    st.flush_recovery_logs();
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_APP_IPC => {
+            st.drain_ipc();
+            LRESULT(0)
+        }
+        WM_APP_INDEX_CHUNK => {
+            st.drain_index_chunks();
+            LRESULT(0)
+        }
+        WM_DROPFILES => {
+            let hdrop = HDROP(wparam.0 as *mut _);
+            let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
+            for i in 0..count {
+                let len = unsafe { DragQueryFileW(hdrop, i, None) };
+                if len > 0 {
+                    let mut buf = vec![0u16; (len + 1) as usize];
+                    unsafe {
+                        DragQueryFileW(hdrop, i, Some(&mut buf));
+                    }
+                    let path_str = String::from_utf16_lossy(&buf[..len as usize]);
+                    st.open_path(Path::new(&path_str), true, None);
+                }
+            }
+            unsafe {
+                DragFinish(hdrop);
+            }
+            st.request_redraw();
+            LRESULT(0)
+        }
+        WM_IME_STARTCOMPOSITION => {
+            st.update_ime_window();
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_IME_COMPOSITION => {
+            let flags = lparam.0 as u32;
+            let himc = unsafe { ImmGetContext(hwnd) };
+            if !himc.0.is_null() {
+                if (flags & GCS_COMPSTR.0) != 0 {
+                    let bytes = unsafe { ImmGetCompositionStringW(himc, GCS_COMPSTR, None, 0) };
+                    if bytes > 0 {
+                        let mut buf = vec![0u16; (bytes as usize) / 2];
+                        unsafe {
+                            ImmGetCompositionStringW(
+                                himc,
+                                GCS_COMPSTR,
+                                Some(buf.as_mut_ptr() as *mut _),
+                                bytes as u32,
+                            );
+                        }
+                        st.ui.ime_composition = String::from_utf16_lossy(&buf);
+                    } else {
+                        st.ui.ime_composition.clear();
+                    }
+                    st.request_redraw();
+                }
+                if (flags & GCS_RESULTSTR.0) != 0 {
+                    let bytes = unsafe { ImmGetCompositionStringW(himc, GCS_RESULTSTR, None, 0) };
+                    if bytes > 0 {
+                        let mut buf = vec![0u16; (bytes as usize) / 2];
+                        unsafe {
+                            ImmGetCompositionStringW(
+                                himc,
+                                GCS_RESULTSTR,
+                                Some(buf.as_mut_ptr() as *mut _),
+                                bytes as u32,
+                            );
+                        }
+                        let text = String::from_utf16_lossy(&buf);
+                        st.ui.ime_composition.clear();
+                        st.insert_user_text(&text);
+                    }
+                }
+                unsafe {
+                    let _ = ImmReleaseContext(hwnd, himc);
+                }
+            }
+            if (flags & GCS_RESULTSTR.0) != 0 {
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_IME_ENDCOMPOSITION => {
+            st.ui.ime_composition.clear();
+            st.request_redraw();
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_MOUSEMOVE => {
+            if !st.tracking_mouse {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                unsafe {
+                    let _ = TrackMouseEvent(&mut tme);
+                }
+                st.tracking_mouse = true;
+            }
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let (xd, yd) = st.painter.px_to_dip(x, y);
+            st.on_mouse_move(xd, yd);
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE_MSG => {
+            st.tracking_mouse = false;
+            st.ui.hover_tab = None;
+            st.ui.hover_tab_close = None;
+            st.ui.hover_new_tab = false;
+            st.ui.hover_caption = None;
+            st.ui.hover_scroll = false;
+            st.ui.hover_status = None;
+            st.ui.history_hover = None;
+            st.request_redraw();
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let (xd, yd) = st.painter.px_to_dip(x, y);
+            st.on_left_down(xd, yd, shift_down());
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            if st.dragging_sel || st.ui.dragging_scroll {
+                st.dragging_sel = false;
+                st.ui.dragging_scroll = false;
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                st.request_redraw();
+            }
+            LRESULT(0)
+        }
+        WM_MBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let (xd, yd) = st.painter.px_to_dip(x, y);
+            if let HitRegion::Tab(i) | HitRegion::TabClose(i) =
+                st.painter.hit_test_chrome(xd, yd, st.ui.width, st.ui.height, &st.tabs, &st.ui)
+            {
+                st.close_tab(i);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let lines_delta = -(delta / 120.0) * 3.0;
+            if ctrl_down() {
+                if delta > 0.0 {
+                    st.zoom_by(1.0);
+                } else {
+                    st.zoom_by(-1.0);
+                }
+            } else if shift_down() {
+                let tab = &mut st.tabs[st.ui.active_tab];
+                tab.scroll_x = (tab.scroll_x + lines_delta * 24.0).max(0.0);
+                st.request_redraw();
+            } else {
+                let mut pt = POINT {
+                    x: (lparam.0 & 0xFFFF) as i16 as i32,
+                    y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                };
+                unsafe {
+                    let _ = ScreenToClient(hwnd, &mut pt);
+                }
+                let (xd, _) = st.painter.px_to_dip(pt.x, pt.y);
+                if st.ui.history_open && xd >= st.painter.last_metrics.history_x {
+                    let max_h = (st.tabs[st.ui.active_tab].history.node_count() as f32 * 28.0 - 120.0).max(0.0);
+                    st.ui.history_scroll = (st.ui.history_scroll + lines_delta * 28.0).clamp(0.0, max_h);
+                    st.request_redraw();
+                } else {
+                    st.scroll_by(lines_delta as f64);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEHWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            if !st.ui.word_wrap {
+                let tab = &mut st.tabs[st.ui.active_tab];
+                tab.scroll_x = (tab.scroll_x + (delta / 120.0) * 48.0).max(0.0);
+                st.request_redraw();
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let vk = VIRTUAL_KEY(wparam.0 as u16);
+            if st.on_key_down(vk) {
+                LRESULT(0)
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+        WM_CHAR => {
+            let code = wparam.0 as u32;
+            if let Some(ch) = char::from_u32(code) {
+                st.on_char(ch);
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            st.persist_all_before_exit();
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            unsafe {
+                PostQuitMessage(0);
+            }
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+impl WindowState {
+    fn active_tab(&self) -> &TabDoc {
+        &self.tabs[self.ui.active_tab.min(self.tabs.len() - 1)]
+    }
+
+    fn active_tab_mut(&mut self) -> &mut TabDoc {
+        let idx = self.ui.active_tab.min(self.tabs.len() - 1);
+        &mut self.tabs[idx]
+    }
+
+    fn request_redraw(&self) {
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn sync_window_title(&self) {
+        let tab = self.active_tab();
+        let dot = if tab.is_dirty() { "• " } else { "" };
+        let title = format!("{dot}{} — Slate", tab.title);
+        let w = to_wide_str(&title);
+        unsafe {
+            let _ = SetWindowTextW(self.hwnd, PCWSTR(w.as_ptr()));
+        }
+    }
+
+    fn reset_caret_blink(&mut self) {
+        self.ui.caret_visible = true;
+        if self.ui.focused {
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_CARET, 530, None);
+            }
+        }
+    }
+
+    fn show_toast(&mut self, msg: impl Into<String>) {
+        self.ui.toast = Some((msg.into(), 1.0));
+        self.toast_started = Some(Instant::now());
+        self.ensure_anim_timer();
+        self.request_redraw();
+    }
+
+    fn ensure_anim_timer(&mut self) {
+        if !self.anim_running {
+            self.anim_running = true;
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_ANIM, 8, None);
+            }
+        }
+    }
+
+    fn arm_wal_timer(&mut self) {
+        self.active_tab_mut().log_dirty_pending = true;
+        if !self.wal_timer_armed {
+            self.wal_timer_armed = true;
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_WAL, 800, None);
+            }
+        }
+    }
+
+    fn step_animation(&mut self) {
+        let mut keep_going = false;
+
+        // Smooth scroll damping (~120Hz exponential convergence).
+        let tab = self.active_tab_mut();
+        let diff = tab.target_scroll_line - tab.scroll_line;
+        if diff.abs() > 0.004 {
+            tab.scroll_line += diff * 0.28;
+            keep_going = true;
+        } else if diff != 0.0 {
+            tab.scroll_line = tab.target_scroll_line;
+        }
+
+        // Toast fade-out
+        if let Some(started) = self.toast_started {
+            let secs = started.elapsed().as_secs_f32();
+            if secs < 0.95 {
+                keep_going = true;
+            } else if secs < 1.35 {
+                let a = 1.0 - (secs - 0.95) / 0.40;
+                if let Some((_, ref mut alpha)) = self.ui.toast {
+                    *alpha = a.clamp(0.0, 1.0);
+                }
+                keep_going = true;
+            } else {
+                self.ui.toast = None;
+                self.toast_started = None;
+            }
+        }
+
+        if !keep_going {
+            self.anim_running = false;
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_ANIM);
+            }
+        }
+        self.request_redraw();
+    }
+
+    fn scroll_by(&mut self, lines: f64) {
+        let tab = self.active_tab_mut();
+        let max_line = tab.engine.line_count().saturating_sub(1) as f64;
+        tab.target_scroll_line = (tab.target_scroll_line + lines).clamp(0.0, max_line);
+        self.ensure_anim_timer();
+    }
+
+    fn ensure_caret_visible(&mut self) {
+        let vis = self.painter.last_metrics.visible_lines.max(1);
+        let cursor = self.active_tab().cursor;
+        let caret_line = self.active_tab().engine.byte_to_line_col(cursor).0 as f64;
+        let max_line = self.active_tab().engine.line_count().saturating_sub(1) as f64;
+        {
+            let tab = self.active_tab_mut();
+            if caret_line < tab.target_scroll_line {
+                tab.target_scroll_line = caret_line;
+                tab.scroll_line = caret_line;
+            } else if caret_line >= tab.target_scroll_line + (vis.saturating_sub(1)) as f64 {
+                let tgt = (caret_line - (vis.saturating_sub(2)) as f64).clamp(0.0, max_line);
+                tab.target_scroll_line = tgt;
+                tab.scroll_line = tgt;
+            }
+        }
+        if !self.ui.word_wrap {
+            let tab_copy = self.active_tab().clone();
+            let ui_copy = self.ui.clone();
+            let cx = self.painter.caret_visual_x(&tab_copy, cursor, &ui_copy);
+            let avail = (self.painter.last_metrics.text_area_w - 28.0).max(80.0);
+            let tab = self.active_tab_mut();
+            if cx < tab.scroll_x {
+                tab.scroll_x = (cx - 24.0).max(0.0);
+            } else if cx > tab.scroll_x + avail {
+                tab.scroll_x = cx - avail + 24.0;
+            }
+        }
+    }
+
+    fn toggle_maximize(&mut self) {
+        unsafe {
+            if IsZoomed(self.hwnd).as_bool() {
+                let _ = PostMessageW(Some(self.hwnd), WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0));
+            } else {
+                let _ = PostMessageW(Some(self.hwnd), WM_SYSCOMMAND, WPARAM(SC_MAXIMIZE as usize), LPARAM(0));
+            }
+        }
+    }
+
+    fn on_mouse_move(&mut self, x: f32, y: f32) {
+        if self.ui.dragging_scroll {
+            let m = self.painter.last_metrics;
+            let track = (m.editor_h - 8.0 - m.scroll_thumb_h).max(1.0);
+            let frac = ((y - m.editor_top - 4.0 - self.dragging_scroll_offset) / track).clamp(0.0, 1.0);
+            let tab = self.active_tab_mut();
+            let max_l = tab.engine.line_count().saturating_sub(1) as f64;
+            tab.scroll_line = frac as f64 * max_l;
+            tab.target_scroll_line = tab.scroll_line;
+            self.request_redraw();
+            return;
+        }
+        if self.dragging_sel {
+            let tab = self.active_tab().clone();
+            let ui = self.ui.clone();
+            let pos = self.painter.hit_test_editor_dip(x, y, &tab, &ui);
+            let t = self.active_tab_mut();
+            t.cursor = pos;
+            t.preferred_x = None;
+            self.reset_caret_blink();
+            self.request_redraw();
+            return;
+        }
+
+        let hit = self.painter.hit_test_chrome(x, y, self.ui.width, self.ui.height, &self.tabs, &self.ui);
+        let prev = (
+            self.ui.hover_tab,
+            self.ui.hover_tab_close,
+            self.ui.hover_new_tab,
+            self.ui.hover_caption,
+            self.ui.hover_scroll,
+            self.ui.hover_status,
+            self.ui.history_hover,
+        );
+        self.ui.hover_tab = None;
+        self.ui.hover_tab_close = None;
+        self.ui.hover_new_tab = false;
+        self.ui.hover_caption = None;
+        self.ui.hover_scroll = false;
+        self.ui.hover_status = None;
+        self.ui.history_hover = None;
+
+        let cursor_id = match hit {
+            HitRegion::Tab(i) => {
+                self.ui.hover_tab = Some(i);
+                IDC_ARROW
+            }
+            HitRegion::TabClose(i) => {
+                self.ui.hover_tab = Some(i);
+                self.ui.hover_tab_close = Some(i);
+                IDC_ARROW
+            }
+            HitRegion::NewTab => {
+                self.ui.hover_new_tab = true;
+                IDC_ARROW
+            }
+            HitRegion::Caption(b) => {
+                self.ui.hover_caption = Some(b);
+                IDC_ARROW
+            }
+            HitRegion::Scrollbar => {
+                self.ui.hover_scroll = true;
+                IDC_ARROW
+            }
+            HitRegion::Status(act) => {
+                self.ui.hover_status = Some(act);
+                IDC_ARROW
+            }
+            HitRegion::HistoryNode(id) => {
+                self.ui.history_hover = Some(id);
+                IDC_ARROW
+            }
+            HitRegion::Editor => IDC_IBEAM,
+            HitRegion::Gutter => IDC_ARROW,
+            HitRegion::FindQueryInput | HitRegion::FindReplaceInput => IDC_IBEAM,
+            _ => IDC_ARROW,
+        };
+        unsafe {
+            if let Ok(c) = LoadCursorW(None, cursor_id) {
+                SetCursor(Some(c));
+            }
+        }
+        let next = (
+            self.ui.hover_tab,
+            self.ui.hover_tab_close,
+            self.ui.hover_new_tab,
+            self.ui.hover_caption,
+            self.ui.hover_scroll,
+            self.ui.hover_status,
+            self.ui.history_hover,
+        );
+        if prev != next {
+            self.request_redraw();
+        }
+    }
+
+    fn on_left_down(&mut self, x: f32, y: f32, shift: bool) {
+        let hit = self.painter.hit_test_chrome(x, y, self.ui.width, self.ui.height, &self.tabs, &self.ui);
+        match hit {
+            HitRegion::Caption(CaptionBtn::Minimize) => unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0));
+            },
+            HitRegion::Caption(CaptionBtn::Maximize) => self.toggle_maximize(),
+            HitRegion::Caption(CaptionBtn::Close) => unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            },
+            HitRegion::Tab(i) => {
+                if i < self.tabs.len() {
+                    self.ui.active_tab = i;
+                    self.painter.invalidate_cache();
+                    self.update_find_matches();
+                    self.kick_lazy_indexer_if_needed();
+                    self.reset_caret_blink();
+                    self.sync_window_title();
+                    self.request_redraw();
+                }
+            }
+            HitRegion::TabClose(i) => self.close_tab(i),
+            HitRegion::NewTab => self.new_tab(),
+            HitRegion::Status(StatusAction::LineCol) => self.open_overlay(OverlayKind::GoToLine),
+            HitRegion::Status(StatusAction::Eol) => self.toggle_line_ending(),
+            HitRegion::Status(StatusAction::Zoom) => self.set_font_size(14.0),
+            HitRegion::Status(StatusAction::Wrap) => self.toggle_wrap(),
+            HitRegion::Status(StatusAction::History) => self.toggle_history(),
+            HitRegion::Status(StatusAction::Theme) => self.set_theme(self.theme_kind.next()),
+            HitRegion::Status(StatusAction::Help) => self.open_overlay(OverlayKind::Shortcuts),
+            HitRegion::ConflictReload => {
+                let p = self.active_tab().path.clone();
+                if let Some(path) = p {
+                    self.reload_tab_from_disk(&path);
+                }
+            }
+            HitRegion::ConflictKeep => {
+                let tab = self.active_tab_mut();
+                tab.disk_conflict = false;
+                if let Some(p) = tab.path.clone() {
+                    tab.disk_stamp = file_stamp(&p);
+                }
+                self.request_redraw();
+            }
+            HitRegion::FindQueryInput => {
+                self.ui.find.focus_replace = false;
+                self.request_redraw();
+            }
+            HitRegion::FindReplaceInput => {
+                self.ui.find.focus_replace = true;
+                self.request_redraw();
+            }
+            HitRegion::FindCase => {
+                self.ui.find.case_sensitive = !self.ui.find.case_sensitive;
+                self.update_find_matches();
+                self.request_redraw();
+            }
+            HitRegion::FindRegex => {
+                self.ui.find.regex = !self.ui.find.regex;
+                self.update_find_matches();
+                self.request_redraw();
+            }
+            HitRegion::FindPrev => self.step_match(false),
+            HitRegion::FindNext => self.step_match(true),
+            HitRegion::FindClose => {
+                self.ui.overlay = OverlayKind::None;
+                self.request_redraw();
+            }
+            HitRegion::FindReplaceOne => self.replace_current_match(),
+            HitRegion::FindReplaceAll => self.replace_all_matches(),
+            HitRegion::PaletteRow(idx) => {
+                let items = filter_palette(&self.ui.overlay_input);
+                if let Some(item) = items.get(idx) {
+                    let cmd = item.id;
+                    self.ui.overlay = OverlayKind::None;
+                    self.run_command(cmd);
+                }
+            }
+            HitRegion::HistoryNode(id) => {
+                let tab = self.active_tab_mut();
+                if let Some(node) = tab.history.jump_to(id) {
+                    tab.engine = node.snapshot.clone();
+                    tab.cursor = node.cursor.min(tab.engine.len_bytes());
+                    tab.anchor = node.anchor.min(tab.engine.len_bytes());
+                    tab.revision += 1;
+                    self.ensure_caret_visible();
+                    self.arm_wal_timer();
+                    self.request_redraw();
+                }
+            }
+            HitRegion::Scrollbar => {
+                let m = self.painter.last_metrics;
+                self.ui.dragging_scroll = true;
+                if y >= m.scroll_thumb_y && y <= m.scroll_thumb_y + m.scroll_thumb_h {
+                    self.dragging_scroll_offset = y - m.scroll_thumb_y;
+                } else {
+                    self.dragging_scroll_offset = m.scroll_thumb_h * 0.5;
+                    let track = (m.editor_h - 8.0 - m.scroll_thumb_h).max(1.0);
+                    let frac = ((y - m.editor_top - 4.0 - self.dragging_scroll_offset) / track).clamp(0.0, 1.0);
+                    let tab = self.active_tab_mut();
+                    let max_l = tab.engine.line_count().saturating_sub(1) as f64;
+                    tab.scroll_line = frac as f64 * max_l;
+                    tab.target_scroll_line = tab.scroll_line;
+                }
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+                self.request_redraw();
+            }
+            HitRegion::Editor | HitRegion::Gutter => {
+                if matches!(self.ui.overlay, OverlayKind::Palette | OverlayKind::GoToLine | OverlayKind::Shortcuts) {
+                    self.ui.overlay = OverlayKind::None;
+                }
+                let now = Instant::now();
+                let near = (x - self.last_click_pos.0).abs() < 6.0 && (y - self.last_click_pos.1).abs() < 6.0;
+                if near && now.duration_since(self.last_click_time).as_millis() <= 420 {
+                    self.click_count = (self.click_count % 3) + 1;
+                } else {
+                    self.click_count = 1;
+                }
+                self.last_click_time = now;
+                self.last_click_pos = (x, y);
+
+                let tab_copy = self.active_tab().clone();
+                let ui_copy = self.ui.clone();
+                let pos = self.painter.hit_test_editor_dip(x, y, &tab_copy, &ui_copy);
+
+                let clicks = self.click_count;
+                let hwnd = self.hwnd;
+                let mut start_drag = false;
+                let tab = self.active_tab_mut();
+                if clicks == 2 {
+                    let (line, col_b) = tab.engine.byte_to_line_col(pos);
+                    let ls = tab.engine.line_start_byte(line);
+                    let lt = tab.engine.line_text(line);
+                    let (ws, we) = word_range_at(&lt, col_b);
+                    tab.anchor = ls + ws;
+                    tab.cursor = ls + we;
+                } else if clicks == 3 {
+                    let (line, _) = tab.engine.byte_to_line_col(pos);
+                    tab.anchor = tab.engine.line_start_byte(line);
+                    tab.cursor = tab.engine.line_end_byte(line, true);
+                } else {
+                    tab.cursor = pos;
+                    if !shift {
+                        tab.anchor = pos;
+                    }
+                    start_drag = true;
+                }
+                tab.preferred_x = None;
+                tab.history.seal_current();
+                if start_drag {
+                    self.dragging_sel = true;
+                    unsafe {
+                        SetCapture(hwnd);
+                    }
+                }
+                self.reset_caret_blink();
+                self.request_redraw();
+            }
+            _ => {}
+        }
+    }
+
+    fn on_key_down(&mut self, vk: VIRTUAL_KEY) -> bool {
+        let ctrl = ctrl_down();
+        let shift = shift_down();
+        let alt = alt_down();
+
+        // Global shortcuts
+        if vk == VK_F1 {
+            let next = if self.ui.overlay == OverlayKind::Shortcuts {
+                OverlayKind::None
+            } else {
+                OverlayKind::Shortcuts
+            };
+            self.open_overlay(next);
+            return true;
+        }
+        if vk == VK_ESCAPE {
+            if self.ui.overlay != OverlayKind::None {
+                self.ui.overlay = OverlayKind::None;
+                self.request_redraw();
+                return true;
+            }
+            if self.ui.history_open {
+                self.ui.history_open = false;
+                self.request_redraw();
+                return true;
+            }
+            return false;
+        }
+        if vk == VK_F3 {
+            if !self.ui.find.query.is_empty() {
+                self.step_match(!shift);
+            } else {
+                self.open_overlay(OverlayKind::Find);
+            }
+            return true;
+        }
+        if vk == VK_F5 {
+            self.run_command("reload");
+            return true;
+        }
+
+        // Ctrl / Alt shortcuts
+        if ctrl && alt {
+            match vk.0 {
+                0x48 /* H */ => { self.toggle_history(); return true; }
+                0x4C /* L */ => { self.run_command("line_nums"); return true; }
+                _ => {}
+            }
+        }
+        if alt && !ctrl {
+            match vk {
+                VK_UP => { self.move_current_line(false); return true; }
+                VK_DOWN => { self.move_current_line(true); return true; }
+                VIRTUAL_KEY(0x5A) /* Z */ => { self.toggle_wrap(); return true; }
+                _ => {}
+            }
+        }
+        if ctrl && !alt {
+            match vk.0 {
+                0x4E /* N */ => { self.new_tab(); return true; }
+                0x4F /* O */ => { self.dialog_open(); return true; }
+                0x53 /* S */ => {
+                    if shift { self.dialog_save_as(); } else { self.save_active(); }
+                    return true;
+                }
+                0x57 /* W */ => { self.close_tab(self.ui.active_tab); return true; }
+                0x46 /* F */ => { self.open_overlay(OverlayKind::Find); return true; }
+                0x48 /* H */ => { self.open_overlay(OverlayKind::Replace); return true; }
+                0x47 /* G */ => { self.open_overlay(OverlayKind::GoToLine); return true; }
+                0x50 /* P */ => { self.open_overlay(OverlayKind::Palette); return true; }
+                0x54 /* T */ if shift => { self.set_theme(self.theme_kind.next()); return true; }
+                0x5A /* Z */ => {
+                    if shift { self.redo(); } else { self.undo(); }
+                    return true;
+                }
+                0x59 /* Y */ => { self.redo(); return true; }
+                0x41 /* A */ if self.ui.overlay == OverlayKind::None => {
+                    let tab = self.active_tab_mut();
+                    tab.anchor = 0;
+                    tab.cursor = tab.engine.len_bytes();
+                    self.request_redraw();
+                    return true;
+                }
+                0x43 /* C */ if self.ui.overlay == OverlayKind::None => { self.copy_selection(); return true; }
+                0x58 /* X */ if self.ui.overlay == OverlayKind::None => { self.cut_selection(); return true; }
+                0x56 /* V */ => { self.paste_clipboard(); return true; }
+                0x44 /* D */ if self.ui.overlay == OverlayKind::None => { self.duplicate_line(); return true; }
+                0x4B /* K */ if shift && self.ui.overlay == OverlayKind::None => { self.delete_current_line(); return true; }
+                0xBB /* = */ | 0x6B /* + */ => { self.zoom_by(1.0); return true; }
+                0xBD /* - */ | 0x6D /* - */ => { self.zoom_by(-1.0); return true; }
+                0x30 /* 0 */ | 0x60 /* num0 */ => { self.set_font_size(14.0); return true; }
+                _ => {}
+            }
+            if vk == VK_TAB {
+                if self.tabs.len() > 1 {
+                    if shift {
+                        self.ui.active_tab = (self.ui.active_tab + self.tabs.len() - 1) % self.tabs.len();
+                    } else {
+                        self.ui.active_tab = (self.ui.active_tab + 1) % self.tabs.len();
+                    }
+                    self.painter.invalidate_cache();
+                    self.update_find_matches();
+                    self.request_redraw();
+                }
+                return true;
+            }
+        }
+
+        // Overlay-specific key handling
+        match self.ui.overlay {
+            OverlayKind::Find | OverlayKind::Replace => {
+                match vk {
+                    VK_RETURN => {
+                        if self.ui.overlay == OverlayKind::Replace && self.ui.find.focus_replace {
+                            self.replace_current_match();
+                        } else {
+                            self.step_match(!shift);
+                        }
+                        return true;
+                    }
+                    VK_TAB => {
+                        if self.ui.overlay == OverlayKind::Replace {
+                            self.ui.find.focus_replace = !self.ui.find.focus_replace;
+                            self.request_redraw();
+                        }
+                        return true;
+                    }
+                    VK_BACK => {
+                        if self.ui.find.focus_replace {
+                            self.ui.find.replace.pop();
+                        } else {
+                            self.ui.find.query.pop();
+                            self.update_find_matches();
+                        }
+                        self.request_redraw();
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+            OverlayKind::GoToLine => {
+                match vk {
+                    VK_RETURN => {
+                        if let Ok(line1) = self.ui.overlay_input.trim().parse::<usize>() {
+                            self.goto_line(line1, 1);
+                        }
+                        self.ui.overlay = OverlayKind::None;
+                        self.request_redraw();
+                        return true;
+                    }
+                    VK_BACK => {
+                        self.ui.overlay_input.pop();
+                        self.request_redraw();
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+            OverlayKind::Palette => {
+                let items = filter_palette(&self.ui.overlay_input);
+                match vk {
+                    VK_DOWN => {
+                        if !items.is_empty() {
+                            self.ui.palette_selected = (self.ui.palette_selected + 1) % items.len();
+                            self.request_redraw();
+                        }
+                        return true;
+                    }
+                    VK_UP => {
+                        if !items.is_empty() {
+                            self.ui.palette_selected = (self.ui.palette_selected + items.len() - 1) % items.len();
+                            self.request_redraw();
+                        }
+                        return true;
+                    }
+                    VK_RETURN => {
+                        if let Some(item) = items.get(self.ui.palette_selected) {
+                            let id = item.id;
+                            self.ui.overlay = OverlayKind::None;
+                            self.run_command(id);
+                        }
+                        return true;
+                    }
+                    VK_BACK => {
+                        self.ui.overlay_input.pop();
+                        self.ui.palette_selected = 0;
+                        self.request_redraw();
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+            OverlayKind::Shortcuts => return true,
+            OverlayKind::None => {}
+        }
+
+        // Standard editor navigation & editing keys
+        match vk {
+            VK_LEFT => { self.move_horizontal(false, ctrl, shift); true }
+            VK_RIGHT => { self.move_horizontal(true, ctrl, shift); true }
+            VK_UP => { self.move_vertical(-1, shift); true }
+            VK_DOWN => { self.move_vertical(1, shift); true }
+            VK_PRIOR => {
+                let step = self.painter.last_metrics.visible_lines.saturating_sub(2).max(1) as isize;
+                self.move_vertical(-step, shift);
+                true
+            }
+            VK_NEXT => {
+                let step = self.painter.last_metrics.visible_lines.saturating_sub(2).max(1) as isize;
+                self.move_vertical(step, shift);
+                true
+            }
+            VK_HOME => { self.move_home_end(false, ctrl, shift); true }
+            VK_END => { self.move_home_end(true, ctrl, shift); true }
+            VK_BACK => { self.delete_direction(false, ctrl); true }
+            VK_DELETE => { self.delete_direction(true, ctrl); true }
+            VK_RETURN => { self.insert_newline(); true }
+            VK_TAB => { self.handle_tab(shift); true }
+            _ => false,
+        }
+    }
+
+    fn on_char(&mut self, ch: char) {
+        if ch.is_control() {
+            return;
+        }
+        match self.ui.overlay {
+            OverlayKind::Find | OverlayKind::Replace => {
+                if self.ui.find.focus_replace {
+                    self.ui.find.replace.push(ch);
+                } else {
+                    self.ui.find.query.push(ch);
+                    self.update_find_matches();
+                    if let Some(m) = self.ui.find.active_match.and_then(|i| self.ui.find.matches.get(i)).copied() {
+                        self.select_and_reveal(m.start, m.end);
+                    }
+                }
+                self.request_redraw();
+            }
+            OverlayKind::GoToLine => {
+                if ch.is_ascii_digit() {
+                    self.ui.overlay_input.push(ch);
+                    self.request_redraw();
+                }
+            }
+            OverlayKind::Palette => {
+                self.ui.overlay_input.push(ch);
+                self.ui.palette_selected = 0;
+                self.request_redraw();
+            }
+            OverlayKind::Shortcuts => {}
+            OverlayKind::None => {
+                let mut buf = [0u8; 4];
+                let s = ch.encode_utf8(&mut buf);
+                self.insert_user_text(s);
+            }
+        }
+    }
+
+    fn insert_user_text(&mut self, text: &str) {
+        if text.is_empty() || self.active_tab().read_only {
+            return;
+        }
+        let is_word_char = text.chars().all(|c| !c.is_whitespace());
+        let coalesce = if text.len() <= 4 && is_word_char {
+            CoalesceKind::TypingWord
+        } else {
+            CoalesceKind::None
+        };
+        let label = if text == "\n" || text == "\r\n" {
+            "Newline"
+        } else if text.len() > 8 {
+            "Paste"
+        } else {
+            "Type"
+        };
+        {
+            let tab = self.active_tab_mut();
+            let (s, e) = tab.selection_range().unwrap_or((tab.cursor, tab.cursor));
+            let after = if s != e {
+                tab.engine.replace(s, e, text)
+            } else {
+                let pos = tab.engine.insert(s, text);
+                pos + text.len()
+            };
+            tab.cursor = after;
+            tab.anchor = after;
+            tab.preferred_x = None;
+            tab.revision += 1;
+            tab.history.record(tab.engine.clone(), after, after, label, coalesce);
+        }
+        self.ensure_caret_visible();
+        self.reset_caret_blink();
+        self.arm_wal_timer();
+        self.request_redraw();
+    }
+
+    fn insert_newline(&mut self) {
+        if self.active_tab().read_only {
+            return;
+        }
+        let (eol, indent) = {
+            let tab = self.active_tab();
+            let (line, _) = tab.engine.byte_to_line_col(tab.selection_range().map(|x| x.0).unwrap_or(tab.cursor));
+            let lt = tab.engine.line_text(line);
+            let ind: String = lt.chars().take_while(|&c| c == ' ' || c == '\t').collect();
+            (tab.line_ending.as_str(), ind)
+        };
+        let mut s = String::with_capacity(eol.len() + indent.len());
+        s.push_str(eol);
+        s.push_str(&indent);
+        self.insert_user_text(&s);
+    }
+
+    fn handle_tab(&mut self, shift: bool) {
+        if self.active_tab().read_only {
+            return;
+        }
+        let unit = if self.settings.use_spaces {
+            " ".repeat(self.settings.tab_size)
+        } else {
+            "\t".to_owned()
+        };
+        if !shift && !self.active_tab().has_selection() {
+            self.insert_user_text(&unit);
+            return;
+        }
+        let tab_size = self.settings.tab_size;
+        let tab = self.active_tab_mut();
+        let (ss, se) = tab.selection_range().unwrap_or((tab.cursor, tab.cursor));
+        let start_l = tab.engine.byte_to_line_col(ss).0;
+        let end_l = tab.engine.byte_to_line_col(se).0;
+        for line in (start_l..=end_l).rev() {
+            let ls = tab.engine.line_start_byte(line);
+            if shift {
+                let lt = tab.engine.line_text(line);
+                let remove = if lt.starts_with('\t') {
+                    1
+                } else {
+                    lt.bytes().take(tab_size).take_while(|&b| b == b' ').count()
+                };
+                if remove > 0 {
+                    tab.engine.delete_range(ls, ls + remove);
+                }
+            } else {
+                tab.engine.insert(ls, &unit);
+            }
+        }
+        let new_s = tab.engine.line_start_byte(start_l);
+        let new_e = tab.engine.line_end_byte(end_l, false);
+        tab.anchor = new_s;
+        tab.cursor = new_e;
+        tab.revision += 1;
+        tab.history.record(tab.engine.clone(), tab.cursor, tab.anchor, if shift { "Unindent" } else { "Indent" }, CoalesceKind::None);
+        self.arm_wal_timer();
+        self.request_redraw();
+    }
+
+    fn delete_direction(&mut self, forward: bool, word: bool) {
+        if self.active_tab().read_only {
+            return;
+        }
+        {
+            let tab = self.active_tab_mut();
+            if let Some((s, e)) = tab.selection_range() {
+                tab.engine.delete_range(s, e);
+                tab.cursor = s;
+                tab.anchor = s;
+                tab.revision += 1;
+                tab.history.record(tab.engine.clone(), s, s, "Delete", CoalesceKind::None);
+            } else {
+                let pos = tab.cursor;
+                let (line, col_b) = tab.engine.byte_to_line_col(pos);
+                let ls = tab.engine.line_start_byte(line);
+                let (ds, de) = if forward {
+                    if pos >= tab.engine.len_bytes() {
+                        return;
+                    }
+                    let le = tab.engine.line_end_byte(line, false);
+                    if pos == le {
+                        (pos, tab.engine.line_end_byte(line, true))
+                    } else {
+                        let lt = tab.engine.line_text(line);
+                        let end_rel = if word {
+                            next_word(&lt, col_b)
+                        } else {
+                            next_grapheme(&lt, col_b)
+                        };
+                        (pos, ls + end_rel)
+                    }
+                } else {
+                    if pos == 0 {
+                        return;
+                    }
+                    if pos == ls {
+                        let prev_end = tab.engine.line_end_byte(line - 1, false);
+                        (prev_end, pos)
+                    } else {
+                        let lt = tab.engine.line_text(line);
+                        let start_rel = if word {
+                            prev_word(&lt, col_b)
+                        } else {
+                            prev_grapheme(&lt, col_b)
+                        };
+                        (ls + start_rel, pos)
+                    }
+                };
+                if ds == de {
+                    return;
+                }
+                tab.engine.delete_range(ds, de);
+                tab.cursor = ds;
+                tab.anchor = ds;
+                tab.revision += 1;
+                tab.history.record(tab.engine.clone(), ds, ds, "Delete", CoalesceKind::Deleting);
+            }
+            tab.preferred_x = None;
+        }
+        self.ensure_caret_visible();
+        self.reset_caret_blink();
+        self.arm_wal_timer();
+        self.request_redraw();
+    }
+
+    fn move_horizontal(&mut self, right: bool, word: bool, shift: bool) {
+        let tab = self.active_tab_mut();
+        if !shift && tab.has_selection() && !word {
+            let (s, e) = tab.selection_range().unwrap();
+            let target = if right { e } else { s };
+            tab.cursor = target;
+            tab.anchor = target;
+        } else {
+            let pos = tab.cursor;
+            let (line, col_b) = tab.engine.byte_to_line_col(pos);
+            let ls = tab.engine.line_start_byte(line);
+            let le = tab.engine.line_end_byte(line, false);
+            let next_pos = if right {
+                if pos >= tab.engine.len_bytes() {
+                    pos
+                } else if pos == le {
+                    tab.engine.line_start_byte(line + 1)
+                } else {
+                    let lt = tab.engine.line_text(line);
+                    ls + if word { next_word(&lt, col_b) } else { next_grapheme(&lt, col_b) }
+                }
+            } else if pos == 0 {
+                0
+            } else if pos == ls {
+                tab.engine.line_end_byte(line - 1, false)
+            } else {
+                let lt = tab.engine.line_text(line);
+                ls + if word { prev_word(&lt, col_b) } else { prev_grapheme(&lt, col_b) }
+            };
+            tab.cursor = next_pos;
+            if !shift {
+                tab.anchor = next_pos;
+            }
+        }
+        tab.preferred_x = None;
+        tab.history.seal_current();
+        self.ensure_caret_visible();
+        self.reset_caret_blink();
+        self.request_redraw();
+    }
+
+    fn move_vertical(&mut self, delta_lines: isize, shift: bool) {
+        let tab_copy = self.active_tab().clone();
+        let ui_copy = self.ui.clone();
+        let cur_x = tab_copy
+            .preferred_x
+            .unwrap_or_else(|| self.painter.caret_visual_x(&tab_copy, tab_copy.cursor, &ui_copy));
+        let (cur_line, _) = tab_copy.engine.byte_to_line_col(tab_copy.cursor);
+        let max_line = tab_copy.engine.line_count().saturating_sub(1) as isize;
+        let tgt_line = (cur_line as isize + delta_lines).clamp(0, max_line) as usize;
+        let ls = tab_copy.engine.line_start_byte(tgt_line);
+        let le = tab_copy.engine.line_end_byte(tgt_line, false);
+        let approx_u16 = ((cur_x / (self.ui.font_size * 0.60)).round().max(0.0)) as usize;
+        let new_pos = tab_copy.engine.line_utf16_to_byte(tgt_line, approx_u16).clamp(ls, le);
+
+        let tab = self.active_tab_mut();
+        tab.cursor = new_pos;
+        if !shift {
+            tab.anchor = new_pos;
+        }
+        tab.preferred_x = Some(cur_x);
+        tab.history.seal_current();
+        self.ensure_caret_visible();
+        self.reset_caret_blink();
+        self.request_redraw();
+    }
+
+    fn move_home_end(&mut self, end: bool, ctrl: bool, shift: bool) {
+        let tab = self.active_tab_mut();
+        let target = if ctrl {
+            if end { tab.engine.len_bytes() } else { 0 }
+        } else {
+            let (line, col_b) = tab.engine.byte_to_line_col(tab.cursor);
+            let ls = tab.engine.line_start_byte(line);
+            let le = tab.engine.line_end_byte(line, false);
+            if end {
+                le
+            } else {
+                let lt = tab.engine.line_text(line);
+                let first_non_ws = lt.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+                if col_b == first_non_ws && first_non_ws > 0 {
+                    ls
+                } else {
+                    ls + first_non_ws
+                }
+            }
+        };
+        tab.cursor = target;
+        if !shift {
+            tab.anchor = target;
+        }
+        tab.preferred_x = None;
+        self.ensure_caret_visible();
+        self.reset_caret_blink();
+        self.request_redraw();
+    }
+
+    fn duplicate_line(&mut self) {
+        if self.active_tab().read_only {
+            return;
+        }
+        let tab = self.active_tab_mut();
+        if let Some((s, e)) = tab.selection_range() {
+            let txt = tab.engine.slice_to_string(s, e);
+            tab.engine.insert(e, &txt);
+            tab.anchor = e;
+            tab.cursor = e + txt.len();
+        } else {
+            let (line, _) = tab.engine.byte_to_line_col(tab.cursor);
+            let lt = tab.engine.line_text(line);
+            let le = tab.engine.line_end_byte(line, false);
+            let insert_s = format!("{}{lt}", tab.line_ending.as_str());
+            tab.engine.insert(le, &insert_s);
+            tab.cursor += insert_s.len();
+            tab.anchor = tab.cursor;
+        }
+        tab.revision += 1;
+        tab.history.record(tab.engine.clone(), tab.cursor, tab.anchor, "Duplicate", CoalesceKind::None);
+        self.arm_wal_timer();
+        self.ensure_caret_visible();
+        self.request_redraw();
+    }
+
+    fn delete_current_line(&mut self) {
+        if self.active_tab().read_only {
+            return;
+        }
+        let tab = self.active_tab_mut();
+        let (line, _) = tab.engine.byte_to_line_col(tab.cursor);
+        let ls = tab.engine.line_start_byte(line);
+        let le_full = tab.engine.line_end_byte(line, true);
+        let (ds, de) = if line + 1 == tab.engine.line_count() && line > 0 {
+            (tab.engine.line_end_byte(line - 1, false), le_full)
+        } else {
+            (ls, le_full)
+        };
+        tab.engine.delete_range(ds, de);
+        tab.cursor = ds.min(tab.engine.len_bytes());
+        tab.anchor = tab.cursor;
+        tab.revision += 1;
+        tab.history.record(tab.engine.clone(), tab.cursor, tab.anchor, "Delete line", CoalesceKind::None);
+        self.arm_wal_timer();
+        self.request_redraw();
+    }
+
+    fn move_current_line(&mut self, down: bool) {
+        if self.active_tab().read_only {
+            return;
+        }
+        let tab = self.active_tab_mut();
+        let (line, col_b) = tab.engine.byte_to_line_col(tab.cursor);
+        let lines = tab.engine.line_count();
+        if (!down && line == 0) || (down && line + 1 >= lines) {
+            return;
+        }
+        let (a, b) = if down { (line, line + 1) } else { (line - 1, line) };
+        let ta = tab.engine.line_text(a);
+        let tb = tab.engine.line_text(b);
+        let sa = tab.engine.line_start_byte(a);
+        let eb = tab.engine.line_end_byte(b, false);
+        let eol = tab.line_ending.as_str();
+        let swapped = format!("{tb}{eol}{ta}");
+        tab.engine.replace(sa, eb, &swapped);
+        let new_line = if down { line + 1 } else { line - 1 };
+        let new_pos = tab.engine.line_start_byte(new_line) + col_b.min(tab.engine.line_text(new_line).len());
+        tab.cursor = new_pos;
+        tab.anchor = new_pos;
+        tab.revision += 1;
+        tab.history.record(tab.engine.clone(), new_pos, new_pos, "Move line", CoalesceKind::None);
+        self.arm_wal_timer();
+        self.ensure_caret_visible();
+        self.request_redraw();
+    }
+
+    fn copy_selection(&mut self) {
+        let txt = {
+            let tab = self.active_tab();
+            if let Some((s, e)) = tab.selection_range() {
+                tab.engine.slice_to_string(s, e)
+            } else {
+                let (line, _) = tab.engine.byte_to_line_col(tab.cursor);
+                format!("{}{}", tab.engine.line_text(line), tab.line_ending.as_str())
+            }
+        };
+        if set_clipboard_text(self.hwnd, &txt) {
+            self.show_toast("Copied");
+        }
+    }
+
+    fn cut_selection(&mut self) {
+        if self.active_tab().read_only {
+            return;
+        }
+        self.copy_selection();
+        let tab = self.active_tab_mut();
+        if let Some((s, e)) = tab.selection_range() {
+            tab.engine.delete_range(s, e);
+            tab.cursor = s;
+            tab.anchor = s;
+            tab.revision += 1;
+            tab.history.record(tab.engine.clone(), s, s, "Cut", CoalesceKind::None);
+        } else {
+            self.delete_current_line();
+            return;
+        }
+        self.arm_wal_timer();
+        self.request_redraw();
+    }
+
+    fn paste_clipboard(&mut self) {
+        let Some(txt) = get_clipboard_text(self.hwnd) else { return };
+        match self.ui.overlay {
+            OverlayKind::Find | OverlayKind::Replace => {
+                let clean = txt.replace(['\r', '\n'], "");
+                if self.ui.find.focus_replace {
+                    self.ui.find.replace.push_str(&clean);
+                } else {
+                    self.ui.find.query.push_str(&clean);
+                    self.update_find_matches();
+                }
+                self.request_redraw();
+            }
+            OverlayKind::Palette => {
+                self.ui.overlay_input.push_str(&txt.replace(['\r', '\n'], ""));
+                self.ui.palette_selected = 0;
+                self.request_redraw();
+            }
+            OverlayKind::GoToLine => {
+                let digits: String = txt.chars().filter(|c| c.is_ascii_digit()).collect();
+                self.ui.overlay_input.push_str(&digits);
+                self.request_redraw();
+            }
+            _ => {
+                let eol = self.active_tab().line_ending.as_str();
+                let norm = txt.replace("\r\n", "\n").replace('\r', "\n");
+                let final_txt = if eol == "\n" { norm } else { norm.replace('\n', eol) };
+                self.insert_user_text(&final_txt);
+            }
+        }
+    }
+
+    fn undo(&mut self) {
+        let tab = self.active_tab_mut();
+        if let Some(node) = tab.history.undo() {
+            tab.engine = node.snapshot.clone();
+            tab.cursor = node.cursor.min(tab.engine.len_bytes());
+            tab.anchor = node.anchor.min(tab.engine.len_bytes());
+            tab.revision += 1;
+            self.ensure_caret_visible();
+            self.arm_wal_timer();
+            self.request_redraw();
+        }
+    }
+
+    fn redo(&mut self) {
+        let tab = self.active_tab_mut();
+        if let Some(node) = tab.history.redo() {
+            tab.engine = node.snapshot.clone();
+            tab.cursor = node.cursor.min(tab.engine.len_bytes());
+            tab.anchor = node.anchor.min(tab.engine.len_bytes());
+            tab.revision += 1;
+            self.ensure_caret_visible();
+            self.arm_wal_timer();
+            self.request_redraw();
+        }
+    }
+
+    fn new_tab(&mut self) {
+        let id = AppPaths::new_untitled_id(self.untitled_seq);
+        self.untitled_seq += 1;
+        let tab = TabDoc::new_empty(id, "Untitled".to_owned());
+        self.tabs.push(tab);
+        self.ui.active_tab = self.tabs.len() - 1;
+        self.painter.invalidate_cache();
+        self.reset_caret_blink();
+        self.request_redraw();
+    }
+
+    fn close_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        if self.tabs[idx].is_dirty() {
+            let msg = format!("Save changes to {}?", self.tabs[idx].title);
+            let wmsg = to_wide_str(&msg);
+            let res = unsafe {
+                MessageBoxW(
+                    Some(self.hwnd),
+                    PCWSTR(wmsg.as_ptr()),
+                    w!("Slate"),
+                    MB_YESNOCANCEL | MB_ICONQUESTION,
+                )
+            };
+            if res == IDYES {
+                self.ui.active_tab = idx;
+                if !self.save_active() {
+                    return;
+                }
+            } else if res != IDNO {
+                return;
+            }
+        }
+        let log_path = self.paths.recovery_path_for_id(&self.tabs[idx].doc_id);
+        SafetyLog::clear(&log_path);
+        self.tabs.remove(idx);
+        if self.tabs.is_empty() {
+            let id = AppPaths::new_untitled_id(self.untitled_seq);
+            self.untitled_seq += 1;
+            self.tabs.push(TabDoc::new_empty(id, "Untitled".to_owned()));
+            self.ui.active_tab = 0;
+        } else if self.ui.active_tab >= self.tabs.len() {
+            self.ui.active_tab = self.tabs.len() - 1;
+        }
+        self.painter.invalidate_cache();
+        self.update_find_matches();
+        self.request_redraw();
+    }
+
+    fn open_path(&mut self, path: &Path, focus: bool, goto_line: Option<usize>) {
+        // Reuse existing tab if already open (strip Windows \\?\ verbatim prefix for clean display & IPC).
+        let canonical = strip_verbatim(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
+        if let Some(pos) = self.tabs.iter().position(|t| {
+            t.path
+                .as_ref()
+                .map(|p| strip_verbatim(p.canonicalize().unwrap_or_else(|_| p.clone())) == canonical)
+                .unwrap_or(false)
+        }) {
+            if focus {
+                self.ui.active_tab = pos;
+                self.sync_window_title();
+            }
+            if let Some(ln) = goto_line {
+                self.goto_line(ln, 1);
+            }
+            self.request_redraw();
+            return;
+        }
+
+        match load_file(path) {
+            Ok(loaded) => {
+                let le = loaded.engine.detect_line_ending();
+                let doc_id = AppPaths::doc_id_for_path(&canonical);
+                let history = HistoryTree::new(loaded.engine.clone(), 0);
+                let mut tab = TabDoc {
+                    doc_id,
+                    path: Some(canonical),
+                    title: String::new(),
+                    engine: loaded.engine,
+                    history,
+                    cursor: 0,
+                    anchor: 0,
+                    preferred_x: None,
+                    scroll_line: 0.0,
+                    target_scroll_line: 0.0,
+                    scroll_x: 0.0,
+                    line_ending: le,
+                    has_bom: loaded.has_bom,
+                    read_only: false,
+                    used_mmap: loaded.used_mmap,
+                    disk_stamp: loaded.stamp,
+                    disk_conflict: false,
+                    revision: 1,
+                    is_markdown: true,
+                    log_dirty_pending: false,
+                    recovery_needs_rewrite: true,
+                };
+                tab.refresh_title();
+
+                // Replace lone clean empty Untitled tab cleanly.
+                if self.tabs.len() == 1
+                    && self.tabs[0].path.is_none()
+                    && self.tabs[0].engine.is_empty()
+                    && !self.tabs[0].is_dirty()
+                {
+                    let old_id = self.tabs[0].doc_id.clone();
+                    SafetyLog::clear(&self.paths.recovery_path_for_id(&old_id));
+                    self.tabs[0] = tab;
+                    self.ui.active_tab = 0;
+                } else {
+                    self.tabs.push(tab);
+                    if focus {
+                        self.ui.active_tab = self.tabs.len() - 1;
+                    }
+                }
+                if let Some(ln) = goto_line {
+                    self.goto_line(ln, 1);
+                }
+                self.painter.invalidate_cache();
+                self.kick_lazy_indexer_if_needed();
+                self.update_find_matches();
+                self.sync_window_title();
+                self.request_redraw();
+            }
+            Err(e) => self.show_toast(format!("Open failed: {e}")),
+        }
+    }
+
+    fn reload_tab_from_disk(&mut self, path: &Path) {
+        match load_file(path) {
+            Ok(loaded) => {
+                let le = loaded.engine.detect_line_ending();
+                let doc_id = {
+                    let tab = self.active_tab_mut();
+                    let prev_cursor = tab.cursor.min(loaded.engine.len_bytes());
+                    tab.engine = loaded.engine;
+                    tab.history.reset(tab.engine.clone(), prev_cursor, "Reload");
+                    tab.cursor = prev_cursor;
+                    tab.anchor = prev_cursor;
+                    tab.line_ending = le;
+                    tab.has_bom = loaded.has_bom;
+                    tab.used_mmap = loaded.used_mmap;
+                    tab.disk_stamp = loaded.stamp;
+                    tab.disk_conflict = false;
+                    tab.revision += 1;
+                    tab.doc_id.clone()
+                };
+                SafetyLog::clear(&self.paths.recovery_path_for_id(&doc_id));
+                self.kick_lazy_indexer_if_needed();
+                self.update_find_matches();
+                self.show_toast("Reloaded");
+            }
+            Err(e) => self.show_toast(format!("Reload failed: {e}")),
+        }
+    }
+
+    fn save_active(&mut self) -> bool {
+        let path_opt = self.active_tab().path.clone();
+        match path_opt {
+            Some(p) => self.save_tab_to_path(self.ui.active_tab, &p),
+            None => self.dialog_save_as(),
+        }
+    }
+
+    fn save_tab_to_path(&mut self, idx: usize, path: &Path) -> bool {
+        if idx >= self.tabs.len() {
+            return false;
+        }
+        self.tabs[idx].engine.finish_indexing();
+        let has_bom = self.tabs[idx].has_bom;
+        match save_atomic(path, &self.tabs[idx].engine, has_bom) {
+            Ok(()) => {
+                let old_log = self.paths.recovery_path_for_id(&self.tabs[idx].doc_id);
+                SafetyLog::clear(&old_log);
+                let tab = &mut self.tabs[idx];
+                tab.path = Some(path.to_path_buf());
+                tab.doc_id = AppPaths::doc_id_for_path(path);
+                tab.refresh_title();
+                tab.history.mark_saved();
+                tab.disk_stamp = file_stamp(path);
+                tab.disk_conflict = false;
+                tab.log_dirty_pending = false;
+                tab.recovery_needs_rewrite = true;
+                self.show_toast("Saved");
+                true
+            }
+            Err(e) => {
+                self.show_toast(format!("Save failed: {e}"));
+                false
+            }
+        }
+    }
+
+    fn dialog_open(&mut self) {
+        let mut buf = vec![0u16; 4096];
+        let filter: Vec<u16> = "Text & Markdown\0*.txt;*.md;*.markdown;*.rs;*.toml;*.json;*.log;*.py;*.js;*.ts;*.yml;*.yaml\0All Files\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+        let mut ofn = OPENFILENAMEW {
+            lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: self.hwnd,
+            lpstrFilter: PCWSTR(filter.as_ptr()),
+            lpstrFile: windows::core::PWSTR(buf.as_mut_ptr()),
+            nMaxFile: buf.len() as u32,
+            Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+            ..Default::default()
+        };
+        if unsafe { GetOpenFileNameW(&mut ofn) }.as_bool() {
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
+            let p = String::from_utf16_lossy(&buf[..end]);
+            self.open_path(Path::new(&p), true, None);
+        }
+    }
+
+    fn dialog_save_as(&mut self) -> bool {
+        let mut buf = vec![0u16; 4096];
+        let init_name = self.active_tab().title.clone();
+        for (i, u) in init_name.encode_utf16().enumerate().take(buf.len() - 1) {
+            buf[i] = u;
+        }
+        let filter: Vec<u16> = "Markdown\0*.md\0Text\0*.txt\0All Files\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+        let def_ext = w!("md");
+        let mut ofn = OPENFILENAMEW {
+            lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: self.hwnd,
+            lpstrFilter: PCWSTR(filter.as_ptr()),
+            lpstrFile: windows::core::PWSTR(buf.as_mut_ptr()),
+            nMaxFile: buf.len() as u32,
+            lpstrDefExt: def_ext,
+            Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+            ..Default::default()
+        };
+        if unsafe { GetSaveFileNameW(&mut ofn) }.as_bool() {
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
+            let p = String::from_utf16_lossy(&buf[..end]);
+            return self.save_tab_to_path(self.ui.active_tab, Path::new(&p));
+        }
+        false
+    }
+
+    fn check_active_disk_change(&mut self) {
+        let (path_opt, prev_stamp, dirty) = {
+            let t = self.active_tab();
+            (t.path.clone(), t.disk_stamp, t.is_dirty())
+        };
+        let Some(path) = path_opt else { return };
+        let Some(now_stamp) = file_stamp(&path) else { return };
+        if Some(now_stamp) != prev_stamp {
+            if dirty {
+                if !self.active_tab().disk_conflict {
+                    self.active_tab_mut().disk_conflict = true;
+                    self.request_redraw();
+                }
+            } else {
+                // Clean tab modified externally (e.g. by AI agent or git): reload silently!
+                self.reload_tab_from_disk(&path);
+            }
+        }
+    }
+
+    fn open_overlay(&mut self, kind: OverlayKind) {
+        self.ui.overlay = kind;
+        self.ui.overlay_input.clear();
+        self.ui.palette_selected = 0;
+        if matches!(kind, OverlayKind::Find | OverlayKind::Replace) {
+            self.ui.find.focus_replace = false;
+            if let Some((s, e)) = self.active_tab().selection_range() {
+                if e - s <= 128 {
+                    let sel = self.active_tab().engine.slice_to_string(s, e);
+                    if !sel.contains('\n') && !sel.contains('\r') {
+                        self.ui.find.query = sel;
+                    }
+                }
+            }
+            self.update_find_matches();
+        }
+        self.request_redraw();
+    }
+
+    fn update_find_matches(&mut self) {
+        if self.ui.find.query.is_empty() {
+            self.ui.find.matches.clear();
+            self.ui.find.active_match = None;
+            self.ui.find.error = None;
+            return;
+        }
+        let opts = SearchOptions {
+            case_sensitive: self.ui.find.case_sensitive,
+            regex: self.ui.find.regex,
+            max_results: 20_000,
+        };
+        match find_all(&self.active_tab().engine, &self.ui.find.query, opts) {
+            Ok(list) => {
+                let cursor = self.active_tab().cursor;
+                let active = if list.is_empty() {
+                    None
+                } else {
+                    Some(list.iter().position(|m| m.start >= cursor).unwrap_or(0))
+                };
+                self.ui.find.matches = list;
+                self.ui.find.active_match = active;
+                self.ui.find.error = None;
+            }
+            Err(e) => {
+                self.ui.find.matches.clear();
+                self.ui.find.active_match = None;
+                self.ui.find.error = Some(e);
+            }
+        }
+    }
+
+    fn step_match(&mut self, forward: bool) {
+        if self.ui.find.matches.is_empty() {
+            self.update_find_matches();
+        }
+        let len = self.ui.find.matches.len();
+        if len == 0 {
+            return;
+        }
+        let cur = self.ui.find.active_match.unwrap_or(0);
+        let next = if forward {
+            (cur + 1) % len
+        } else {
+            (cur + len - 1) % len
+        };
+        self.ui.find.active_match = Some(next);
+        let m = self.ui.find.matches[next];
+        self.select_and_reveal(m.start, m.end);
+        self.request_redraw();
+    }
+
+    fn replace_current_match(&mut self) {
+        if self.active_tab().read_only {
+            return;
+        }
+        let Some(idx) = self.ui.find.active_match else { return };
+        let Some(m) = self.ui.find.matches.get(idx).copied() else { return };
+        let rep = self.ui.find.replace.clone();
+        {
+            let tab = self.active_tab_mut();
+            let after = tab.engine.replace(m.start, m.end, &rep);
+            tab.cursor = after;
+            tab.anchor = after;
+            tab.revision += 1;
+            tab.history.record(tab.engine.clone(), after, after, "Replace", CoalesceKind::None);
+        }
+        self.arm_wal_timer();
+        self.update_find_matches();
+        self.request_redraw();
+    }
+
+    fn replace_all_matches(&mut self) {
+        if self.active_tab().read_only || self.ui.find.query.is_empty() {
+            return;
+        }
+        let q = self.ui.find.query.clone();
+        let rep = self.ui.find.replace.clone();
+        let opts = SearchOptions {
+            case_sensitive: self.ui.find.case_sensitive,
+            regex: self.ui.find.regex,
+            max_results: usize::MAX,
+        };
+        let res = {
+            let tab = self.active_tab_mut();
+            slate_core::replace_all(&mut tab.engine, &q, &rep, opts)
+        };
+        match res {
+            Ok(n) if n > 0 => {
+                let tab = self.active_tab_mut();
+                tab.cursor = tab.cursor.min(tab.engine.len_bytes());
+                tab.anchor = tab.cursor;
+                tab.revision += 1;
+                tab.history.record(tab.engine.clone(), tab.cursor, tab.anchor, "Replace all", CoalesceKind::None);
+                self.arm_wal_timer();
+                self.update_find_matches();
+                self.show_toast(format!("Replaced {n}"));
+            }
+            Ok(_) => self.show_toast("0 matches"),
+            Err(e) => self.show_toast(e),
+        }
+    }
+
+    fn select_and_reveal(&mut self, start: usize, end: usize) {
+        let tab = self.active_tab_mut();
+        tab.anchor = start.min(tab.engine.len_bytes());
+        tab.cursor = end.min(tab.engine.len_bytes());
+        self.ensure_caret_visible();
+    }
+
+    fn goto_line(&mut self, line1: usize, col1: usize) {
+        let tab = self.active_tab_mut();
+        let line0 = line1.saturating_sub(1).min(tab.engine.line_count().saturating_sub(1));
+        let ls = tab.engine.line_start_byte(line0);
+        let lt = tab.engine.line_text(line0);
+        let mut byte_col = 0usize;
+        for (i, ch) in lt.chars().enumerate() {
+            if i + 1 >= col1 {
+                break;
+            }
+            byte_col += ch.len_utf8();
+        }
+        let pos = ls + byte_col;
+        tab.cursor = pos;
+        tab.anchor = pos;
+        tab.preferred_x = None;
+        self.ensure_caret_visible();
+        self.reset_caret_blink();
+        self.request_redraw();
+    }
+
+    fn toggle_wrap(&mut self) {
+        self.ui.word_wrap = !self.ui.word_wrap;
+        self.settings.word_wrap = self.ui.word_wrap;
+        self.painter.invalidate_cache();
+        self.request_redraw();
+    }
+
+    fn toggle_history(&mut self) {
+        self.ui.history_open = !self.ui.history_open;
+        self.request_redraw();
+    }
+
+    fn toggle_line_ending(&mut self) {
+        let tab = self.active_tab_mut();
+        tab.line_ending = match tab.line_ending {
+            LineEnding::Lf => LineEnding::CrLf,
+            LineEnding::CrLf | LineEnding::Cr => LineEnding::Lf,
+        };
+        let label = tab.line_ending.label();
+        self.show_toast(label);
+    }
+
+    fn set_theme(&mut self, kind: ThemeKind) {
+        self.theme_kind = kind;
+        self.settings.theme = kind.name().to_owned();
+        self.ui.has_mica = apply_dwm_style(self.hwnd, kind);
+        self.painter.set_theme(kind);
+        self.show_toast(kind.label());
+    }
+
+    fn set_font_size(&mut self, size: f32) {
+        let clamped = size.clamp(9.0, 42.0);
+        self.ui.font_size = clamped;
+        self.settings.font_size = clamped;
+        self.painter.set_font_size(clamped);
+        self.request_redraw();
+    }
+
+    fn zoom_by(&mut self, delta: f32) {
+        self.set_font_size(self.ui.font_size + delta);
+    }
+
+    fn run_command(&mut self, id: &str) {
+        match id {
+            "new_tab" => self.new_tab(),
+            "open" => self.dialog_open(),
+            "save" => { self.save_active(); }
+            "save_as" => { self.dialog_save_as(); }
+            "close_tab" => self.close_tab(self.ui.active_tab),
+            "find" => self.open_overlay(OverlayKind::Find),
+            "replace" => self.open_overlay(OverlayKind::Replace),
+            "goto" => self.open_overlay(OverlayKind::GoToLine),
+            "history" => self.toggle_history(),
+            "wrap" => self.toggle_wrap(),
+            "line_nums" => {
+                self.ui.line_numbers = !self.ui.line_numbers;
+                self.settings.line_numbers = self.ui.line_numbers;
+                self.request_redraw();
+            }
+            "markdown" => {
+                self.ui.markdown_tint = !self.ui.markdown_tint;
+                self.settings.markdown_tint = self.ui.markdown_tint;
+                self.painter.invalidate_cache();
+                self.request_redraw();
+            }
+            "eol" => self.toggle_line_ending(),
+            "theme_graphite" => self.set_theme(ThemeKind::Graphite),
+            "theme_paper" => self.set_theme(ThemeKind::Paper),
+            "theme_oled" => self.set_theme(ThemeKind::Oled),
+            "theme_cycle" => self.set_theme(self.theme_kind.next()),
+            "readonly" => {
+                let ro = {
+                    let t = self.active_tab_mut();
+                    t.read_only = !t.read_only;
+                    t.read_only
+                };
+                self.show_toast(if ro { "Read-only" } else { "Editable" });
+            }
+            "reload" => {
+                if let Some(p) = self.active_tab().path.clone() {
+                    self.reload_tab_from_disk(&p);
+                }
+            }
+            "zoom_in" => self.zoom_by(1.0),
+            "zoom_out" => self.zoom_by(-1.0),
+            "zoom_reset" => self.set_font_size(14.0),
+            "duplicate" => self.duplicate_line(),
+            "shortcuts" => self.open_overlay(OverlayKind::Shortcuts),
+            _ => {}
+        }
+    }
+
+    fn update_ime_window(&mut self) {
+        let himc = unsafe { ImmGetContext(self.hwnd) };
+        if himc.0.is_null() {
+            return;
+        }
+        let tab = self.active_tab().clone();
+        let ui = self.ui.clone();
+        let cx = self.painter.caret_visual_x(&tab, tab.cursor, &ui);
+        let (line, _) = tab.engine.byte_to_line_col(tab.cursor);
+        let m = self.painter.last_metrics;
+        let scale = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as f32 / 96.0;
+        let dip_x = m.text_x + cx - if ui.word_wrap { 0.0 } else { tab.scroll_x };
+        let dip_y = m.text_top + (line as f64 - tab.scroll_line) as f32 * m.line_h;
+        let form = COMPOSITIONFORM {
+            dwStyle: CFS_POINT,
+            ptCurrentPos: POINT {
+                x: (dip_x * scale) as i32,
+                y: (dip_y * scale) as i32,
+            },
+            rcArea: RECT::default(),
+        };
+        unsafe {
+            let _ = ImmSetCompositionWindow(himc, &form);
+            let _ = ImmReleaseContext(self.hwnd, himc);
+        }
+    }
+
+    fn kick_lazy_indexer_if_needed(&mut self) {
+        if self.index_in_flight {
+            return;
+        }
+        let Some((block, start, total)) = self.active_tab().engine.lazy_tail_cursor() else {
+            return;
+        };
+        let doc_id = self.active_tab().doc_id.clone();
+        let end = (start + 8 * 1024 * 1024).min(total);
+        let tx = self.index_tx.clone();
+        let hwnd_raw = self.hwnd.0 as isize;
+        self.index_in_flight = true;
+        thread::spawn(move || {
+            let (chunks, new_end) = TextEngine::index_block_slice(&block, start, end);
+            let _ = tx.send(IndexDoneMsg {
+                doc_id,
+                chunks,
+                new_end,
+            });
+            unsafe {
+                let _ = PostMessageW(Some(HWND(hwnd_raw as *mut _)), WM_APP_INDEX_CHUNK, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    fn drain_index_chunks(&mut self) {
+        while let Ok(msg) = self.index_rx.try_recv() {
+            self.index_in_flight = false;
+            if let Some(tab) = self.tabs.iter_mut().find(|t| t.doc_id == msg.doc_id) {
+                tab.engine.attach_indexed_tail(msg.chunks, msg.new_end);
+                tab.history.update_current_snapshot_silent(tab.engine.clone());
+            }
+            self.request_redraw();
+            self.kick_lazy_indexer_if_needed();
+        }
+    }
+
+    fn flush_recovery_logs(&mut self) {
+        for tab in &mut self.tabs {
+            if tab.is_dirty() && tab.log_dirty_pending {
+                let log_path = self.paths.recovery_path_for_id(&tab.doc_id);
+                let doc_path_s = tab.path.as_ref().map(|p| p.to_string_lossy().into_owned());
+                if SafetyLog::rewrite_snapshot(&log_path, doc_path_s.as_deref(), &tab.engine).is_ok() {
+                    tab.log_dirty_pending = false;
+                    tab.recovery_needs_rewrite = false;
+                }
+            } else if !tab.is_dirty() {
+                SafetyLog::clear(&self.paths.recovery_path_for_id(&tab.doc_id));
+                tab.log_dirty_pending = false;
+            }
+        }
+        self.save_session();
+    }
+
+    fn save_session(&self) {
+        let tabs = self
+            .tabs
+            .iter()
+            .map(|t| SessionTab {
+                doc_id: t.doc_id.clone(),
+                path: t.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                cursor: t.cursor,
+                scroll_line: t.scroll_line,
+                dirty: t.is_dirty(),
+            })
+            .collect();
+        let sess = SessionState {
+            active_index: self.ui.active_tab,
+            tabs,
+        };
+        sess.save(&self.paths.session_file);
+    }
+
+    fn restore_session(&mut self) {
+        let sess = SessionState::load(&self.paths.session_file);
+        for st in sess.tabs {
+            let log_path = self.paths.recovery_path_for_id(&st.doc_id);
+            if st.dirty && log_path.exists() {
+                if let Ok(rec) = SafetyLog::replay(&log_path) {
+                    let path_opt = st
+                        .path
+                        .map(PathBuf::from)
+                        .or_else(|| rec.file_path.map(PathBuf::from));
+                    let le = rec.text.detect_line_ending();
+                    let mut history = HistoryTree::new(TextEngine::new(), 0);
+                    history.record(rec.text.clone(), st.cursor, st.cursor, "Recovered", CoalesceKind::None);
+                    let mut tab = TabDoc {
+                        doc_id: st.doc_id,
+                        path: path_opt.clone(),
+                        title: "Untitled".to_owned(),
+                        engine: rec.text,
+                        history,
+                        cursor: st.cursor,
+                        anchor: st.cursor,
+                        preferred_x: None,
+                        scroll_line: st.scroll_line,
+                        target_scroll_line: st.scroll_line,
+                        scroll_x: 0.0,
+                        line_ending: le,
+                        has_bom: false,
+                        read_only: false,
+                        used_mmap: false,
+                        disk_stamp: path_opt.as_deref().and_then(file_stamp),
+                        disk_conflict: false,
+                        revision: 1,
+                        is_markdown: true,
+                        log_dirty_pending: false,
+                        recovery_needs_rewrite: false,
+                    };
+                    tab.refresh_title();
+                    tab.cursor = tab.cursor.min(tab.engine.len_bytes());
+                    tab.anchor = tab.cursor;
+                    self.tabs.push(tab);
+                    continue;
+                }
+            }
+            if let Some(p) = st.path {
+                let pb = PathBuf::from(&p);
+                if pb.exists() {
+                    self.open_path(&pb, false, None);
+                    if let Some(tab) = self.tabs.last_mut() {
+                        tab.cursor = st.cursor.min(tab.engine.len_bytes());
+                        tab.anchor = tab.cursor;
+                        tab.scroll_line = st.scroll_line;
+                        tab.target_scroll_line = st.scroll_line;
+                    }
+                }
+            }
+        }
+        if !self.tabs.is_empty() {
+            self.ui.active_tab = sess.active_index.min(self.tabs.len() - 1);
+        }
+    }
+
+    fn persist_all_before_exit(&mut self) {
+        self.flush_recovery_logs();
+        let mut wp = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            if GetWindowPlacement(self.hwnd, &mut wp).is_ok() {
+                let r = wp.rcNormalPosition;
+                self.settings.win_x = Some(r.left);
+                self.settings.win_y = Some(r.top);
+                self.settings.win_width = (r.right - r.left).max(480);
+                self.settings.win_height = (r.bottom - r.top).max(320);
+                self.settings.maximized = IsZoomed(self.hwnd).as_bool();
+            }
+        }
+        self.settings.save(&self.paths.settings_file);
+    }
+
+    fn drain_ipc(&mut self) {
+        while let Ok(req) = self.ipc_rx.try_recv() {
+            let resp = self.handle_ipc(&req.payload);
+            let _ = req.reply.send(resp);
+        }
+    }
+
+    fn handle_ipc(&mut self, raw: &str) -> String {
+        let Ok(v) = Json::parse(raw) else {
+            return r#"{"ok":false,"error":"invalid json"}"#.to_owned();
+        };
+        let cmd = v.get("cmd").and_then(|x| x.as_str()).unwrap_or("");
+        let tab_idx = v
+            .get("tab")
+            .and_then(|x| x.as_u64())
+            .map(|n| n as usize)
+            .unwrap_or(self.ui.active_tab);
+
+        match cmd {
+            "ping" => r#"{"ok":true,"app":"slate","version":"0.1.0"}"#.to_owned(),
+            "focus" => {
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, if IsZoomed(self.hwnd).as_bool() { SW_MAXIMIZE } else { SW_RESTORE });
+                    let _ = SetForegroundWindow(self.hwnd);
+                }
+                r#"{"ok":true}"#.to_owned()
+            }
+            "status" => {
+                let t = self.active_tab();
+                let (ln, col) = t.human_line_col();
+                let mut m = Json::obj();
+                m.insert("ok".into(), Json::Bool(true));
+                m.insert("active_tab".into(), Json::Int(self.ui.active_tab as i64));
+                m.insert("tabs".into(), Json::Int(self.tabs.len() as i64));
+                m.insert("title".into(), Json::Str(t.title.clone()));
+                if let Some(p) = &t.path {
+                    m.insert("path".into(), Json::Str(p.to_string_lossy().into_owned()));
+                }
+                m.insert("line".into(), Json::Int(ln as i64));
+                m.insert("col".into(), Json::Int(col as i64));
+                m.insert("lines".into(), Json::Int(t.engine.line_count() as i64));
+                m.insert("bytes".into(), Json::Int(t.engine.total_bytes_including_tail() as i64));
+                m.insert("dirty".into(), Json::Bool(t.is_dirty()));
+                m.insert("eol".into(), Json::Str(t.line_ending.label().to_owned()));
+                m.insert("theme".into(), Json::Str(self.theme_kind.name().to_owned()));
+                m.insert("wrap".into(), Json::Bool(self.ui.word_wrap));
+                Json::Obj(m).to_json_string()
+            }
+            "tabs" => {
+                let mut arr = Vec::with_capacity(self.tabs.len());
+                for (i, t) in self.tabs.iter().enumerate() {
+                    let mut m = Json::obj();
+                    m.insert("index".into(), Json::Int(i as i64));
+                    m.insert("active".into(), Json::Bool(i == self.ui.active_tab));
+                    m.insert("title".into(), Json::Str(t.title.clone()));
+                    if let Some(p) = &t.path {
+                        m.insert("path".into(), Json::Str(p.to_string_lossy().into_owned()));
+                    }
+                    m.insert("dirty".into(), Json::Bool(t.is_dirty()));
+                    m.insert("lines".into(), Json::Int(t.engine.line_count() as i64));
+                    m.insert("bytes".into(), Json::Int(t.engine.total_bytes_including_tail() as i64));
+                    arr.push(Json::Obj(m));
+                }
+                let mut root = Json::obj();
+                root.insert("ok".into(), Json::Bool(true));
+                root.insert("tabs".into(), Json::Arr(arr));
+                Json::Obj(root).to_json_string()
+            }
+            "open" => {
+                let Some(path_s) = v.get("path").and_then(|x| x.as_str()) else {
+                    return r#"{"ok":false,"error":"missing path"}"#.to_owned();
+                };
+                let focus = v.get("focus").and_then(|x| x.as_bool()).unwrap_or(true);
+                let line = v.get("line").and_then(|x| x.as_u64()).map(|n| n as usize);
+                self.open_path(Path::new(path_s), focus, line);
+                if focus {
+                    unsafe {
+                        let _ = SetForegroundWindow(self.hwnd);
+                    }
+                }
+                r#"{"ok":true}"#.to_owned()
+            }
+            "read" => {
+                let Some(t) = self.tabs.get(tab_idx) else {
+                    return r#"{"ok":false,"error":"invalid tab"}"#.to_owned();
+                };
+                let total = t.engine.line_count();
+                let start1 = v.get("start_line").and_then(|x| x.as_u64()).unwrap_or(1) as usize;
+                let end1 = v.get("end_line").and_then(|x| x.as_u64()).unwrap_or(total as u64) as usize;
+                let s0 = start1.saturating_sub(1).min(total.saturating_sub(1));
+                let e0 = end1.saturating_sub(1).min(total.saturating_sub(1));
+                let text = if e0 >= s0 {
+                    let bs = t.engine.line_start_byte(s0);
+                    let be = t.engine.line_end_byte(e0, true);
+                    let cap = 2 * 1024 * 1024;
+                    t.engine.slice_to_string(bs, be.min(bs + cap))
+                } else {
+                    String::new()
+                };
+                let mut m = Json::obj();
+                m.insert("ok".into(), Json::Bool(true));
+                m.insert("lines".into(), Json::Int(total as i64));
+                m.insert("start_line".into(), Json::Int((s0 + 1) as i64));
+                m.insert("end_line".into(), Json::Int((e0 + 1) as i64));
+                m.insert("text".into(), Json::Str(text));
+                Json::Obj(m).to_json_string()
+            }
+            "insert" => {
+                let Some(text) = v.get("text").and_then(|x| x.as_str()) else {
+                    return r#"{"ok":false,"error":"missing text"}"#.to_owned();
+                };
+                let Some(t) = self.tabs.get_mut(tab_idx) else {
+                    return r#"{"ok":false,"error":"invalid tab"}"#.to_owned();
+                };
+                let pos = if v.get("end").and_then(|x| x.as_bool()).unwrap_or(false) {
+                    t.engine.len_bytes()
+                } else if let Some(b) = v.get("byte").and_then(|x| x.as_u64()) {
+                    b as usize
+                } else if let Some(l1) = v.get("line").and_then(|x| x.as_u64()) {
+                    let l0 = (l1 as usize).saturating_sub(1).min(t.engine.line_count().saturating_sub(1));
+                    let c1 = v.get("col").and_then(|x| x.as_u64()).unwrap_or(1) as usize;
+                    let ls = t.engine.line_start_byte(l0);
+                    let lt = t.engine.line_text(l0);
+                    let mut bc = 0usize;
+                    for (i, ch) in lt.chars().enumerate() {
+                        if i + 1 >= c1 { break; }
+                        bc += ch.len_utf8();
+                    }
+                    ls + bc
+                } else {
+                    t.cursor
+                };
+                let actual = t.engine.insert(pos, text);
+                t.cursor = actual + text.len();
+                t.anchor = t.cursor;
+                t.revision += 1;
+                t.history.record(t.engine.clone(), t.cursor, t.anchor, "IPC insert", CoalesceKind::None);
+                self.arm_wal_timer();
+                self.request_redraw();
+                let mut m = Json::obj();
+                m.insert("ok".into(), Json::Bool(true));
+                m.insert("byte".into(), Json::Int(actual as i64));
+                Json::Obj(m).to_json_string()
+            }
+            "append" => {
+                let Some(text) = v.get("text").and_then(|x| x.as_str()) else {
+                    return r#"{"ok":false,"error":"missing text"}"#.to_owned();
+                };
+                let Some(t) = self.tabs.get_mut(tab_idx) else {
+                    return r#"{"ok":false,"error":"invalid tab"}"#.to_owned();
+                };
+                let end = t.engine.len_bytes();
+                t.engine.insert(end, text);
+                t.cursor = t.engine.len_bytes();
+                t.anchor = t.cursor;
+                t.revision += 1;
+                t.history.record(t.engine.clone(), t.cursor, t.anchor, "IPC append", CoalesceKind::None);
+                self.arm_wal_timer();
+                self.request_redraw();
+                r#"{"ok":true}"#.to_owned()
+            }
+            "replace_lines" => {
+                let Some(text) = v.get("text").and_then(|x| x.as_str()) else {
+                    return r#"{"ok":false,"error":"missing text"}"#.to_owned();
+                };
+                let Some(s1) = v.get("start_line").and_then(|x| x.as_u64()) else {
+                    return r#"{"ok":false,"error":"missing start_line"}"#.to_owned();
+                };
+                let e1 = v.get("end_line").and_then(|x| x.as_u64()).unwrap_or(s1);
+                let Some(t) = self.tabs.get_mut(tab_idx) else {
+                    return r#"{"ok":false,"error":"invalid tab"}"#.to_owned();
+                };
+                let total = t.engine.line_count();
+                let s0 = (s1 as usize).saturating_sub(1).min(total.saturating_sub(1));
+                let e0 = (e1 as usize).saturating_sub(1).min(total.saturating_sub(1));
+                let bs = t.engine.line_start_byte(s0);
+                let be = t.engine.line_end_byte(e0, false);
+                let after = t.engine.replace(bs, be, text);
+                t.cursor = after;
+                t.anchor = after;
+                t.revision += 1;
+                t.history.record(t.engine.clone(), after, after, "IPC edit", CoalesceKind::None);
+                self.arm_wal_timer();
+                self.request_redraw();
+                r#"{"ok":true}"#.to_owned()
+            }
+            "save" => {
+                let p_opt = v
+                    .get("path")
+                    .and_then(|x| x.as_str())
+                    .map(PathBuf::from)
+                    .or_else(|| self.tabs.get(tab_idx).and_then(|t| t.path.clone()));
+                let Some(p) = p_opt else {
+                    return r#"{"ok":false,"error":"no path for untitled tab"}"#.to_owned();
+                };
+                let ok = self.save_tab_to_path(tab_idx, &p);
+                let mut m = Json::obj();
+                m.insert("ok".into(), Json::Bool(ok));
+                Json::Obj(m).to_json_string()
+            }
+            "goto" => {
+                let line = v.get("line").and_then(|x| x.as_u64()).unwrap_or(1) as usize;
+                let col = v.get("col").and_then(|x| x.as_u64()).unwrap_or(1) as usize;
+                if tab_idx < self.tabs.len() {
+                    self.ui.active_tab = tab_idx;
+                    self.goto_line(line, col);
+                    r#"{"ok":true}"#.to_owned()
+                } else {
+                    r#"{"ok":false,"error":"invalid tab"}"#.to_owned()
+                }
+            }
+            "search" => {
+                let Some(q) = v.get("query").and_then(|x| x.as_str()) else {
+                    return r#"{"ok":false,"error":"missing query"}"#.to_owned();
+                };
+                let Some(t) = self.tabs.get(tab_idx) else {
+                    return r#"{"ok":false,"error":"invalid tab"}"#.to_owned();
+                };
+                let opts = SearchOptions {
+                    regex: v.get("regex").and_then(|x| x.as_bool()).unwrap_or(false),
+                    case_sensitive: v.get("case").and_then(|x| x.as_bool()).unwrap_or(false),
+                    max_results: v.get("max").and_then(|x| x.as_u64()).unwrap_or(100) as usize,
+                };
+                match find_all(&t.engine, q, opts) {
+                    Ok(hits) => {
+                        let arr = hits
+                            .into_iter()
+                            .map(|h| {
+                                let (ln, cb) = t.engine.byte_to_line_col(h.start);
+                                let mut o = Json::obj();
+                                o.insert("line".into(), Json::Int((ln + 1) as i64));
+                                o.insert("col_byte".into(), Json::Int((cb + 1) as i64));
+                                o.insert("start".into(), Json::Int(h.start as i64));
+                                o.insert("end".into(), Json::Int(h.end as i64));
+                                Json::Obj(o)
+                            })
+                            .collect();
+                        let mut root = Json::obj();
+                        root.insert("ok".into(), Json::Bool(true));
+                        root.insert("matches".into(), Json::Arr(arr));
+                        Json::Obj(root).to_json_string()
+                    }
+                    Err(e) => {
+                        let mut root = Json::obj();
+                        root.insert("ok".into(), Json::Bool(false));
+                        root.insert("error".into(), Json::Str(e));
+                        Json::Obj(root).to_json_string()
+                    }
+                }
+            }
+            "history" => {
+                let Some(t) = self.tabs.get(tab_idx) else {
+                    return r#"{"ok":false,"error":"invalid tab"}"#.to_owned();
+                };
+                let arr = t
+                    .history
+                    .outline()
+                    .into_iter()
+                    .map(|e| {
+                        let mut o = Json::obj();
+                        o.insert("id".into(), Json::Int(e.id as i64));
+                        if let Some(p) = e.parent {
+                            o.insert("parent".into(), Json::Int(p as i64));
+                        }
+                        o.insert("current".into(), Json::Bool(e.is_current));
+                        o.insert("saved".into(), Json::Bool(e.saved));
+                        o.insert("label".into(), Json::Str(e.label));
+                        o.insert("bytes".into(), Json::Int(e.bytes as i64));
+                        o.insert("lines".into(), Json::Int(e.lines as i64));
+                        Json::Obj(o)
+                    })
+                    .collect();
+                let mut root = Json::obj();
+                root.insert("ok".into(), Json::Bool(true));
+                root.insert("nodes".into(), Json::Arr(arr));
+                Json::Obj(root).to_json_string()
+            }
+            "undo" => { self.undo(); r#"{"ok":true}"#.to_owned() }
+            "redo" => { self.redo(); r#"{"ok":true}"#.to_owned() }
+            "theme" => {
+                if let Some(name) = v.get("name").and_then(|x| x.as_str()) {
+                    self.set_theme(ThemeKind::from_name(name));
+                } else {
+                    self.set_theme(self.theme_kind.next());
+                }
+                let mut root = Json::obj();
+                root.insert("ok".into(), Json::Bool(true));
+                root.insert("theme".into(), Json::Str(self.theme_kind.name().to_owned()));
+                Json::Obj(root).to_json_string()
+            }
+            "wrap" => {
+                if let Some(b) = v.get("enabled").and_then(|x| x.as_bool()) {
+                    self.ui.word_wrap = b;
+                    self.settings.word_wrap = b;
+                    self.painter.invalidate_cache();
+                    self.request_redraw();
+                } else {
+                    self.toggle_wrap();
+                }
+                let mut root = Json::obj();
+                root.insert("ok".into(), Json::Bool(true));
+                root.insert("wrap".into(), Json::Bool(self.ui.word_wrap));
+                Json::Obj(root).to_json_string()
+            }
+            "close" => {
+                unsafe {
+                    let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+                r#"{"ok":true}"#.to_owned()
+            }
+            _ => r#"{"ok":false,"error":"unknown cmd"}"#.to_owned(),
+        }
+    }
+}
+
+#[inline]
+fn ctrl_down() -> bool {
+    unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 }
+}
+
+#[inline]
+fn shift_down() -> bool {
+    unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 }
+}
+
+#[inline]
+fn alt_down() -> bool {
+    unsafe { (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 }
+}
+
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    if let Some(s) = path.to_str() {
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
+fn to_wide_str(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn set_clipboard_text(hwnd: HWND, text: &str) -> bool {
+    let wide = to_wide_str(text);
+    let byte_len = wide.len() * 2;
+    unsafe {
+        if OpenClipboard(Some(hwnd)).is_err() {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, byte_len) else {
+            let _ = CloseClipboard();
+            return false;
+        };
+        let dst = GlobalLock(hmem) as *mut u16;
+        if !dst.is_null() {
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+            let _ = GlobalUnlock(hmem);
+            let _ = SetClipboardData(CF_UNICODETEXT_U32, Some(windows::Win32::Foundation::HANDLE(hmem.0)));
+        }
+        let _ = CloseClipboard();
+    }
+    true
+}
+
+fn get_clipboard_text(hwnd: HWND) -> Option<String> {
+    unsafe {
+        OpenClipboard(Some(hwnd)).ok()?;
+        let handle = GetClipboardData(CF_UNICODETEXT_U32).ok()?;
+        let hmem = HGLOBAL(handle.0);
+        let ptr = GlobalLock(hmem) as *const u16;
+        if ptr.is_null() {
+            let _ = CloseClipboard();
+            return None;
+        }
+        let mut len = 0usize;
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(ptr, len);
+        let out = String::from_utf16_lossy(slice);
+        let _ = GlobalUnlock(hmem);
+        let _ = CloseClipboard();
+        Some(out)
+    }
+}

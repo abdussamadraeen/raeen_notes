@@ -1,0 +1,530 @@
+#![windows_subsystem = "windows"]
+
+mod editor_state;
+mod file_reader;
+mod live_bridge;
+mod screen_painter;
+mod storage_dir;
+mod theme;
+mod window_app;
+
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+
+use slate_core::{
+    bench_suite::run_synthetic_bench, find_all, replace_all, Json, SafetyLog, SearchOptions,
+    TextEngine,
+};
+use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+use windows::Win32::System::Console::{GetStdHandle, STD_OUTPUT_HANDLE};
+
+use crate::file_reader::{load_file, save_atomic};
+use crate::live_bridge::send_request;
+use crate::storage_dir::AppPaths;
+
+fn ensure_console_if_needed() {
+    unsafe {
+        let h = GetStdHandle(STD_OUTPUT_HANDLE);
+        let has_pipe = h.map(|x| !x.is_invalid() && !x.0.is_null()).unwrap_or(false);
+        if !has_pipe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        let _ = window_app::run_gui(Vec::new());
+        return;
+    }
+
+    match args[0].as_str() {
+        "help" | "--help" | "-h" => {
+            ensure_console_if_needed();
+            print_help();
+        }
+        "version" | "--version" | "-v" => {
+            ensure_console_if_needed();
+            println!("slate 0.1.0");
+        }
+        "read" => {
+            ensure_console_if_needed();
+            if let Err(e) = cmd_read(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
+        "write" => {
+            ensure_console_if_needed();
+            if let Err(e) = cmd_write(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
+        "edit" => {
+            ensure_console_if_needed();
+            if let Err(e) = cmd_edit(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
+        "search" => {
+            ensure_console_if_needed();
+            if let Err(e) = cmd_search(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
+        "info" => {
+            ensure_console_if_needed();
+            if let Err(e) = cmd_info(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
+        "recover" => {
+            ensure_console_if_needed();
+            if let Err(e) = cmd_recover(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
+        "bench" => {
+            ensure_console_if_needed();
+            cmd_bench(&args[1..]);
+        }
+        "live" => {
+            ensure_console_if_needed();
+            if let Err(e) = cmd_live(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
+        "--new-window" => {
+            let files: Vec<PathBuf> = args[1..].iter().map(PathBuf::from).collect();
+            let _ = window_app::run_gui(files);
+        }
+        _ => {
+            // Try forwarding file open to an existing running window first (instant single-instance!).
+            let files: Vec<PathBuf> = args
+                .iter()
+                .filter(|a| *a != "--new-window")
+                .map(|s| PathBuf::from(s))
+                .collect();
+            if !args.iter().any(|a| a == "--new-window") {
+                if send_request(r#"{"cmd":"ping"}"#).is_ok() {
+                    for f in &files {
+                        let abs = f.canonicalize().unwrap_or_else(|_| f.clone());
+                        let mut m = Json::obj();
+                        m.insert("cmd".into(), Json::Str("open".into()));
+                        m.insert("path".into(), Json::Str(abs.to_string_lossy().into_owned()));
+                        m.insert("focus".into(), Json::Bool(true));
+                        let _ = send_request(&Json::Obj(m).to_json_string());
+                    }
+                    return;
+                }
+            }
+            let _ = window_app::run_gui(files);
+        }
+    }
+}
+
+fn print_help() {
+    println!(
+        "slate 0.1.0\n\
+         \n\
+         GUI:\n\
+         \tslate [file ...] [--new-window]\n\
+         \n\
+         CLI (files):\n\
+         \tslate read <file> [--lines A:B] [--json]\n\
+         \tslate write <file> [--text STR | --stdin]\n\
+         \tslate edit <file> [--lines A:B | --insert N | --append | --replace OLD NEW] [--text STR | --stdin]\n\
+         \tslate search <file> <query> [--regex] [--case] [--max N] [--json]\n\
+         \tslate info <file> [--json]\n\
+         \tslate recover [--list | --restore <id> <out>]\n\
+         \tslate bench [mb]\n\
+         \n\
+         Live IPC (running window):\n\
+         \tslate live <ping|status|tabs|open|read|insert|replace_lines|append|search|save|goto|history|undo|redo|focus|close> [json-or-args]"
+    );
+}
+
+fn cmd_read(args: &[String]) -> Result<(), String> {
+    let path = args.first().ok_or("missing file path")?;
+    let mut lines_spec: Option<(usize, usize)> = None;
+    let mut as_json = false;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--lines" => {
+                let spec = args.get(i + 1).ok_or("missing A:B for --lines")?;
+                lines_spec = Some(parse_line_range(spec)?);
+                i += 2;
+            }
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            other => return Err(format!("unknown flag: {other}")),
+        }
+    }
+    let loaded = load_file(Path::new(path)).map_err(|e| e.to_string())?;
+    let mut engine = loaded.engine;
+    engine.finish_indexing();
+    let total = engine.line_count();
+    let (s1, e1) = lines_spec.unwrap_or((1, total));
+    let s0 = s1.saturating_sub(1).min(total.saturating_sub(1));
+    let e0 = e1.saturating_sub(1).min(total.saturating_sub(1));
+    let text = if e0 >= s0 {
+        let bs = engine.line_start_byte(s0);
+        let be = engine.line_end_byte(e0, true);
+        engine.slice_to_string(bs, be)
+    } else {
+        String::new()
+    };
+    if as_json {
+        let mut m = Json::obj();
+        m.insert("path".into(), Json::Str(path.clone()));
+        m.insert("lines".into(), Json::Int(total as i64));
+        m.insert("bytes".into(), Json::Int(engine.len_bytes() as i64));
+        m.insert("start_line".into(), Json::Int((s0 + 1) as i64));
+        m.insert("end_line".into(), Json::Int((e0 + 1) as i64));
+        m.insert("text".into(), Json::Str(text));
+        println!("{}", Json::Obj(m).to_json_string());
+    } else {
+        print!("{text}");
+    }
+    Ok(())
+}
+
+fn cmd_write(args: &[String]) -> Result<(), String> {
+    let path = args.first().ok_or("missing file path")?;
+    let mut text: Option<String> = None;
+    let mut use_stdin = false;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--text" => {
+                text = Some(args.get(i + 1).ok_or("missing --text value")?.clone());
+                i += 2;
+            }
+            "--stdin" => {
+                use_stdin = true;
+                i += 1;
+            }
+            other => return Err(format!("unknown flag: {other}")),
+        }
+    }
+    let body = if use_stdin {
+        let mut s = String::new();
+        io::stdin().read_to_string(&mut s).map_err(|e| e.to_string())?;
+        s
+    } else {
+        text.unwrap_or_default()
+    };
+    let engine = TextEngine::from_text(&body);
+    save_atomic(Path::new(path), &engine, false).map_err(|e| e.to_string())?;
+    println!("{{\"ok\":true,\"bytes\":{}}}", engine.len_bytes());
+    Ok(())
+}
+
+fn cmd_edit(args: &[String]) -> Result<(), String> {
+    let path = args.first().ok_or("missing file path")?;
+    let mut lines_spec: Option<(usize, usize)> = None;
+    let mut insert_line: Option<usize> = None;
+    let mut append = false;
+    let mut replace_pair: Option<(String, String)> = None;
+    let mut text: Option<String> = None;
+    let mut use_stdin = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--lines" => {
+                lines_spec = Some(parse_line_range(args.get(i + 1).ok_or("missing A:B")?)?);
+                i += 2;
+            }
+            "--insert" => {
+                insert_line = Some(args.get(i + 1).ok_or("missing line")?.parse().map_err(|_| "invalid line")?);
+                i += 2;
+            }
+            "--append" => {
+                append = true;
+                i += 1;
+            }
+            "--replace" => {
+                let old = args.get(i + 1).ok_or("missing OLD")?.clone();
+                let new = args.get(i + 2).ok_or("missing NEW")?.clone();
+                replace_pair = Some((old, new));
+                i += 3;
+            }
+            "--text" => {
+                text = Some(args.get(i + 1).ok_or("missing --text value")?.clone());
+                i += 2;
+            }
+            "--stdin" => {
+                use_stdin = true;
+                i += 1;
+            }
+            other => return Err(format!("unknown flag: {other}")),
+        }
+    }
+
+    let payload = if use_stdin {
+        let mut s = String::new();
+        io::stdin().read_to_string(&mut s).map_err(|e| e.to_string())?;
+        s
+    } else {
+        text.unwrap_or_default()
+    };
+
+    let loaded = load_file(Path::new(path)).map_err(|e| e.to_string())?;
+    let mut engine = loaded.engine;
+    engine.finish_indexing();
+
+    let count = if let Some((old, new)) = replace_pair {
+        replace_all(&mut engine, &old, &new, SearchOptions::default())?
+    } else if let Some((s1, e1)) = lines_spec {
+        let total = engine.line_count();
+        let s0 = s1.saturating_sub(1).min(total.saturating_sub(1));
+        let e0 = e1.saturating_sub(1).min(total.saturating_sub(1));
+        let bs = engine.line_start_byte(s0);
+        let be = engine.line_end_byte(e0, false);
+        engine.replace(bs, be, &payload);
+        1
+    } else if let Some(ln) = insert_line {
+        let l0 = ln.saturating_sub(1).min(engine.line_count().saturating_sub(1));
+        let bs = engine.line_start_byte(l0);
+        engine.insert(bs, &payload);
+        1
+    } else if append {
+        let end = engine.len_bytes();
+        engine.insert(end, &payload);
+        1
+    } else {
+        return Err("specify --lines, --insert, --append, or --replace".to_owned());
+    };
+
+    save_atomic(Path::new(path), &engine, loaded.has_bom).map_err(|e| e.to_string())?;
+    println!(
+        "{{\"ok\":true,\"edits\":{count},\"bytes\":{},\"lines\":{}}}",
+        engine.len_bytes(),
+        engine.line_count()
+    );
+    Ok(())
+}
+
+fn cmd_search(args: &[String]) -> Result<(), String> {
+    if args.len() < 2 {
+        return Err("usage: slate search <file> <query> [--regex] [--case] [--max N] [--json]".to_owned());
+    }
+    let path = &args[0];
+    let query = &args[1];
+    let mut opts = SearchOptions {
+        case_sensitive: false,
+        regex: false,
+        max_results: 200,
+    };
+    let mut as_json = false;
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--regex" => { opts.regex = true; i += 1; }
+            "--case" => { opts.case_sensitive = true; i += 1; }
+            "--max" => {
+                opts.max_results = args.get(i + 1).ok_or("missing --max")?.parse().map_err(|_| "invalid --max")?;
+                i += 2;
+            }
+            "--json" => { as_json = true; i += 1; }
+            other => return Err(format!("unknown flag: {other}")),
+        }
+    }
+    let loaded = load_file(Path::new(path)).map_err(|e| e.to_string())?;
+    let mut engine = loaded.engine;
+    engine.finish_indexing();
+    let hits = find_all(&engine, query, opts)?;
+    if as_json {
+        let arr = hits
+            .iter()
+            .map(|h| {
+                let (ln, cb) = engine.byte_to_line_col(h.start);
+                let mut m = Json::obj();
+                m.insert("line".into(), Json::Int((ln + 1) as i64));
+                m.insert("col_byte".into(), Json::Int((cb + 1) as i64));
+                m.insert("start".into(), Json::Int(h.start as i64));
+                m.insert("end".into(), Json::Int(h.end as i64));
+                m.insert("text".into(), Json::Str(engine.line_text(ln)));
+                Json::Obj(m)
+            })
+            .collect();
+        let mut root = Json::obj();
+        root.insert("count".into(), Json::Int(hits.len() as i64));
+        root.insert("matches".into(), Json::Arr(arr));
+        println!("{}", Json::Obj(root).to_json_string());
+    } else {
+        for h in hits {
+            let (ln, _) = engine.byte_to_line_col(h.start);
+            println!("{}: {}", ln + 1, engine.line_text(ln));
+        }
+    }
+    Ok(())
+}
+
+fn cmd_info(args: &[String]) -> Result<(), String> {
+    let path = args.first().ok_or("missing file path")?;
+    let as_json = args.iter().any(|a| a == "--json");
+    let loaded = load_file(Path::new(path)).map_err(|e| e.to_string())?;
+    let mut engine = loaded.engine;
+    engine.finish_indexing();
+    let eol = engine.detect_line_ending().label();
+    let crc = format!("{:08x}", engine.crc32c());
+    if as_json {
+        let mut m = Json::obj();
+        m.insert("path".into(), Json::Str(path.clone()));
+        m.insert("bytes".into(), Json::Int(engine.len_bytes() as i64));
+        m.insert("utf16".into(), Json::Int(engine.len_utf16() as i64));
+        m.insert("lines".into(), Json::Int(engine.line_count() as i64));
+        m.insert("eol".into(), Json::Str(eol.into()));
+        m.insert("bom".into(), Json::Bool(loaded.has_bom));
+        m.insert("mmap".into(), Json::Bool(loaded.used_mmap));
+        m.insert("crc32c".into(), Json::Str(crc));
+        println!("{}", Json::Obj(m).to_json_string());
+    } else {
+        println!(
+            "{path}\n  bytes: {}\n  lines: {}\n  eol: {eol}\n  bom: {}\n  mmap: {}\n  crc32c: {crc}",
+            engine.len_bytes(),
+            engine.line_count(),
+            loaded.has_bom,
+            loaded.used_mmap
+        );
+    }
+    Ok(())
+}
+
+fn cmd_recover(args: &[String]) -> Result<(), String> {
+    let paths = AppPaths::resolve();
+    if args.first().map(|s| s.as_str()) == Some("--restore") {
+        let id = args.get(1).ok_or("missing recovery id")?;
+        let out = args.get(2).ok_or("missing output path")?;
+        let log = paths.recovery_path_for_id(id);
+        let rec = SafetyLog::replay(&log).map_err(|e| e.to_string())?;
+        save_atomic(Path::new(out), &rec.text, false).map_err(|e| e.to_string())?;
+        println!("{{\"ok\":true,\"bytes\":{},\"out\":\"{}\"}}", rec.text.len_bytes(), out);
+        return Ok(());
+    }
+    let files = paths.list_recovery_files();
+    if files.is_empty() {
+        println!("no recovery logs");
+        return Ok(());
+    }
+    for (id, p) in files {
+        match SafetyLog::replay(&p) {
+            Ok(rec) => println!(
+                "{id}\t{} B\t{} records\tcorrupt_tail={}\t{:?}",
+                rec.text.len_bytes(),
+                rec.records_replayed,
+                rec.skipped_corrupt_tail,
+                rec.file_path
+            ),
+            Err(e) => println!("{id}\tunreadable: {e}"),
+        }
+    }
+    Ok(())
+}
+
+fn cmd_bench(args: &[String]) {
+    let mb: usize = args.first().and_then(|s| s.parse().ok()).unwrap_or(64);
+    let target = mb.clamp(1, 512) * 1024 * 1024;
+    let r = run_synthetic_bench(target);
+    println!(
+        "size:       {:.1} MB ({} lines)\n\
+         index:      {:.2} ms ({:.0} MB/s)\n\
+         1k lookups: {:.3} ms\n\
+         100k edits: {:.2} ms\n\
+         search:     {:.2} ms ({} hits)",
+        r.bytes as f64 / (1024.0 * 1024.0),
+        r.lines,
+        r.index_ms,
+        r.throughput_mb_s,
+        r.lookup_1k_ms,
+        r.edit_100k_ms,
+        r.search_ms,
+        r.search_hits
+    );
+}
+
+fn cmd_live(args: &[String]) -> Result<(), String> {
+    let sub = args.first().ok_or("missing live command")?;
+    let json = if sub.starts_with('{') {
+        sub.clone()
+    } else {
+        let mut m = Json::obj();
+        m.insert("cmd".into(), Json::Str(sub.clone()));
+        match sub.as_str() {
+            "open" => {
+                let p = args.get(1).ok_or("missing path")?;
+                let abs = Path::new(p).canonicalize().unwrap_or_else(|_| PathBuf::from(p));
+                m.insert("path".into(), Json::Str(abs.to_string_lossy().into_owned()));
+                if let Some(ln) = args.get(2).and_then(|s| s.parse::<i64>().ok()) {
+                    m.insert("line".into(), Json::Int(ln));
+                }
+            }
+            "read" => {
+                if let Some(spec) = args.get(1) {
+                    let (a, b) = parse_line_range(spec)?;
+                    m.insert("start_line".into(), Json::Int(a as i64));
+                    m.insert("end_line".into(), Json::Int(b as i64));
+                }
+            }
+            "append" => {
+                let txt = args.get(1).ok_or("missing text")?;
+                m.insert("text".into(), Json::Str(txt.clone()));
+            }
+            "goto" => {
+                let ln = args.get(1).ok_or("missing line")?.parse::<i64>().map_err(|_| "invalid line")?;
+                m.insert("line".into(), Json::Int(ln));
+                if let Some(c) = args.get(2).and_then(|s| s.parse::<i64>().ok()) {
+                    m.insert("col".into(), Json::Int(c));
+                }
+            }
+            "search" => {
+                let q = args.get(1).ok_or("missing query")?;
+                m.insert("query".into(), Json::Str(q.clone()));
+            }
+            "save" => {
+                if let Some(p) = args.get(1) {
+                    m.insert("path".into(), Json::Str(p.clone()));
+                }
+            }
+            "theme" => {
+                if let Some(t) = args.get(1) {
+                    m.insert("name".into(), Json::Str(t.clone()));
+                }
+            }
+            "wrap" => {
+                if let Some(v) = args.get(1) {
+                    let on = matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes");
+                    m.insert("enabled".into(), Json::Bool(on));
+                }
+            }
+            _ => {}
+        }
+        Json::Obj(m).to_json_string()
+    };
+    let resp = send_request(&json)?;
+    println!("{resp}");
+    Ok(())
+}
+
+fn parse_line_range(spec: &str) -> Result<(usize, usize), String> {
+    if let Some((a, b)) = spec.split_once(':') {
+        let start = a.parse::<usize>().map_err(|_| "invalid start line")?;
+        let end = b.parse::<usize>().map_err(|_| "invalid end line")?;
+        Ok((start, end))
+    } else {
+        let n = spec.parse::<usize>().map_err(|_| "invalid line")?;
+        Ok((n, n))
+    }
+}
