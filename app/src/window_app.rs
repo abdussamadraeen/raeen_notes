@@ -5,9 +5,9 @@ use std::thread;
 use std::time::Instant;
 
 use slate_core::{
-    find_all, next_grapheme, next_word, prev_grapheme, prev_word, word_range_at, CoalesceKind,
-    DisplayMap, HistoryTree, Json, LineEnding, MacroOp, MacroRecorder, SafetyLog, SearchOptions,
-    TextEngine,
+    find_all, next_grapheme, next_word, parse_task_prefix, prev_grapheme, prev_word,
+    toggle_task_line, word_range_at, CoalesceKind, DisplayMap, HistoryTree, Json, LineEnding,
+    MacroOp, MacroRecorder, SafetyLog, SearchOptions, TextEngine,
 };
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HGLOBAL, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -36,10 +36,10 @@ use windows::Win32::UI::Input::Ime::{
     COMPOSITIONFORM, GCS_COMPSTR, GCS_RESULTSTR,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F2, VK_F3,
-    VK_F5, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB,
-    VK_UP,
+    GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, UnregisterHotKey,
+    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_BACK,
+    VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F2, VK_F3, VK_F5, VK_HOME,
+    VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -52,7 +52,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_SIZEWE, IDNO, IDYES, MB_ICONQUESTION, MB_YESNOCANCEL, MSG, NCCALCSIZE_PARAMS, SC_MAXIMIZE,
     SC_MINIMIZE, SC_RESTORE, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYSIZEFRAME, SW_MAXIMIZE,
     SW_RESTORE, SW_SHOW, WINDOWPLACEMENT, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
-    WM_DROPFILES, WM_ERASEBKGND, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+    WM_DROPFILES, WM_ERASEBKGND, WM_HOTKEY, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
     WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_PAINT, WM_SETFOCUS,
@@ -62,16 +62,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::editor_state::{
-    filter_palette, CaptionBtn, HitRegion, OverlayKind, SplitMode, StatusAction, TabDoc, UiSnapshot,
+    filter_palette, CaptionBtn, EditorPopupKind, HitRegion, InlinePopupState, OverlayKind,
+    SplitMode, StatusAction, TabDoc, UiSnapshot, VaultUiState, VaultView,
 };
 use crate::file_reader::{file_stamp, load_file, save_atomic};
 use crate::live_bridge::{start_server, IpcRequest, WM_APP_INDEX_CHUNK, WM_APP_IPC};
 use crate::screen_painter::ScreenPainter;
 use crate::storage_dir::{AppPaths, AppSettings, SessionState, SessionTab};
 use crate::theme::ThemeKind;
+use crate::vault_painter::{filter_slash_options, filter_wikilinks};
+use crate::vault_store::{local_now_parts, VaultStore};
 
 const TIMER_CARET: usize = 1;
 const TIMER_ANIM: usize = 2;
+const HOTKEY_QUICK_CAPTURE: i32 = 1;
 const TIMER_WATCH: usize = 3;
 const TIMER_WAL: usize = 4;
 
@@ -112,6 +116,7 @@ struct WindowState {
     width_px: u32,
     height_px: u32,
     theme_kind: ThemeKind,
+    vault: VaultStore,
 }
 
 pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
@@ -213,7 +218,20 @@ pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
         history_hover: None,
         find: Default::default(),
         toast: None,
+        vault: {
+            let (cal_year, cal_month, _, _, _) = local_now_parts();
+            VaultUiState {
+                open: settings.vault_open,
+                cal_year,
+                cal_month,
+                ..Default::default()
+            }
+        },
+        popup: InlinePopupState::default(),
     };
+
+    let vault_root = paths.resolve_vault_dir(&settings);
+    let vault = VaultStore::open(&paths.vault_db_file, vault_root);
 
     let mut state = Box::new(WindowState {
         hwnd,
@@ -242,6 +260,7 @@ pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
         width_px,
         height_px,
         theme_kind,
+        vault,
     });
 
     state.restore_session();
@@ -253,6 +272,10 @@ pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
         state.untitled_seq += 1;
         state.tabs.push(TabDoc::new_empty(id, "Untitled".to_owned()));
     }
+    if state.ui.vault.open {
+        let _ = state.refresh_vault(false);
+    }
+    state.refresh_related_notes();
 
     let maximized = state.settings.maximized;
     let raw_ptr = Box::into_raw(state);
@@ -264,6 +287,12 @@ pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
         st.render_now();
         let _ = ShowWindow(hwnd, if maximized { SW_MAXIMIZE } else { SW_SHOW });
         let _ = SetForegroundWindow(hwnd);
+        let _ = RegisterHotKey(
+            Some(hwnd),
+            HOTKEY_QUICK_CAPTURE,
+            MOD_ALT | MOD_CONTROL | MOD_NOREPEAT,
+            VK_SPACE.0 as u32,
+        );
         SetTimer(Some(hwnd), TIMER_CARET, 530, None);
         SetTimer(Some(hwnd), TIMER_WATCH, 2000, None);
         st.kick_lazy_indexer_if_needed();
@@ -483,8 +512,15 @@ unsafe extern "system" fn wnd_proc(
                     }
                     st.wal_timer_armed = false;
                     st.flush_recovery_logs();
+                    st.refresh_related_notes();
                 }
                 _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_HOTKEY => {
+            if wparam.0 as i32 == HOTKEY_QUICK_CAPTURE {
+                st.open_quick_capture_from_hotkey();
             }
             LRESULT(0)
         }
@@ -650,6 +686,14 @@ unsafe extern "system" fn wnd_proc(
                 let idx = st.editing_tab_idx();
                 st.tabs[idx].scroll_x = (st.tabs[idx].scroll_x + lines_delta * 24.0).max(0.0);
                 st.request_redraw();
+            } else if st.ui.vault.open && xd < st.painter.last_metrics.vault_w {
+                let max_scroll = (st.ui.vault.notes.len() as f32 * 78.0 - 200.0).max(0.0);
+                st.ui.vault.drawer_scroll = (st.ui.vault.drawer_scroll + lines_delta * 38.0).clamp(0.0, max_scroll);
+                st.request_redraw();
+            } else if st.ui.vault.open && st.ui.vault.view == VaultView::Tasks {
+                let max_scroll = (st.ui.vault.tasks.len() as f32 * 40.0 - 200.0).max(0.0);
+                st.ui.vault.workspace_scroll = (st.ui.vault.workspace_scroll + lines_delta * 38.0).clamp(0.0, max_scroll);
+                st.request_redraw();
             } else if st.ui.history_open && xd >= st.painter.last_metrics.history_x {
                 let max_h = (st.active_tab().history.node_count() as f32 * 28.0 - 120.0).max(0.0);
                 st.ui.history_scroll = (st.ui.history_scroll + lines_delta * 28.0).clamp(0.0, max_h);
@@ -692,6 +736,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_DESTROY => {
             unsafe {
+                let _ = UnregisterHotKey(Some(hwnd), HOTKEY_QUICK_CAPTURE);
                 PostQuitMessage(0);
             }
             LRESULT(0)
@@ -703,13 +748,14 @@ unsafe extern "system" fn wnd_proc(
 impl WindowState {
     #[inline]
     fn editing_tab_idx(&self) -> usize {
+        let max_idx = self.tabs.len().saturating_sub(1);
         if self.ui.split_mode == SplitMode::SideBySide && self.ui.focused_pane == 1 {
             self.ui
                 .split_tab
                 .unwrap_or(self.ui.active_tab)
-                .min(self.tabs.len() - 1)
+                .min(max_idx)
         } else {
-            self.ui.active_tab.min(self.tabs.len() - 1)
+            self.ui.active_tab.min(max_idx)
         }
     }
 
@@ -939,6 +985,8 @@ impl WindowState {
             self.ui.hover_scroll,
             self.ui.hover_status,
             self.ui.history_hover,
+            self.ui.vault.hover_card,
+            self.ui.vault.graph_hover,
         );
         self.ui.hover_tab = None;
         self.ui.hover_tab_close = None;
@@ -949,6 +997,8 @@ impl WindowState {
         self.ui.hover_scroll = false;
         self.ui.hover_status = None;
         self.ui.history_hover = None;
+        self.ui.vault.hover_card = None;
+        self.ui.vault.graph_hover = None;
 
         let cursor_id = match hit {
             HitRegion::Tab(i) => { self.ui.hover_tab = Some(i); IDC_ARROW }
@@ -959,6 +1009,7 @@ impl WindowState {
             }
             HitRegion::NewTab => { self.ui.hover_new_tab = true; IDC_ARROW }
             HitRegion::NewGhostTab => { self.ui.hover_new_ghost = true; IDC_ARROW }
+            HitRegion::VaultToggleBtn => { self.ui.hover_tab_nav = Some(-2); IDC_ARROW }
             HitRegion::TabScrollLeft => { self.ui.hover_tab_nav = Some(-1); IDC_ARROW }
             HitRegion::TabScrollRight => { self.ui.hover_tab_nav = Some(1); IDC_ARROW }
             HitRegion::Caption(b) => { self.ui.hover_caption = Some(b); IDC_ARROW }
@@ -966,6 +1017,18 @@ impl WindowState {
             HitRegion::Splitter => IDC_SIZEWE,
             HitRegion::Status(act) => { self.ui.hover_status = Some(act); IDC_ARROW }
             HitRegion::HistoryNode(id) => { self.ui.history_hover = Some(id); IDC_ARROW }
+            HitRegion::VaultCard(i)
+            | HitRegion::VaultCardPin(i)
+            | HitRegion::VaultCardColor(i)
+            | HitRegion::VaultCardTrash(i) => {
+                self.ui.vault.hover_card = Some(i);
+                IDC_ARROW
+            }
+            HitRegion::VaultGraphNode(i) => {
+                self.ui.vault.graph_hover = Some(i);
+                IDC_ARROW
+            }
+            HitRegion::VaultSearchBox => IDC_IBEAM,
             HitRegion::EditorPane(_) | HitRegion::FindQueryInput | HitRegion::FindReplaceInput => IDC_IBEAM,
             HitRegion::Gutter(_) | HitRegion::GutterFold(_, _) => IDC_ARROW,
             _ => IDC_ARROW,
@@ -985,6 +1048,8 @@ impl WindowState {
             self.ui.hover_scroll,
             self.ui.hover_status,
             self.ui.history_hover,
+            self.ui.vault.hover_card,
+            self.ui.vault.graph_hover,
         );
         if prev != next {
             self.request_redraw();
@@ -1017,9 +1082,16 @@ impl WindowState {
                 if i < self.tabs.len() {
                     self.ui.active_tab = i;
                     self.ui.focused_pane = 0;
+                    self.ui.vault.search_focused = false;
+                    self.ui.vault.related_open = false;
+                    self.ui.popup.kind = EditorPopupKind::None;
+                    if !matches!(self.ui.vault.view, VaultView::Notes | VaultView::Trash) {
+                        self.ui.vault.view = VaultView::Notes;
+                    }
                     self.painter.invalidate_cache();
                     self.update_find_matches();
                     self.kick_lazy_indexer_if_needed();
+                    self.refresh_related_notes();
                     self.reset_caret_blink();
                     self.sync_window_title();
                     self.request_redraw();
@@ -1028,6 +1100,11 @@ impl WindowState {
             HitRegion::TabClose(i) => self.close_tab(i),
             HitRegion::NewTab => self.new_tab(false),
             HitRegion::NewGhostTab => self.new_tab(true),
+            HitRegion::VaultToggleBtn => self.toggle_vault(),
+            HitRegion::Status(StatusAction::RelatedChip) => {
+                self.ui.vault.related_open = !self.ui.vault.related_open;
+                self.request_redraw();
+            }
             HitRegion::Status(StatusAction::LineCol) => self.open_overlay(OverlayKind::GoToLine),
             HitRegion::Status(StatusAction::Eol) => self.toggle_line_ending(),
             HitRegion::Status(StatusAction::Zoom) => self.set_font_size(14.0),
@@ -1134,7 +1211,10 @@ impl WindowState {
             }
             HitRegion::EditorPane(pane) | HitRegion::Gutter(pane) => {
                 self.ui.focused_pane = pane;
-                if matches!(self.ui.overlay, OverlayKind::Palette | OverlayKind::GoToLine | OverlayKind::Shortcuts | OverlayKind::TabSwitcher) {
+                self.ui.vault.search_focused = false;
+                self.ui.vault.related_open = false;
+                self.ui.popup.kind = EditorPopupKind::None;
+                if matches!(self.ui.overlay, OverlayKind::Palette | OverlayKind::GoToLine | OverlayKind::Shortcuts | OverlayKind::TabSwitcher | OverlayKind::QuickCapture) {
                     self.ui.overlay = OverlayKind::None;
                 }
                 let now = Instant::now();
@@ -1152,6 +1232,16 @@ impl WindowState {
                 let pos = self.painter.hit_test_editor_dip(x, y, pane, &tab_copy, &ui_copy);
 
                 let clicks = self.click_count;
+                if clicks == 1 && !alt && !shift && !ctrl_down() {
+                    if self.handle_markdown_checkbox_click(pos) {
+                        return;
+                    }
+                }
+                if clicks == 1 && ctrl_down() && !alt {
+                    if self.handle_wikilink_ctrl_click(pos) {
+                        return;
+                    }
+                }
                 let hwnd = self.hwnd;
                 let mut start_drag = false;
                 let tab = self.active_tab_mut();
@@ -1193,7 +1283,9 @@ impl WindowState {
                 self.reset_caret_blink();
                 self.request_redraw();
             }
-            _ => {}
+            other => {
+                self.handle_vault_click(other);
+            }
         }
     }
 
@@ -1220,6 +1312,21 @@ impl WindowState {
             return true;
         }
         if vk == VK_ESCAPE {
+            if self.ui.popup.kind != EditorPopupKind::None {
+                self.ui.popup.kind = EditorPopupKind::None;
+                self.request_redraw();
+                return true;
+            }
+            if self.ui.vault.related_open {
+                self.ui.vault.related_open = false;
+                self.request_redraw();
+                return true;
+            }
+            if self.ui.vault.search_focused {
+                self.ui.vault.search_focused = false;
+                self.request_redraw();
+                return true;
+            }
             if self.ui.overlay != OverlayKind::None {
                 self.ui.overlay = OverlayKind::None;
                 self.request_redraw();
@@ -1255,7 +1362,9 @@ impl WindowState {
                 0x48 /* H */ => { self.toggle_history(); return true; }
                 0x4C /* L */ => { self.run_command("line_nums"); return true; }
                 0x4D /* M */ => { self.run_command("clean_md"); return true; }
+                0x4E /* N */ => { self.run_command("vault_new"); return true; }
                 0x52 /* R */ => { self.play_macro(); return true; }
+                0x20 /* SPACE */ => { self.open_quick_capture_from_hotkey(); return true; }
                 _ => {}
             }
         }
@@ -1277,6 +1386,7 @@ impl WindowState {
         }
         if ctrl && !alt {
             match vk.0 {
+                0x42 /* B */ => { self.toggle_vault(); return true; }
                 0x4E /* N */ => { self.new_tab(shift); return true; }
                 0x4F /* O */ => { self.dialog_open(); return true; }
                 0x53 /* S */ => {
@@ -1428,8 +1538,63 @@ impl WindowState {
                     _ => return false,
                 }
             }
+            OverlayKind::QuickCapture => match vk {
+                VK_RETURN => {
+                    self.submit_quick_capture();
+                    return true;
+                }
+                VK_BACK => {
+                    self.ui.overlay_input.pop();
+                    self.request_redraw();
+                    return true;
+                }
+                _ => return false,
+            },
             OverlayKind::Shortcuts => return true,
             OverlayKind::None => {}
+        }
+
+        if self.ui.vault.search_focused {
+            match vk {
+                VK_BACK => {
+                    self.ui.vault.search_query.pop();
+                    let _ = self.refresh_vault(false);
+                    self.request_redraw();
+                    return true;
+                }
+                VK_RETURN => {
+                    if let Some(first) = self.ui.vault.notes.first().cloned() {
+                        self.open_vault_note(&first.abs_path);
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        if self.ui.popup.kind != EditorPopupKind::None {
+            let count = self.inline_popup_count();
+            match vk {
+                VK_DOWN => {
+                    if count > 0 {
+                        self.ui.popup.selected = (self.ui.popup.selected + 1) % count;
+                        self.request_redraw();
+                    }
+                    return true;
+                }
+                VK_UP => {
+                    if count > 0 {
+                        self.ui.popup.selected = (self.ui.popup.selected + count - 1) % count;
+                        self.request_redraw();
+                    }
+                    return true;
+                }
+                VK_RETURN | VK_TAB => {
+                    self.apply_inline_popup(self.ui.popup.selected);
+                    return true;
+                }
+                _ => {}
+            }
         }
 
         // Standard editing & navigation (with Macro recording!)
@@ -1486,8 +1651,19 @@ impl WindowState {
                 self.ui.palette_selected = 0;
                 self.request_redraw();
             }
+            OverlayKind::QuickCapture => {
+                self.ui.overlay_input.push(ch);
+                self.request_redraw();
+            }
             OverlayKind::Shortcuts => {}
             OverlayKind::None => {
+                if self.ui.vault.search_focused {
+                    self.ui.vault.search_query.push(ch);
+                    self.ui.vault.drawer_scroll = 0.0;
+                    let _ = self.refresh_vault(false);
+                    self.request_redraw();
+                    return;
+                }
                 let mut buf = [0u8; 4];
                 let s = ch.encode_utf8(&mut buf);
                 self.macros.push(MacroOp::Insert(s.to_owned()));
@@ -1569,6 +1745,7 @@ impl WindowState {
         self.ensure_caret_visible();
         self.reset_caret_blink();
         self.arm_wal_timer();
+        self.update_inline_popup();
         self.sync_window_title();
         self.request_redraw();
     }
@@ -1706,6 +1883,7 @@ impl WindowState {
         self.ensure_caret_visible();
         self.reset_caret_blink();
         self.arm_wal_timer();
+        self.update_inline_popup();
         self.sync_window_title();
         self.request_redraw();
     }
@@ -2333,7 +2511,17 @@ impl WindowState {
                 tab.disk_conflict = false;
                 tab.log_dirty_pending = false;
                 tab.recovery_needs_rewrite = true;
+                let saved_abs = tab.path.clone();
                 self.sync_window_title();
+                if let Some(ref sp) = saved_abs {
+                    if sp.starts_with(&self.vault.vault_root) {
+                        let _ = self.vault.reindex_file(sp);
+                        if self.ui.vault.open {
+                            let _ = self.refresh_vault(false);
+                        }
+                    }
+                }
+                self.refresh_related_notes();
                 self.show_toast("Saved");
                 true
             }
@@ -2700,6 +2888,13 @@ impl WindowState {
             "zoom_out" => self.zoom_by(-1.0),
             "zoom_reset" => self.set_font_size(14.0),
             "shortcuts" => self.open_overlay(OverlayKind::Shortcuts),
+            "vault_toggle" => self.toggle_vault(),
+            "vault_new" => self.create_new_vault_note(),
+            "quick_capture" => self.open_quick_capture_from_hotkey(),
+            "vault_tasks" => self.open_vault_view(VaultView::Tasks),
+            "vault_boards" => self.open_vault_view(VaultView::Boards),
+            "vault_calendar" => self.open_vault_view(VaultView::Calendar),
+            "vault_graph" => self.open_vault_view(VaultView::Graph),
             _ => {}
         }
     }
@@ -2879,6 +3074,7 @@ impl WindowState {
                 self.settings.maximized = IsZoomed(self.hwnd).as_bool();
             }
         }
+        self.settings.vault_open = self.ui.vault.open;
         self.settings.save(&self.paths.settings_file);
     }
 
@@ -3333,5 +3529,549 @@ fn get_clipboard_text(hwnd: HWND) -> Option<String> {
         let _ = GlobalUnlock(hmem);
         let _ = CloseClipboard();
         Some(out)
+    }
+}
+
+impl WindowState {
+    fn toggle_vault(&mut self) {
+        self.ui.vault.open = !self.ui.vault.open;
+        self.settings.vault_open = self.ui.vault.open;
+        if self.ui.vault.open {
+            let _ = self.refresh_vault(true);
+        } else {
+            self.ui.vault.search_focused = false;
+        }
+        self.painter.invalidate_cache();
+        self.request_redraw();
+    }
+
+    fn open_vault_view(&mut self, view: VaultView) {
+        self.ui.vault.open = true;
+        self.settings.vault_open = true;
+        self.ui.vault.view = view;
+        self.ui.vault.search_focused = false;
+        let _ = self.refresh_vault(true);
+        self.painter.invalidate_cache();
+        self.request_redraw();
+    }
+
+    fn refresh_vault(&mut self, create_if_missing: bool) -> Result<(), String> {
+        self.vault.sync_vault(create_if_missing)?;
+        let trashed_only = self.ui.vault.view == VaultView::Trash;
+        let tag_ref = self.ui.vault.tag_filter.as_deref();
+        if self.ui.vault.search_query.trim().is_empty() {
+            self.ui.vault.notes = self.vault.list_notes(trashed_only, tag_ref, 300);
+        } else {
+            self.ui.vault.notes = self
+                .vault
+                .search_hybrid(&self.ui.vault.search_query, tag_ref, trashed_only, 300)
+                .into_iter()
+                .map(|h| h.note)
+                .collect();
+        }
+        self.ui.vault.tags = self.vault.list_all_tags();
+        self.ui.vault.tasks = self.vault.list_tasks(true, 200);
+        self.ui.vault.boards = self.vault.list_boards();
+        let (days, mnotes) = self
+            .vault
+            .list_calendar_month(self.ui.vault.cal_year, self.ui.vault.cal_month);
+        self.ui.vault.cal_days = days;
+        self.ui.vault.cal_notes = mnotes;
+        self.ui.vault.graph = self.vault.build_graph_data(120);
+        self.ui.popup.links = self.vault.list_note_titles();
+        self.refresh_related_notes();
+        Ok(())
+    }
+
+    fn refresh_related_notes(&mut self) {
+        if !self.vault.vault_root.exists() || self.tabs.is_empty() {
+            self.ui.vault.related.clear();
+            return;
+        }
+        let tab = self.active_tab();
+        if tab.ephemeral || tab.engine.len_bytes() < 16 {
+            self.ui.vault.related.clear();
+            return;
+        }
+        let max_lines = tab.engine.line_count().min(60);
+        let mut snippet = String::new();
+        for l in 0..max_lines {
+            let (lt, _) = tab.engine.line_text_bounded(l, 256);
+            snippet.push_str(&lt);
+            snippet.push('\n');
+        }
+        self.ui.vault.related =
+            self.vault
+                .related_notes(tab.path.as_deref(), &tab.title, "", &snippet, 5);
+    }
+
+    fn open_vault_note(&mut self, abs_path: &Path) {
+        if !abs_path.exists() {
+            return;
+        }
+        self.open_path(abs_path, true, None);
+        self.ui.vault.search_focused = false;
+        self.ui.vault.related_open = false;
+        if !matches!(self.ui.vault.view, VaultView::Notes | VaultView::Trash) {
+            self.ui.vault.view = VaultView::Notes;
+        }
+        self.painter.invalidate_cache();
+        self.refresh_related_notes();
+        self.request_redraw();
+    }
+
+    fn create_new_vault_note(&mut self) {
+        let q = self.ui.vault.search_query.trim().to_owned();
+        let res = self.vault.create_note(&q, "", None, slate_core::CardColor::None, &[]);
+        if let Ok(path) = res {
+            self.ui.vault.open = true;
+            self.settings.vault_open = true;
+            self.ui.vault.view = VaultView::Notes;
+            let _ = self.refresh_vault(true);
+            self.open_vault_note(&path);
+            self.show_toast("Created Note");
+        }
+    }
+
+    fn open_quick_capture_from_hotkey(&mut self) {
+        unsafe {
+            if IsZoomed(self.hwnd).as_bool() {
+                let _ = ShowWindow(self.hwnd, SW_MAXIMIZE);
+            } else {
+                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(self.hwnd);
+        }
+        self.ui.overlay = OverlayKind::QuickCapture;
+        self.ui.overlay_input.clear();
+        self.ui.vault.search_focused = false;
+        self.request_redraw();
+    }
+
+    fn submit_quick_capture(&mut self) {
+        let text = self.ui.overlay_input.trim().to_owned();
+        if text.is_empty() {
+            self.ui.overlay = OverlayKind::None;
+            self.request_redraw();
+            return;
+        }
+        let payload = if self.ui.vault.quick_capture_todo
+            && !text.starts_with("- [")
+            && !text.to_ascii_lowercase().starts_with("todo:")
+        {
+            format!("todo: {text}")
+        } else {
+            text
+        };
+        match self.vault.quick_capture(&payload) {
+            Ok(path) => {
+                if let Some(t) = self.tabs.iter().position(|t| t.path.as_deref() == Some(path.as_path())) {
+                    if !self.tabs[t].is_dirty() {
+                        self.reload_tab_from_disk(&path);
+                    }
+                }
+                if self.ui.vault.open {
+                    let _ = self.refresh_vault(true);
+                }
+                self.ui.overlay = OverlayKind::None;
+                self.ui.overlay_input.clear();
+                self.show_toast("Captured to Daily");
+            }
+            Err(e) => {
+                self.show_toast(format!("Capture failed: {e}"));
+            }
+        }
+    }
+
+    fn handle_vault_click(&mut self, hit: HitRegion) {
+        match hit {
+            HitRegion::VaultNewNote => self.create_new_vault_note(),
+            HitRegion::VaultViewTab(v) => {
+                self.ui.vault.view = v;
+                self.ui.vault.workspace_scroll = 0.0;
+                self.ui.vault.search_focused = false;
+                let _ = self.refresh_vault(true);
+                self.painter.invalidate_cache();
+                self.request_redraw();
+            }
+            HitRegion::VaultSearchBox => {
+                self.ui.vault.search_focused = true;
+                self.request_redraw();
+            }
+            HitRegion::VaultSearchClear => {
+                self.ui.vault.search_query.clear();
+                let _ = self.refresh_vault(false);
+                self.request_redraw();
+            }
+            HitRegion::VaultTagChip(idx) => {
+                if idx == usize::MAX {
+                    self.ui.vault.tag_filter = None;
+                } else if let Some((tag, _)) = self.ui.vault.tags.get(idx) {
+                    let clicked = tag.clone();
+                    if self.ui.vault.tag_filter.as_deref() == Some(clicked.as_str()) {
+                        self.ui.vault.tag_filter = None;
+                    } else {
+                        self.ui.vault.tag_filter = Some(clicked);
+                    }
+                }
+                self.ui.vault.drawer_scroll = 0.0;
+                let _ = self.refresh_vault(false);
+                self.request_redraw();
+            }
+            HitRegion::VaultCard(idx) => {
+                if let Some(n) = self.ui.vault.notes.get(idx).cloned() {
+                    self.open_vault_note(&n.abs_path);
+                }
+            }
+            HitRegion::VaultCardPin(idx) => {
+                if let Some(n) = self.ui.vault.notes.get(idx).cloned() {
+                    let val = if n.pinned { None } else { Some("true") };
+                    let _ = self.vault.set_note_meta(&n.abs_path, "pinned", val);
+                    self.sync_open_tab_from_disk(&n.abs_path);
+                    let _ = self.refresh_vault(false);
+                    self.request_redraw();
+                }
+            }
+            HitRegion::VaultCardColor(idx) => {
+                if let Some(n) = self.ui.vault.notes.get(idx).cloned() {
+                    let next = n.color.next();
+                    let val = if next == slate_core::CardColor::None {
+                        None
+                    } else {
+                        Some(next.as_str())
+                    };
+                    let _ = self.vault.set_note_meta(&n.abs_path, "color", val);
+                    self.sync_open_tab_from_disk(&n.abs_path);
+                    let _ = self.refresh_vault(false);
+                    self.request_redraw();
+                }
+            }
+            HitRegion::VaultCardTrash(idx) => {
+                if let Some(n) = self.ui.vault.notes.get(idx).cloned() {
+                    if n.trashed {
+                        let _ = self.vault.restore_note(&n.abs_path);
+                        self.show_toast("Restored Note");
+                    } else {
+                        let _ = self.vault.trash_note(&n.abs_path);
+                        self.show_toast("Moved to Trash");
+                    }
+                    let _ = self.refresh_vault(false);
+                    self.request_redraw();
+                }
+            }
+            HitRegion::VaultTaskToggle(idx) => {
+                if let Some(t) = self.ui.vault.tasks.get(idx).cloned() {
+                    if self.vault.toggle_task(&t.abs_path, t.line_num).is_ok() {
+                        self.sync_open_tab_from_disk(&t.abs_path);
+                        let _ = self.refresh_vault(false);
+                        self.request_redraw();
+                    }
+                }
+            }
+            HitRegion::VaultTaskOpen(idx) => {
+                if let Some(t) = self.ui.vault.tasks.get(idx).cloned() {
+                    self.open_path(&t.abs_path, true, Some(t.line_num + 1));
+                    self.ui.vault.view = VaultView::Notes;
+                    self.painter.invalidate_cache();
+                    self.request_redraw();
+                }
+            }
+            HitRegion::VaultBoardCard(ci, card_i) => {
+                if let Some(n) = self.ui.vault.boards.get(ci).and_then(|c| c.notes.get(card_i)).cloned() {
+                    self.open_vault_note(&n.abs_path);
+                }
+            }
+            HitRegion::VaultBoardMove(ci, card_i, dir) => {
+                let target_ci = if dir < 0 { ci.saturating_sub(1) } else { ci + 1 };
+                let target_name = self.ui.vault.boards.get(target_ci).map(|c| c.name.clone());
+                let card = self.ui.vault.boards.get(ci).and_then(|c| c.notes.get(card_i)).cloned();
+                if let (Some(board_name), Some(n)) = (target_name, card) {
+                    let _ = self.vault.set_note_meta(&n.abs_path, "board", Some(&board_name));
+                    self.sync_open_tab_from_disk(&n.abs_path);
+                    let _ = self.refresh_vault(false);
+                    self.request_redraw();
+                }
+            }
+            HitRegion::VaultCalPrev => {
+                if self.ui.vault.cal_month <= 1 {
+                    self.ui.vault.cal_month = 12;
+                    self.ui.vault.cal_year -= 1;
+                } else {
+                    self.ui.vault.cal_month -= 1;
+                }
+                self.ui.vault.cal_selected_day = None;
+                let _ = self.refresh_vault(false);
+                self.request_redraw();
+            }
+            HitRegion::VaultCalNext => {
+                if self.ui.vault.cal_month >= 12 {
+                    self.ui.vault.cal_month = 1;
+                    self.ui.vault.cal_year += 1;
+                } else {
+                    self.ui.vault.cal_month += 1;
+                }
+                self.ui.vault.cal_selected_day = None;
+                let _ = self.refresh_vault(false);
+                self.request_redraw();
+            }
+            HitRegion::VaultCalToday => {
+                let (y, m, d, _, _) = local_now_parts();
+                self.ui.vault.cal_year = y;
+                self.ui.vault.cal_month = m;
+                self.ui.vault.cal_selected_day = Some(d);
+                let _ = self.refresh_vault(false);
+                self.request_redraw();
+            }
+            HitRegion::VaultCalDay(day) => {
+                self.ui.vault.cal_selected_day = Some(day);
+                let y = self.ui.vault.cal_year;
+                let m = self.ui.vault.cal_month;
+                let daily = self.vault.vault_root.join("Daily").join(format!("{y:04}-{m:02}-{day:02}.md"));
+                if daily.exists() {
+                    self.open_vault_note(&daily);
+                } else {
+                    self.request_redraw();
+                }
+            }
+            HitRegion::VaultCalNote(idx) => {
+                if let Some(n) = self.ui.vault.cal_notes.get(idx).cloned() {
+                    self.open_vault_note(&n.abs_path);
+                }
+            }
+            HitRegion::VaultGraphNode(idx) => {
+                if let Some(node) = self.ui.vault.graph.nodes.get(idx) {
+                    let abs = self.vault.vault_root.join(node.rel_path.replace('/', "\\"));
+                    self.open_vault_note(&abs);
+                }
+            }
+            HitRegion::PopupRow(idx) => {
+                self.apply_inline_popup(idx);
+            }
+            HitRegion::QuickCaptureTodoToggle => {
+                self.ui.vault.quick_capture_todo = !self.ui.vault.quick_capture_todo;
+                self.request_redraw();
+            }
+            HitRegion::QuickCaptureSubmit => self.submit_quick_capture(),
+            HitRegion::RelatedPopoverItem(idx) => {
+                if let Some(hit) = self.ui.vault.related.get(idx).cloned() {
+                    self.open_vault_note(&hit.note.abs_path);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn sync_open_tab_from_disk(&mut self, path: &Path) {
+        if let Some(idx) = self.tabs.iter().position(|t| t.path.as_deref() == Some(path)) {
+            if !self.tabs[idx].is_dirty() {
+                if let Ok(loaded) = load_file(path) {
+                    let tab = &mut self.tabs[idx];
+                    tab.engine = loaded.engine;
+                    tab.has_bom = loaded.has_bom;
+                    tab.disk_stamp = loaded.stamp;
+                    tab.cursor = tab.cursor.min(tab.engine.len_bytes());
+                    tab.anchor = tab.cursor;
+                    tab.history = HistoryTree::new(tab.engine.clone(), tab.cursor);
+                    tab.revision += 1;
+                    self.painter.invalidate_cache();
+                }
+            }
+        }
+    }
+
+    fn handle_markdown_checkbox_click(&mut self, pos: usize) -> bool {
+        let idx = self.editing_tab_idx();
+        if !self.tabs[idx].is_markdown || self.tabs[idx].read_only {
+            return false;
+        }
+        let (line_idx, col_b) = self.tabs[idx].engine.byte_to_line_col(pos);
+        let lt = self.tabs[idx].engine.line_text(line_idx);
+        let Some((bracket_rel, _done)) = parse_task_prefix(&lt) else {
+            return false;
+        };
+        if col_b > bracket_rel + 4 {
+            return false;
+        }
+        let Some(new_done) = toggle_task_line(&mut self.tabs[idx].engine, line_idx) else {
+            return false;
+        };
+        let cur = self.tabs[idx].cursor.min(self.tabs[idx].engine.len_bytes());
+        self.tabs[idx].cursor = cur;
+        self.tabs[idx].anchor = cur;
+        self.tabs[idx].revision += 1;
+        let snap = self.tabs[idx].engine.clone();
+        self.tabs[idx].history.record(snap, cur, cur, "Toggle Task", CoalesceKind::None);
+        self.painter.invalidate_cache();
+        self.arm_wal_timer();
+        if let Some(p) = self.tabs[idx].path.clone() {
+            if p.starts_with(&self.vault.vault_root) {
+                let _ = self.save_tab_to_path(idx, &p);
+            }
+        }
+        self.show_toast(if new_done { "Task done" } else { "Task reopened" });
+        self.request_redraw();
+        true
+    }
+
+    fn handle_wikilink_ctrl_click(&mut self, pos: usize) -> bool {
+        let tab = self.active_tab();
+        if !tab.is_markdown {
+            return false;
+        }
+        let (line_idx, col_b) = tab.engine.byte_to_line_col(pos);
+        let lt = tab.engine.line_text(line_idx);
+        let before = &lt[..col_b.min(lt.len())];
+        let after = &lt[col_b.min(lt.len())..];
+        let Some(open_rel) = before.rfind("[[") else { return false };
+        if before[open_rel + 2..].contains("]]") {
+            return false;
+        }
+        let Some(close_rel) = after.find("]]") else { return false };
+        let inner = format!("{}{}", &before[open_rel + 2..], &after[..close_rel]);
+        let target = inner.split('|').next().unwrap_or(&inner).split('#').next().unwrap_or(&inner).trim();
+        if target.is_empty() {
+            return false;
+        }
+        if let Some(existing) = self.vault.resolve_wikilink(target) {
+            self.open_vault_note(&existing);
+        } else if let Ok(created) = self.vault.create_note(target, "", None, slate_core::CardColor::None, &[]) {
+            let _ = self.refresh_vault(true);
+            self.open_vault_note(&created);
+            self.show_toast(format!("Created [[{target}]]"));
+        }
+        true
+    }
+
+    fn inline_popup_count(&self) -> usize {
+        match self.ui.popup.kind {
+            EditorPopupKind::None => 0,
+            EditorPopupKind::Slash => filter_slash_options(&self.ui.popup.query).len().min(8),
+            EditorPopupKind::WikiLink => filter_wikilinks(&self.ui).len().min(8),
+        }
+    }
+
+    fn update_inline_popup(&mut self) {
+        let tab_c = self.active_tab().clone();
+        if !tab_c.is_markdown || !tab_c.extra_carets.is_empty() || self.ui.overlay != OverlayKind::None {
+            self.ui.popup.kind = EditorPopupKind::None;
+            return;
+        }
+        let (line_idx, col_b) = tab_c.engine.byte_to_line_col(tab_c.cursor);
+        let ls = tab_c.engine.line_start_byte(line_idx);
+        let lt = tab_c.engine.line_text(line_idx);
+        let prefix = &lt[..col_b.min(lt.len())];
+
+        let mut next_kind = EditorPopupKind::None;
+        let mut next_trigger = 0usize;
+        let mut next_query = String::new();
+
+        if let Some(open) = prefix.rfind("[[") {
+            let q = &prefix[open + 2..];
+            if !q.contains("]]") && q.len() <= 36 {
+                next_kind = EditorPopupKind::WikiLink;
+                next_trigger = ls + open;
+                next_query = q.to_owned();
+            }
+        }
+        if next_kind == EditorPopupKind::None {
+            if let Some(slash_pos) = prefix.rfind('/') {
+                let before_slash = &prefix[..slash_pos];
+                let q = &prefix[slash_pos + 1..];
+                let valid_boundary =
+                    before_slash.trim().is_empty() || before_slash.ends_with(' ') || before_slash.ends_with('\t');
+                if valid_boundary
+                    && q.len() <= 16
+                    && !q.chars().any(char::is_whitespace)
+                {
+                    next_kind = EditorPopupKind::Slash;
+                    next_trigger = ls + slash_pos;
+                    next_query = q.to_owned();
+                }
+            }
+        }
+
+        if next_kind == EditorPopupKind::None {
+            self.ui.popup.kind = EditorPopupKind::None;
+            return;
+        }
+
+        if next_kind == EditorPopupKind::WikiLink && self.ui.popup.links.is_empty() {
+            if self.vault.vault_root.exists() {
+                let _ = self.vault.sync_vault(false);
+                self.ui.popup.links = self.vault.list_note_titles();
+            }
+        }
+
+        let ui_c = self.ui.clone();
+        let cx = self.painter.caret_visual_x(&tab_c, tab_c.cursor, &ui_c);
+        let m = self.painter.last_metrics;
+        let vrow = tab_c.display.logical_to_visual_row(line_idx);
+        let ax = m.primary.text_x + cx - if ui_c.word_wrap { 0.0 } else { tab_c.scroll_x };
+        let ay = m.primary.y + 10.0 + ((vrow as f64 - tab_c.scroll_line) as f32 + 1.0) * m.line_h;
+
+        if self.ui.popup.kind != next_kind || self.ui.popup.query != next_query {
+            self.ui.popup.selected = 0;
+        }
+        self.ui.popup.kind = next_kind;
+        self.ui.popup.trigger_byte = next_trigger;
+        self.ui.popup.query = next_query;
+        self.ui.popup.anchor_x = ax;
+        self.ui.popup.anchor_y = ay;
+    }
+
+    fn apply_inline_popup(&mut self, slot: usize) {
+        let kind = self.ui.popup.kind;
+        if kind == EditorPopupKind::None {
+            return;
+        }
+        let trigger = self.ui.popup.trigger_byte;
+        let replacement: Option<String> = match kind {
+            EditorPopupKind::Slash => {
+                let opts = filter_slash_options(&self.ui.popup.query);
+                opts.get(slot).map(|(_, opt)| match opt.id {
+                    "h1" => "# ".to_owned(),
+                    "h2" => "## ".to_owned(),
+                    "task" => "- [ ] ".to_owned(),
+                    "bullet" => "- ".to_owned(),
+                    "quote" => "> ".to_owned(),
+                    "code" => "```\n\n```".to_owned(),
+                    "callout" => "> [!NOTE] ".to_owned(),
+                    "divider" => "---\n".to_owned(),
+                    "today" => {
+                        let (y, m, d, _, _) = local_now_parts();
+                        format!("{y:04}-{m:02}-{d:02}")
+                    }
+                    "wikilink" => "[[".to_owned(),
+                    _ => String::new(),
+                })
+            }
+            EditorPopupKind::WikiLink => {
+                let links = filter_wikilinks(&self.ui);
+                links.get(slot).map(|(title, _)| format!("[[{title}]]"))
+            }
+            EditorPopupKind::None => None,
+        };
+        let Some(rep) = replacement else {
+            self.ui.popup.kind = EditorPopupKind::None;
+            return;
+        };
+        let tab = self.active_tab_mut();
+        let cur = tab.cursor;
+        if trigger <= cur && cur <= tab.engine.len_bytes() {
+            let end = tab.engine.replace(trigger, cur, &rep);
+            tab.cursor = end;
+            tab.anchor = end;
+            tab.revision += 1;
+            let snap = tab.engine.clone();
+            tab.history.record(snap, end, end, "Insert Block", CoalesceKind::None);
+        }
+        self.ui.popup.kind = EditorPopupKind::None;
+        if rep == "[[" {
+            self.update_inline_popup();
+        }
+        self.ensure_caret_visible();
+        self.arm_wal_timer();
+        self.sync_window_title();
+        self.request_redraw();
     }
 }

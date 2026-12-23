@@ -3,10 +3,12 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use slate_core::{
-    compute_stats, crc32c, diff_engines, find_all, highlight_markdown_line, next_grapheme,
-    next_word, prev_grapheme, prev_word, replace_all, word_range_at, ByteStore, CoalesceKind,
-    DiffKind, DisplayMap, HistoryTree, Json, LineEnding, LogOp, MacroOp, MacroRecorder, MiniRegex,
-    SafetyLog, SearchOptions, SpanKind, TextEngine,
+    compute_stats, cosine_i8, crc32c, diff_engines, dot_i8, dot_i8_scalar, embed_text_128, find_all,
+    highlight_markdown_line, next_grapheme, next_word, parse_note_metadata, prev_grapheme,
+    prev_word, reciprocal_rank_fusion, replace_all, set_frontmatter_field, toggle_task_line,
+    word_range_at, ByteStore, CardColor, CoalesceKind, DiffKind, DisplayMap, HistoryTree, Json,
+    LineEnding, LogOp, MacroOp, MacroRecorder, MiniRegex, SafetyLog, SearchOptions, SpanKind,
+    TextEngine,
 };
 
 struct VecStore(Vec<u8>);
@@ -419,5 +421,39 @@ fn myers_diff_and_macro_recorder() {
         rec.saved_ops(),
         &[MacroOp::Insert("foobar".into()), MacroOp::Newline]
     );
+}
+
+#[test]
+fn vault_metadata_tasks_and_avx2_vector_rrf() {
+    let md = "\u{FEFF}---\ntitle: Router Setup\npinned: true\ncolor: sky\nboard: Home\ntags: [network, wifi]\ndue: 2026-12-31\n---\n# Ignored\nRemember password and [[ISP Notes|ISP]].\n- [ ] Reboot modem #urgent\n- [x] Save serial\n";
+    let parsed = parse_note_metadata(md, "fallback");
+    assert_eq!(parsed.title, "Router Setup");
+    assert!(parsed.pinned);
+    assert_eq!(parsed.color, CardColor::Sky);
+    assert_eq!(parsed.board.as_deref(), Some("Home"));
+    assert_eq!(parsed.due.as_deref(), Some("2026-12-31"));
+    assert_eq!(parsed.tags, vec!["network", "urgent", "wifi"]);
+    assert_eq!(parsed.links, vec!["ISP Notes"]);
+    assert_eq!(parsed.tasks.len(), 2);
+    assert!(!parsed.tasks[0].done);
+    assert!(parsed.tasks[1].done);
+
+    let mut eng = TextEngine::from_text(md);
+    assert_eq!(toggle_task_line(&mut eng, parsed.tasks[0].line_num), Some(true));
+    assert!(eng.line_text(parsed.tasks[0].line_num).contains("- [x]"));
+
+    let updated = set_frontmatter_field(md, "color", Some("amber"));
+    assert!(updated.contains("color: amber"));
+    assert!(!updated.contains("color: sky"));
+
+    // Verify AVX2 dot_i8 matches scalar identically and finds closer semantic match.
+    let v_router = embed_text_128("Router Setup", "network wifi", "wifi password modem configuration");
+    let v_modem = embed_text_128("Modem Reset", "network", "configure wifi password and router");
+    let v_recipe = embed_text_128("Pancake Recipe", "cooking", "flour milk eggs butter sugar");
+    assert_eq!(dot_i8(&v_router, &v_modem), dot_i8_scalar(&v_router, &v_modem));
+    assert!(cosine_i8(&v_router, &v_modem) > cosine_i8(&v_router, &v_recipe));
+
+    let fused = reciprocal_rank_fusion(&["a", "b", "c"], &["b", "c", "a"], 60.0);
+    assert_eq!(fused[0].0, "b");
 }
 

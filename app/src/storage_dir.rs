@@ -7,9 +7,11 @@ use slate_core::{path_hash_hex, Json};
 /// `%LOCALAPPDATA%\Slate\` so user folders stay spotless.
 #[derive(Clone, Debug)]
 pub struct AppPaths {
+    pub root: PathBuf,
     pub recovery_dir: PathBuf,
     pub settings_file: PathBuf,
     pub session_file: PathBuf,
+    pub vault_db_file: PathBuf,
 }
 
 impl AppPaths {
@@ -21,12 +23,36 @@ impl AppPaths {
         let recovery_dir = root.join("recovery");
         let settings_file = root.join("settings.json");
         let session_file = root.join("session.json");
+        let vault_db_file = root.join("vault-index.db");
         let _ = fs::create_dir_all(&recovery_dir);
         Self {
+            root,
             recovery_dir,
             settings_file,
             session_file,
+            vault_db_file,
         }
+    }
+
+    pub fn resolve_vault_dir(&self, settings: &AppSettings) -> PathBuf {
+        if let Some(env_dir) = std::env::var_os("SLATE_VAULT_DIR") {
+            let p = PathBuf::from(env_dir);
+            if !p.as_os_str().is_empty() {
+                return p;
+            }
+        }
+        if let Some(ref dir) = settings.vault_dir {
+            if !dir.trim().is_empty() {
+                return PathBuf::from(dir);
+            }
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE") {
+            let docs = PathBuf::from(home).join("Documents");
+            if docs.exists() {
+                return docs.join("Slate Notes");
+            }
+        }
+        self.root.join("Notes")
     }
 
     pub fn recovery_path_for_id(&self, doc_id: &str) -> PathBuf {
@@ -76,6 +102,8 @@ pub struct AppSettings {
     pub win_x: Option<i32>,
     pub win_y: Option<i32>,
     pub maximized: bool,
+    pub vault_dir: Option<String>,
+    pub vault_open: bool,
 }
 
 impl Default for AppSettings {
@@ -94,6 +122,8 @@ impl Default for AppSettings {
             win_x: None,
             win_y: None,
             maximized: false,
+            vault_dir: None,
+            vault_open: false,
         }
     }
 }
@@ -150,6 +180,14 @@ impl AppSettings {
         if let Some(b) = v.get("maximized").and_then(|x| x.as_bool()) {
             s.maximized = b;
         }
+        if let Some(d) = v.get("vault_dir").and_then(|x| x.as_str()) {
+            if !d.trim().is_empty() {
+                s.vault_dir = Some(d.to_owned());
+            }
+        }
+        if let Some(b) = v.get("vault_open").and_then(|x| x.as_bool()) {
+            s.vault_open = b;
+        }
         s
     }
 
@@ -172,6 +210,10 @@ impl AppSettings {
             m.insert("win_y".into(), Json::Int(y as i64));
         }
         m.insert("maximized".into(), Json::Bool(self.maximized));
+        if let Some(ref d) = self.vault_dir {
+            m.insert("vault_dir".into(), Json::Str(d.clone()));
+        }
+        m.insert("vault_open".into(), Json::Bool(self.vault_open));
         let text = Json::Obj(m).to_json_string();
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);

@@ -1,10 +1,11 @@
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 
-use slate_core::{find_all, replace_all, Json, SearchOptions, TextEngine};
+use slate_core::{find_all, replace_all, CardColor, Json, SearchOptions, TextEngine};
 
 use crate::file_reader::{load_file, save_atomic};
 use crate::live_bridge::send_request;
+use crate::vault_store::{VaultNoteSummary, VaultStore};
 
 const SUPPORTED_PROTOCOL: &str = "2026-07-28";
 
@@ -310,6 +311,65 @@ fn tool_definitions() -> Vec<Json> {
             false,
             false,
         ),
+        make_tool(
+            "slate_vault_search",
+            "Hybrid SQLite FTS5 BM25 + AVX2 vector RRF search across Vault markdown notes.",
+            vec![
+                ("query", prop("string", "Search query")),
+                ("tag", prop("string", "Optional #tag filter")),
+                ("limit", prop("integer", "Max results (default 20)")),
+            ],
+            &["query"],
+            false,
+            true,
+        ),
+        make_tool(
+            "slate_vault_list",
+            "List active or trashed Vault markdown notes sorted by pin and recency.",
+            vec![
+                ("tag", prop("string", "Optional #tag filter")),
+                ("trashed", prop("boolean", "List .trash notes instead of active")),
+                ("limit", prop("integer", "Max results (default 50)")),
+            ],
+            &[],
+            false,
+            true,
+        ),
+        make_tool(
+            "slate_vault_tasks",
+            "List open or completed markdown tasks (- [ ] / - [x]) across the Vault.",
+            vec![
+                ("include_done", prop("boolean", "Include completed [x] tasks (default false)")),
+                ("limit", prop("integer", "Max tasks (default 100)")),
+            ],
+            &[],
+            false,
+            true,
+        ),
+        make_tool(
+            "slate_vault_capture",
+            "Quick-capture a thought or `todo:` task to today's Daily note, or create a titled Vault note.",
+            vec![
+                ("text", prop("string", "Note body or capture text")),
+                ("title", prop("string", "Optional title (creates standalone note when provided)")),
+                ("board", prop("string", "Optional board column (e.g. Inbox, Active, Done)")),
+                ("tags", prop("string", "Optional comma-separated tags")),
+            ],
+            &["text"],
+            false,
+            false,
+        ),
+        make_tool(
+            "slate_vault_toggle_task",
+            "Toggle a markdown task checkbox (- [ ] <-> - [x]) at a 1-based line in a Vault note.",
+            vec![
+                ("path", prop("string", "Absolute or Vault-relative note path")),
+                ("line", prop("integer", "1-based line number of the task")),
+            ],
+            &["path", "line"],
+            false,
+            false,
+        ),
     ]
 }
 
@@ -481,8 +541,130 @@ fn execute_tool(name: &str, args: Option<&Json>) -> Result<String, String> {
             }
             send_request(&Json::Obj(m).to_json_string())
         }
+        "slate_vault_search" => {
+            let query = get_str("query").ok_or("missing query")?;
+            let tag = get_str("tag");
+            let limit = get_u64("limit").unwrap_or(20) as usize;
+            let (_, _, mut store) = VaultStore::open_configured();
+            let _ = store.sync_vault(false);
+            let hits = store.search_hybrid(&query, tag.as_deref(), false, limit);
+            let arr: Vec<Json> = hits
+                .into_iter()
+                .map(|h| {
+                    let mut o = note_summary_json(&h.note);
+                    if let Json::Obj(ref mut map) = o {
+                        map.insert("score".into(), Json::Num(h.score as f64));
+                    }
+                    o
+                })
+                .collect();
+            let mut out = Json::obj();
+            out.insert("vault_root".into(), Json::Str(store.vault_root.to_string_lossy().into_owned()));
+            out.insert("results".into(), Json::Arr(arr));
+            Ok(Json::Obj(out).to_json_string())
+        }
+        "slate_vault_list" => {
+            let tag = get_str("tag");
+            let trashed = get_bool("trashed");
+            let limit = get_u64("limit").unwrap_or(50) as usize;
+            let (_, _, mut store) = VaultStore::open_configured();
+            let _ = store.sync_vault(false);
+            let notes = store.list_notes(trashed, tag.as_deref(), limit);
+            let arr: Vec<Json> = notes.iter().map(note_summary_json).collect();
+            let mut out = Json::obj();
+            out.insert("vault_root".into(), Json::Str(store.vault_root.to_string_lossy().into_owned()));
+            out.insert("notes".into(), Json::Arr(arr));
+            Ok(Json::Obj(out).to_json_string())
+        }
+        "slate_vault_tasks" => {
+            let include_done = get_bool("include_done");
+            let limit = get_u64("limit").unwrap_or(100) as usize;
+            let (_, _, mut store) = VaultStore::open_configured();
+            let _ = store.sync_vault(false);
+            let tasks = store.list_tasks(include_done, limit);
+            let arr: Vec<Json> = tasks
+                .into_iter()
+                .map(|t| {
+                    let mut m = Json::obj();
+                    m.insert("rel_path".into(), Json::Str(t.rel_path));
+                    m.insert("abs_path".into(), Json::Str(t.abs_path.to_string_lossy().into_owned()));
+                    m.insert("note_title".into(), Json::Str(t.note_title));
+                    m.insert("line".into(), Json::Int((t.line_num + 1) as i64));
+                    m.insert("done".into(), Json::Bool(t.done));
+                    m.insert("text".into(), Json::Str(t.text));
+                    if !t.due.is_empty() {
+                        m.insert("due".into(), Json::Str(t.due));
+                    }
+                    Json::Obj(m)
+                })
+                .collect();
+            let mut out = Json::obj();
+            out.insert("tasks".into(), Json::Arr(arr));
+            Ok(Json::Obj(out).to_json_string())
+        }
+        "slate_vault_capture" => {
+            let text = get_str("text").ok_or("missing text")?;
+            let (_, _, mut store) = VaultStore::open_configured();
+            let path = if let Some(title) = get_str("title").filter(|s| !s.trim().is_empty()) {
+                let board = get_str("board");
+                let tags: Vec<String> = get_str("tags")
+                    .unwrap_or_default()
+                    .split(',')
+                    .map(|s| s.trim().trim_start_matches('#').to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                store.create_note(&title, &text, board.as_deref(), CardColor::None, &tags)?
+            } else {
+                store.quick_capture(&text)?
+            };
+            let mut m = Json::obj();
+            m.insert("ok".into(), Json::Bool(true));
+            m.insert("path".into(), Json::Str(path.to_string_lossy().into_owned()));
+            Ok(Json::Obj(m).to_json_string())
+        }
+        "slate_vault_toggle_task" => {
+            let raw_p = get_str("path").ok_or("missing path")?;
+            let line1 = get_u64("line").ok_or("missing 1-based line")? as usize;
+            let (_, _, mut store) = VaultStore::open_configured();
+            let p = if Path::new(&raw_p).is_absolute() {
+                Path::new(&raw_p).to_path_buf()
+            } else {
+                store.vault_root.join(&raw_p)
+            };
+            let done = store.toggle_task(&p, line1.saturating_sub(1))?;
+            let mut m = Json::obj();
+            m.insert("ok".into(), Json::Bool(true));
+            m.insert("done".into(), Json::Bool(done));
+            m.insert("path".into(), Json::Str(p.to_string_lossy().into_owned()));
+            Ok(Json::Obj(m).to_json_string())
+        }
         _ => Err(format!("unknown tool: {name}")),
     }
+}
+
+fn note_summary_json(n: &VaultNoteSummary) -> Json {
+    let mut m = Json::obj();
+    m.insert("rel_path".into(), Json::Str(n.rel_path.clone()));
+    m.insert("abs_path".into(), Json::Str(n.abs_path.to_string_lossy().into_owned()));
+    m.insert("title".into(), Json::Str(n.title.clone()));
+    m.insert("excerpt".into(), Json::Str(n.excerpt.clone()));
+    m.insert(
+        "tags".into(),
+        Json::Arr(n.tags.iter().map(|t| Json::Str(t.clone())).collect()),
+    );
+    m.insert("pinned".into(), Json::Bool(n.pinned));
+    if n.color != CardColor::None {
+        m.insert("color".into(), Json::Str(n.color.as_str().into()));
+    }
+    if !n.board.is_empty() {
+        m.insert("board".into(), Json::Str(n.board.clone()));
+    }
+    if !n.due.is_empty() {
+        m.insert("due".into(), Json::Str(n.due.clone()));
+    }
+    m.insert("open_tasks".into(), Json::Int(n.open_tasks as i64));
+    m.insert("done_tasks".into(), Json::Int(n.done_tasks as i64));
+    Json::Obj(m)
 }
 
 fn list_open_resources() -> Vec<Json> {

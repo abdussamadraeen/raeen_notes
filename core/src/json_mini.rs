@@ -95,6 +95,7 @@ impl Json {
     }
 
     pub fn parse(input: &str) -> Result<Self, String> {
+        let input = input.strip_prefix('\u{FEFF}').unwrap_or(input);
         let mut p = Parser {
             bytes: input.as_bytes(),
             pos: 0,

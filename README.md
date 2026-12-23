@@ -20,8 +20,10 @@ Binary: `target\release\slate.exe`
   - `HistoryTree`: Non-destructive branching undo/redo DAG.
   - `SafetyLog`: CRC32C append-only crash recovery journal stored under `%LOCALAPPDATA%\Slate\recovery\`.
   - `TextFinder`: Zero-copy streaming literal search + single-pass linear-time Thompson NFA regex engine.
+  - `VaultMeta` & `VectorSearch`: YAML frontmatter, `#tags`, `[[WikiLinks]]`, `- [ ]` tasks, AVX2 `int8` semantic hashing, and Reciprocal Rank Fusion (RRF).
 - `app/` (`slate`, **`slate-core` + `windows` only**):
-  - `ScreenPainter`: D3D11 + DXGI Flip-model `DirectComposition` + Direct2D / DirectWrite renderer (1-frame latency, Win11 Mica, Clean Markdown syntax hiding, Split/Diff, Multi-Caret, Ephemeral Ghost tabs, scrollable `< >` tabs, 3 themes: Graphite / Paper / OLED).
+  - `ScreenPainter` & `VaultPainter`: D3D11 + DXGI Flip-model `DirectComposition` + Direct2D / DirectWrite renderer (Win11 Mica, Clean Markdown, Split/Diff, Multi-Caret, Ephemeral Ghost tabs, collapsible `Ctrl+B` Vault Drawer, `Tasks`, `Boards`, `Calendar`, `Graph`, `/` Slash Menu, `[[WikiLinks]]`, Global Quick Capture `Ctrl+Alt+Space`).
+  - `VaultStore`: Runtime-loaded `winsqlite3.dll` (`FTS5` BM25 + `WAL` + AVX2 `int8` vector hybrid search) stored in `%LOCALAPPDATA%\Slate\vault-index.db` over plain `.md` files with `.trash/` soft delete.
   - `FileReader`: Snapshots files `<= 16 MB` and closes handles immediately (zero file locks); maps larger files read-only with full share flags; writes atomically via temp file + fsync + `ReplaceFileW`.
   - `LiveBridge` & `McpServer`: Per-user Named Pipe JSON IPC (`PIPE_REJECT_REMOTE_CLIENTS`) and stateless MCP (`2026-07-28`) stdio server (`slate mcp`).
 
@@ -36,6 +38,13 @@ slate search notes.md "pattern" --regex --json
 slate info notes.md --json
 slate recover --list
 slate bench 64
+
+# Vault Notes & Quick Capture (plain .md + winsqlite3.dll FTS5 + AVX2 RRF)
+slate capture "Review Q3 design doc"
+slate vault list --json
+slate vault search "design doc" --json
+slate vault tasks --json
+slate vault new "Project Roadmap" --board Active --tag planning
 
 # Official MCP (2026-07-28 JSON-RPC 2.0 stdio)
 slate mcp

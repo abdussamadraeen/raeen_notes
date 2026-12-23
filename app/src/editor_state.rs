@@ -4,6 +4,10 @@ use slate_core::{
     highlight_markdown_line, DisplayMap, HistoryTree, LineEnding, MatchRange, StyleSpan, TextEngine,
 };
 
+use crate::vault_store::{
+    BoardColumn, CalendarDayInfo, VaultGraph, VaultNoteSummary, VaultSearchHit, VaultTaskEntry,
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OverlayKind {
     None,
@@ -13,6 +17,95 @@ pub enum OverlayKind {
     Palette,
     Shortcuts,
     TabSwitcher,
+    QuickCapture,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VaultView {
+    Notes,
+    Tasks,
+    Boards,
+    Calendar,
+    Graph,
+    Trash,
+}
+
+impl Default for VaultView {
+    fn default() -> Self {
+        Self::Notes
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditorPopupKind {
+    None,
+    Slash,
+    WikiLink,
+}
+
+impl Default for EditorPopupKind {
+    fn default() -> Self {
+        Self::None
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SlashOption {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub hint: &'static str,
+}
+
+pub const SLASH_OPTIONS: &[SlashOption] = &[
+    SlashOption { id: "h1", label: "Heading 1", hint: "# Title" },
+    SlashOption { id: "h2", label: "Heading 2", hint: "## Section" },
+    SlashOption { id: "task", label: "Task Checkbox", hint: "- [ ] Item" },
+    SlashOption { id: "bullet", label: "Bullet List", hint: "- Item" },
+    SlashOption { id: "quote", label: "Quote Block", hint: "> Quote" },
+    SlashOption { id: "code", label: "Code Fence", hint: "```" },
+    SlashOption { id: "callout", label: "Note Callout", hint: "> [!NOTE]" },
+    SlashOption { id: "divider", label: "Divider", hint: "---" },
+    SlashOption { id: "today", label: "Today's Date", hint: "YYYY-MM-DD" },
+    SlashOption { id: "wikilink", label: "Link Note [[...]]", hint: "[[Note]]" },
+];
+
+#[derive(Clone, Debug, Default)]
+pub struct VaultUiState {
+    pub open: bool,
+    pub view: VaultView,
+    pub search_query: String,
+    pub search_focused: bool,
+    pub tag_filter: Option<String>,
+    pub drawer_scroll: f32,
+    pub workspace_scroll: f32,
+    pub hover_card: Option<usize>,
+    pub notes: Vec<VaultNoteSummary>,
+    pub tags: Vec<(String, usize)>,
+    pub tasks: Vec<VaultTaskEntry>,
+    pub boards: Vec<BoardColumn>,
+    pub cal_year: i32,
+    pub cal_month: u32,
+    pub cal_days: Vec<CalendarDayInfo>,
+    pub cal_notes: Vec<VaultNoteSummary>,
+    pub cal_selected_day: Option<u32>,
+    pub graph: VaultGraph,
+    pub graph_hover: Option<usize>,
+    pub graph_pan_x: f32,
+    pub graph_pan_y: f32,
+    pub quick_capture_todo: bool,
+    pub related_open: bool,
+    pub related: Vec<VaultSearchHit>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct InlinePopupState {
+    pub kind: EditorPopupKind,
+    pub trigger_byte: usize,
+    pub query: String,
+    pub selected: usize,
+    pub anchor_x: f32,
+    pub anchor_y: f32,
+    pub links: Vec<(String, String)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +123,13 @@ pub struct PaletteItem {
 }
 
 pub const PALETTE_COMMANDS: &[PaletteItem] = &[
+    PaletteItem { id: "vault_toggle", label: "Toggle Vault Notes Drawer", shortcut: "Ctrl+B" },
+    PaletteItem { id: "vault_new", label: "New Vault Note", shortcut: "Ctrl+Alt+N" },
+    PaletteItem { id: "quick_capture", label: "Quick Capture to Daily", shortcut: "Ctrl+Alt+Space" },
+    PaletteItem { id: "vault_tasks", label: "Vault: Tasks View", shortcut: "" },
+    PaletteItem { id: "vault_boards", label: "Vault: Boards (Kanban)", shortcut: "" },
+    PaletteItem { id: "vault_calendar", label: "Vault: Calendar View", shortcut: "" },
+    PaletteItem { id: "vault_graph", label: "Vault: Knowledge Graph", shortcut: "" },
     PaletteItem { id: "new_tab", label: "New Tab", shortcut: "Ctrl+N" },
     PaletteItem { id: "new_ghost", label: "New Ephemeral Ghost Tab", shortcut: "Ctrl+Shift+N" },
     PaletteItem { id: "keep_ghost", label: "Save / Keep Ephemeral Tab", shortcut: "Ctrl+S" },
@@ -260,6 +360,8 @@ pub struct UiSnapshot {
     pub history_hover: Option<u64>,
     pub find: FindState,
     pub toast: Option<(String, f32)>,
+    pub vault: VaultUiState,
+    pub popup: InlinePopupState,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -280,6 +382,7 @@ pub enum StatusAction {
     History,
     Theme,
     Help,
+    RelatedChip,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -287,6 +390,7 @@ pub enum HitRegion {
     None,
     DragBar,
     Caption(CaptionBtn),
+    VaultToggleBtn,
     TabScrollLeft,
     TabScrollRight,
     Tab(usize),
@@ -313,6 +417,30 @@ pub enum HitRegion {
     PaletteRow(usize),
     HistoryNode(u64),
     OverlayBody,
+    VaultViewTab(VaultView),
+    VaultNewNote,
+    VaultSearchBox,
+    VaultSearchClear,
+    VaultTagChip(usize),
+    VaultCard(usize),
+    VaultCardPin(usize),
+    VaultCardColor(usize),
+    VaultCardTrash(usize),
+    VaultTaskToggle(usize),
+    VaultTaskOpen(usize),
+    VaultBoardCard(usize, usize),
+    VaultBoardMove(usize, usize, i8),
+    VaultCalPrev,
+    VaultCalNext,
+    VaultCalToday,
+    VaultCalDay(u32),
+    VaultCalNote(usize),
+    VaultGraphNode(usize),
+    VaultGraphBg,
+    PopupRow(usize),
+    QuickCaptureTodoToggle,
+    QuickCaptureSubmit,
+    RelatedPopoverItem(usize),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -363,6 +491,7 @@ pub struct LayoutMetrics {
     pub new_ghost_x: f32,
     pub history_x: f32,
     pub history_w: f32,
+    pub vault_w: f32,
     pub find_rect: [f32; 4],
 }
 
@@ -381,7 +510,7 @@ impl Default for LayoutMetrics {
             scroll_thumb_y: 36.0,
             scroll_thumb_h: 60.0,
             has_scrollbar: false,
-            tab_left_start: 8.0,
+            tab_left_start: 40.0,
             tab_overflow: false,
             tab_widths: [0.0; 64],
             tab_indices: [0; 64],
@@ -390,6 +519,7 @@ impl Default for LayoutMetrics {
             new_ghost_x: 230.0,
             history_x: 800.0,
             history_w: 0.0,
+            vault_w: 0.0,
             find_rect: [0.0; 4],
         }
     }

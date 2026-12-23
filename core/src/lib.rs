@@ -9,6 +9,8 @@ pub mod syntax_hint;
 pub mod text_chunk;
 pub mod text_engine;
 pub mod text_finder;
+pub mod vault_meta;
+pub mod vector_search;
 
 pub use diff_engine::{diff_engines, myers_line_diff, DiffKind, DiffRow};
 pub use display_map::{detect_fold_region, DisplayMap, FoldKind, FoldRegion};
@@ -24,3 +26,10 @@ pub use text_chunk::{
 };
 pub use text_engine::{LineEnding, TextEngine, DEFAULT_INDEX_CHUNK_BYTES};
 pub use text_finder::{find_all, find_next, replace_all, MatchRange, MiniRegex, SearchOptions};
+pub use vault_meta::{
+    parse_note_metadata, parse_task_prefix, set_frontmatter_field, toggle_task_line, CardColor,
+    ParsedNote, TaskItem,
+};
+pub use vector_search::{
+    cosine_i8, dot_i8, dot_i8_scalar, embed_text_128, reciprocal_rank_fusion, VEC_DIM,
+};

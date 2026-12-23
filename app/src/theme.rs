@@ -1,3 +1,4 @@
+use slate_core::CardColor;
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -224,5 +225,48 @@ pub fn get_theme(kind: ThemeKind) -> Theme {
             ghost_tint: hex(0xA78BFA, 0.95),
             bookmark: hex(0x60A5FA, 0.95),
         },
+    }
+}
+
+impl Theme {
+    pub fn card_tint(&self, color: CardColor) -> D2D1_COLOR_F {
+        if self.kind.is_dark() {
+            match color {
+                CardColor::None => hex(0x21242D, 0.78),
+                CardColor::Sky => hex(0x162C46, 0.68),
+                CardColor::Amber => hex(0x3D2D12, 0.68),
+                CardColor::Rose => hex(0x411A28, 0.68),
+                CardColor::Mint => hex(0x13382C, 0.68),
+                CardColor::Violet => hex(0x2B1E49, 0.68),
+            }
+        } else {
+            match color {
+                CardColor::None => hex(0xFFFFFF, 0.88),
+                CardColor::Sky => hex(0xE0F2FE, 0.92),
+                CardColor::Amber => hex(0xFEF3C7, 0.92),
+                CardColor::Rose => hex(0xFFE4E6, 0.92),
+                CardColor::Mint => hex(0xDCFCE7, 0.92),
+                CardColor::Violet => hex(0xF3E8FF, 0.92),
+            }
+        }
+    }
+
+    pub fn card_accent(&self, color: CardColor) -> D2D1_COLOR_F {
+        match color {
+            CardColor::None => self.accent,
+            CardColor::Sky => hex(0x38BDF8, 1.0),
+            CardColor::Amber => hex(0xFBBF24, 1.0),
+            CardColor::Rose => hex(0xFB7185, 1.0),
+            CardColor::Mint => hex(0x34D399, 1.0),
+            CardColor::Violet => hex(0xA78BFA, 1.0),
+        }
+    }
+
+    pub fn graph_edge(&self) -> D2D1_COLOR_F {
+        if self.kind.is_dark() {
+            hex(0x6B7280, 0.34)
+        } else {
+            hex(0x64748B, 0.32)
+        }
     }
 }

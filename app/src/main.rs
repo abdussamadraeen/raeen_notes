@@ -7,6 +7,8 @@ mod mcp_server;
 mod screen_painter;
 mod storage_dir;
 mod theme;
+mod vault_painter;
+mod vault_store;
 mod window_app;
 
 use std::io::{self, Read};
@@ -22,6 +24,7 @@ use windows::Win32::System::Console::{GetStdHandle, STD_OUTPUT_HANDLE};
 use crate::file_reader::{load_file, save_atomic};
 use crate::live_bridge::send_request;
 use crate::storage_dir::AppPaths;
+use crate::vault_store::VaultStore;
 
 fn ensure_console_if_needed() {
     unsafe {
@@ -106,6 +109,20 @@ fn main() {
             ensure_console_if_needed();
             mcp_server::run_mcp_stdio();
         }
+        "vault" => {
+            ensure_console_if_needed();
+            if let Err(e) = cmd_vault(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
+        "capture" => {
+            ensure_console_if_needed();
+            if let Err(e) = cmd_capture(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
         "--new-window" => {
             let files: Vec<PathBuf> = args[1..].iter().map(PathBuf::from).collect();
             let _ = window_app::run_gui(files);
@@ -153,6 +170,10 @@ fn print_help() {
          \n\
          Live IPC (running window):\n\
          \tslate live <ping|status|tabs|open|read|insert|replace_lines|append|search|save|goto|history|undo|redo|focus|close> [json-or-args]\n\
+         \n\
+         Vault & Capture:\n\
+         \tslate vault <sync|list|search|tasks|new> [args] [--json]\n\
+         \tslate capture <text...>\n\
          \n\
          MCP (2026-07-28 stdio server for AI agents):\n\
          \tslate mcp"
@@ -540,4 +561,150 @@ fn parse_line_range(spec: &str) -> Result<(usize, usize), String> {
         let n = spec.parse::<usize>().map_err(|_| "invalid line")?;
         Ok((n, n))
     }
+}
+
+fn cmd_capture(args: &[String]) -> Result<(), String> {
+    let text = if args.first().map(|s| s.as_str()) == Some("--stdin") {
+        let mut s = String::new();
+        io::stdin().read_to_string(&mut s).map_err(|e| e.to_string())?;
+        s
+    } else {
+        args.join(" ")
+    };
+    if text.trim().is_empty() {
+        return Err("missing capture text".to_owned());
+    }
+    let (_, _, mut store) = VaultStore::open_configured();
+    let path = store.quick_capture(&text)?;
+    println!("{}", path.display());
+    Ok(())
+}
+
+fn cmd_vault(args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("list");
+    let rest = if args.is_empty() { &[][..] } else { &args[1..] };
+    let as_json = rest.iter().any(|a| a == "--json");
+    let (_, _, mut store) = VaultStore::open_configured();
+
+    match sub {
+        "sync" => {
+            let stats = store.sync_vault(true)?;
+            if as_json {
+                let mut m = Json::obj();
+                m.insert("sqlite".into(), Json::Bool(store.is_sqlite_backed()));
+                m.insert("scanned".into(), Json::Int(stats.scanned as i64));
+                m.insert("updated".into(), Json::Int(stats.updated as i64));
+                m.insert("removed".into(), Json::Int(stats.removed as i64));
+                println!("{}", Json::Obj(m).to_json_string());
+            } else {
+                println!(
+                    "vault: {} (sqlite={}, scanned={}, updated={}, removed={})",
+                    store.vault_root.display(),
+                    store.is_sqlite_backed(),
+                    stats.scanned,
+                    stats.updated,
+                    stats.removed
+                );
+            }
+        }
+        "list" => {
+            let _ = store.sync_vault(false);
+            let trashed = rest.iter().any(|a| a == "--trashed");
+            let tag = flag_value(rest, "--tag");
+            let notes = store.list_notes(trashed, tag.as_deref(), 200);
+            if as_json {
+                let arr: Vec<Json> = notes
+                    .iter()
+                    .map(|n| {
+                        let mut m = Json::obj();
+                        m.insert("rel_path".into(), Json::Str(n.rel_path.clone()));
+                        m.insert("title".into(), Json::Str(n.title.clone()));
+                        m.insert("pinned".into(), Json::Bool(n.pinned));
+                        m.insert("open_tasks".into(), Json::Int(n.open_tasks as i64));
+                        Json::Obj(m)
+                    })
+                    .collect();
+                println!("{}", Json::Arr(arr).to_json_string());
+            } else {
+                for n in notes {
+                    let pin = if n.pinned { "* " } else { "" };
+                    println!("{pin}{}  [{}]", n.title, n.rel_path);
+                }
+            }
+        }
+        "search" => {
+            let _ = store.sync_vault(false);
+            let query = rest.first().filter(|s| !s.starts_with("--")).ok_or("missing query")?;
+            let tag = flag_value(rest, "--tag");
+            let limit = flag_value(rest, "--limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(20);
+            let hits = store.search_hybrid(query, tag.as_deref(), false, limit);
+            if as_json {
+                let arr: Vec<Json> = hits
+                    .iter()
+                    .map(|h| {
+                        let mut m = Json::obj();
+                        m.insert("rel_path".into(), Json::Str(h.note.rel_path.clone()));
+                        m.insert("title".into(), Json::Str(h.note.title.clone()));
+                        m.insert("score".into(), Json::Num(h.score as f64));
+                        Json::Obj(m)
+                    })
+                    .collect();
+                println!("{}", Json::Arr(arr).to_json_string());
+            } else {
+                for h in hits {
+                    println!("{:.4}  {}  [{}]", h.score, h.note.title, h.note.rel_path);
+                }
+            }
+        }
+        "tasks" => {
+            let _ = store.sync_vault(false);
+            let include_all = rest.iter().any(|a| a == "--all");
+            let tasks = store.list_tasks(include_all, 200);
+            if as_json {
+                let arr: Vec<Json> = tasks
+                    .iter()
+                    .map(|t| {
+                        let mut m = Json::obj();
+                        m.insert("rel_path".into(), Json::Str(t.rel_path.clone()));
+                        m.insert("line".into(), Json::Int((t.line_num + 1) as i64));
+                        m.insert("done".into(), Json::Bool(t.done));
+                        m.insert("text".into(), Json::Str(t.text.clone()));
+                        Json::Obj(m)
+                    })
+                    .collect();
+                println!("{}", Json::Arr(arr).to_json_string());
+            } else {
+                for t in tasks {
+                    let mark = if t.done { "x" } else { " " };
+                    println!("- [{mark}] {}  ({}:{})", t.text, t.rel_path, t.line_num + 1);
+                }
+            }
+        }
+        "new" => {
+            let title = rest.first().filter(|s| !s.starts_with("--")).ok_or("missing title")?;
+            let text = flag_value(rest, "--text").unwrap_or_default();
+            let board = flag_value(rest, "--board");
+            let tags: Vec<String> = flag_value(rest, "--tag")
+                .map(|t| vec![t.trim_start_matches('#').to_owned()])
+                .unwrap_or_default();
+            let p = store.create_note(
+                title,
+                &text,
+                board.as_deref(),
+                slate_core::CardColor::None,
+                &tags,
+            )?;
+            println!("{}", p.display());
+        }
+        other => return Err(format!("unknown vault subcommand: {other}")),
+    }
+    Ok(())
+}
+
+fn flag_value(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2)
+        .find(|w| w[0] == flag)
+        .map(|w| w[1].clone())
 }

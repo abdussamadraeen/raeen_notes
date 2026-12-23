@@ -50,9 +50,10 @@ use windows_numerics::Vector2;
 
 use crate::editor_state::{
     filter_palette, format_bytes, is_line_in_fence, md_spans_for_line, CaptionBtn, HitRegion,
-    LayoutMetrics, OverlayKind, PaneRect, SplitMode, StatusAction, TabDoc, UiSnapshot,
+    LayoutMetrics, OverlayKind, PaneRect, SplitMode, StatusAction, TabDoc, UiSnapshot, VaultView,
 };
 use crate::theme::{get_theme, Theme, ThemeKind};
+use crate::vault_painter::{VAULT_DRAWER_W, VAULT_TOGGLE_W};
 
 pub const MAX_RENDER_LINE_BYTES: usize = 32 * 1024;
 const CAPTION_BTN_W: f32 = 46.0;
@@ -64,7 +65,7 @@ const STATUSBAR_H: f32 = 24.0;
 const HISTORY_W: f32 = 264.0;
 
 #[inline]
-const fn pt(x: f32, y: f32) -> Vector2 {
+pub(crate) const fn pt(x: f32, y: f32) -> Vector2 {
     Vector2 { X: x, Y: y }
 }
 
@@ -99,15 +100,15 @@ pub struct ScreenPainter {
     gpu: Option<GpuPipeline>,
     hwnd: HWND,
     dpi: f32,
-    theme: Theme,
+    pub(crate) theme: Theme,
     mono_family: String,
     ui_family: String,
     font_size: f32,
     mono_fmt: Option<IDWriteTextFormat>,
     mono_small_fmt: Option<IDWriteTextFormat>,
     ui_fmt: Option<IDWriteTextFormat>,
-    ui_bold_fmt: Option<IDWriteTextFormat>,
-    ui_small_fmt: Option<IDWriteTextFormat>,
+    pub(crate) ui_bold_fmt: Option<IDWriteTextFormat>,
+    pub(crate) ui_small_fmt: Option<IDWriteTextFormat>,
     layout_cache: HashMap<LayoutKey, (IDWriteTextLayout, Vec<u16>, bool)>,
     pub last_metrics: LayoutMetrics,
     pub is_maximized: bool,
@@ -401,12 +402,18 @@ impl ScreenPainter {
         let editor_top = TITLEBAR_H;
         let editor_bottom = (height - STATUSBAR_H).max(editor_top + 1.0);
         let editor_h = editor_bottom - editor_top;
+        let vault_w = if ui.vault.open {
+            VAULT_DRAWER_W.min(width * 0.34)
+        } else {
+            0.0
+        };
         let history_w = if ui.history_open {
             HISTORY_W.min(width * 0.42)
         } else {
             0.0
         };
         let history_x = width - history_w;
+        let canvas_w = (history_x - vault_w).max(160.0);
         let visible_lines = ((editor_h - 10.0) / line_h).ceil().max(1.0) as usize;
 
         let make_pane = |px: f32, pw: f32, tab: &TabDoc, has_bar: bool| -> PaneRect {
@@ -433,17 +440,17 @@ impl ScreenPainter {
         };
 
         let (primary, secondary, splitter_x) = if ui.split_mode == SplitMode::None {
-            (make_pane(0.0, history_x, active, true), None, 0.0)
+            (make_pane(vault_w, canvas_w, active, true), None, 0.0)
         } else {
             let ratio = ui.split_ratio.clamp(0.25, 0.75);
-            let sx = (history_x * ratio).round();
+            let sx = vault_w + (canvas_w * ratio).round();
             let sec_tab_idx = ui
                 .split_tab
                 .unwrap_or(ui.active_tab)
                 .min(tabs.len().saturating_sub(1));
             let sec_tab = &tabs[sec_tab_idx];
             (
-                make_pane(0.0, sx, active, false),
+                make_pane(vault_w, (sx - vault_w).max(120.0), active, false),
                 Some(make_pane(sx + 1.0, (history_x - sx - 1.0).max(120.0), sec_tab, true)),
                 sx,
             )
@@ -470,19 +477,20 @@ impl ScreenPainter {
         };
         let scroll_thumb_y = editor_top + 4.0 + scroll_frac * (track_h - thumb_h).max(0.0);
 
-        // Scrollable tab strip math
+        // Scrollable tab strip math (leaving top-left room for Vault toggle icon)
+        let base_left = 8.0 + VAULT_TOGGLE_W;
         let caption_total_w = CAPTION_BTN_W * 3.0;
         let controls_right_w = caption_total_w + NEW_TAB_W + NEW_GHOST_W + 18.0;
-        let raw_avail = (width - controls_right_w - 10.0).max(80.0);
+        let raw_avail = (width - base_left - controls_right_w - 6.0).max(80.0);
         let min_tab_w = 104.0f32;
         let need_overflow = tabs.len() as f32 * min_tab_w > raw_avail;
         let tab_left_start = if need_overflow {
-            8.0 + NAV_ARROW_W
+            base_left + NAV_ARROW_W
         } else {
-            8.0
+            base_left
         };
         let avail_tabs_w = if need_overflow {
-            (width - controls_right_w - NAV_ARROW_W * 2.0 - 14.0).max(60.0)
+            (width - base_left - controls_right_w - NAV_ARROW_W * 2.0 - 10.0).max(60.0)
         } else {
             raw_avail
         };
@@ -518,7 +526,7 @@ impl ScreenPainter {
             x + 4.0
         };
 
-        let find_w = 356.0f32.min((history_x - 24.0).max(220.0));
+        let find_w = 356.0f32.min((canvas_w - 24.0).max(220.0));
         let find_h = if ui.overlay == OverlayKind::Replace {
             84.0
         } else {
@@ -548,6 +556,7 @@ impl ScreenPainter {
             new_ghost_x: buttons_x + NEW_TAB_W + 2.0,
             history_x,
             history_w,
+            vault_w,
             find_rect,
         }
     }
@@ -569,10 +578,12 @@ impl ScreenPainter {
         let height = height_px as f32 / scale;
 
         // Sync DisplayMap for active (and split) tabs before computing metrics.
+        let vault_reserve = if ui.vault.open { VAULT_DRAWER_W } else { 0.0 };
+        let hist_reserve = if ui.history_open { HISTORY_W } else { 0.0 };
         let approx_primary_w = if ui.split_mode == SplitMode::None {
-            width - if ui.history_open { HISTORY_W } else { 0.0 } - 90.0
+            width - vault_reserve - hist_reserve - 90.0
         } else {
-            (width * ui.split_ratio) - 90.0
+            ((width - vault_reserve - hist_reserve) * ui.split_ratio) - 90.0
         }
         .max(120.0);
         let wrap_cols = if ui.word_wrap {
@@ -650,71 +661,84 @@ impl ScreenPainter {
                 }
             }
 
-            // 3. Primary Editor Pane
-            dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
-            self.draw_pane(
-                dc,
-                brush,
-                active,
-                ui,
-                &metrics.primary,
-                &metrics,
-                ui.focused_pane == 0 && ui.focused,
-                true,
-            );
-
-            // 4. Optional Split / Diff Secondary Pane
-            if let Some(ref sec_rect) = metrics.secondary {
-                self.fill_rect(
+            // 3. Vault Spatial Workspace OR Primary & Split Editor Panes
+            let show_vault_workspace = ui.vault.open
+                && !matches!(ui.vault.view, VaultView::Notes | VaultView::Trash);
+            if show_vault_workspace {
+                dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                self.draw_vault_workspace(dc, brush, ui, &metrics);
+            } else {
+                dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+                self.draw_pane(
                     dc,
                     brush,
-                    metrics.splitter_x,
-                    metrics.editor_top,
-                    1.0,
-                    metrics.editor_h,
-                    theme.border,
+                    active,
+                    ui,
+                    &metrics.primary,
+                    &metrics,
+                    ui.focused_pane == 0 && ui.focused,
+                    true,
                 );
-                let sec_idx = ui.split_tab.unwrap_or(active_idx).min(tabs.len() - 1);
-                let sec_tab = &tabs[sec_idx];
-                if ui.split_mode == SplitMode::Diff {
-                    self.draw_diff_pane(dc, brush, active, sec_tab, sec_rect, &metrics);
-                } else {
-                    self.draw_pane(
+
+                // 4. Optional Split / Diff Secondary Pane
+                if let Some(ref sec_rect) = metrics.secondary {
+                    self.fill_rect(
                         dc,
                         brush,
-                        sec_tab,
-                        ui,
-                        sec_rect,
-                        &metrics,
-                        ui.focused_pane == 1 && ui.focused,
-                        false,
+                        metrics.splitter_x,
+                        metrics.editor_top,
+                        1.0,
+                        metrics.editor_h,
+                        theme.border,
+                    );
+                    let sec_idx = ui.split_tab.unwrap_or(active_idx).min(tabs.len() - 1);
+                    let sec_tab = &tabs[sec_idx];
+                    if ui.split_mode == SplitMode::Diff {
+                        self.draw_diff_pane(dc, brush, active, sec_tab, sec_rect, &metrics);
+                    } else {
+                        self.draw_pane(
+                            dc,
+                            brush,
+                            sec_tab,
+                            ui,
+                            sec_rect,
+                            &metrics,
+                            ui.focused_pane == 1 && ui.focused,
+                            false,
+                        );
+                    }
+                }
+
+                // 5. Scrollbar
+                if metrics.has_scrollbar {
+                    let bar_w = if ui.hover_scroll || ui.dragging_scroll {
+                        8.0
+                    } else {
+                        4.0
+                    };
+                    let bx = metrics.history_x - bar_w - 3.0;
+                    let col = if ui.hover_scroll || ui.dragging_scroll {
+                        theme.scroll_thumb_hover
+                    } else {
+                        theme.scroll_thumb
+                    };
+                    self.fill_rounded(
+                        dc,
+                        brush,
+                        bx,
+                        metrics.scroll_thumb_y,
+                        bar_w,
+                        metrics.scroll_thumb_h,
+                        bar_w * 0.5,
+                        col,
                     );
                 }
             }
 
-            // 5. Scrollbar
-            if metrics.has_scrollbar {
-                let bar_w = if ui.hover_scroll || ui.dragging_scroll {
-                    8.0
-                } else {
-                    4.0
-                };
-                let bx = metrics.history_x - bar_w - 3.0;
-                let col = if ui.hover_scroll || ui.dragging_scroll {
-                    theme.scroll_thumb_hover
-                } else {
-                    theme.scroll_thumb
-                };
-                self.fill_rounded(
-                    dc,
-                    brush,
-                    bx,
-                    metrics.scroll_thumb_y,
-                    bar_w,
-                    metrics.scroll_thumb_h,
-                    bar_w * 0.5,
-                    col,
-                );
+            // 5b. Collapsible Left Vault Drawer
+            if ui.vault.open {
+                dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                self.draw_vault_drawer(dc, brush, tabs, ui, &metrics);
             }
 
             // 6. Optional History Tree drawer
@@ -741,7 +765,10 @@ impl ScreenPainter {
                 OverlayKind::Palette => self.draw_palette(dc, brush, width, ui, false, tabs),
                 OverlayKind::TabSwitcher => self.draw_palette(dc, brush, width, ui, true, tabs),
                 OverlayKind::Shortcuts => self.draw_shortcuts_card(dc, brush, width, height),
+                OverlayKind::QuickCapture => self.draw_quick_capture(dc, brush, width, ui),
             }
+            self.draw_inline_popup(dc, brush, width, height, ui);
+            self.draw_related_popover(dc, brush, width, height, ui);
 
             if let Some((ref msg, alpha)) = ui.toast {
                 self.draw_toast(dc, brush, width, height, msg, alpha);
@@ -787,12 +814,14 @@ impl ScreenPainter {
         metrics: &LayoutMetrics,
     ) {
         let theme = self.theme;
+        self.draw_vault_toggle_button(dc, brush, ui);
 
         // `<` scroll arrow
         if metrics.tab_overflow {
+            let ax = 8.0 + VAULT_TOGGLE_W;
             let can_left = ui.tab_scroll_idx > 0;
             if ui.hover_tab_nav == Some(-1) && can_left {
-                self.fill_rounded(dc, brush, 6.0, 6.0, NAV_ARROW_W - 2.0, 24.0, 4.0, theme.tab_hover_bg);
+                self.fill_rounded(dc, brush, ax, 6.0, NAV_ARROW_W - 2.0, 24.0, 4.0, theme.tab_hover_bg);
             }
             if let Some(ref fmt) = self.ui_small_fmt {
                 self.draw_ui_text(
@@ -800,9 +829,9 @@ impl ScreenPainter {
                     brush,
                     fmt,
                     "‹",
+                    ax,
                     6.0,
-                    6.0,
-                    6.0 + NAV_ARROW_W - 2.0,
+                    ax + NAV_ARROW_W - 2.0,
                     30.0,
                     if can_left { theme.text } else { theme.gutter_text },
                     DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -1803,7 +1832,7 @@ impl ScreenPainter {
         let zoom_pct = ((ui.font_size / 14.0) * 100.0).round() as i32;
 
         let mut rx = width - 10.0;
-        let items: [(StatusAction, String, f32, bool); 8] = [
+        let mut items: Vec<(StatusAction, String, f32, bool)> = vec![
             (StatusAction::Help, "?".to_owned(), 24.0, false),
             (StatusAction::Theme, theme.kind.label().to_owned(), 58.0, false),
             (StatusAction::History, "History".to_owned(), 50.0, ui.history_open),
@@ -1821,6 +1850,14 @@ impl ScreenPainter {
             (StatusAction::Zoom, format!("{zoom_pct}%"), 42.0, false),
             (StatusAction::Eol, tab.line_ending.label().to_owned(), 38.0, false),
         ];
+        if !ui.vault.related.is_empty() {
+            items.push((
+                StatusAction::RelatedChip,
+                format!("Sprout · {}", ui.vault.related.len()),
+                74.0,
+                ui.vault.related_open,
+            ));
+        }
         for (act, label, w, active) in items {
             let x0 = rx - w;
             let hovered = ui.hover_status == Some(act);
@@ -2519,6 +2556,10 @@ impl ScreenPainter {
             }
         }
 
+        if let Some(hit) = self.hit_test_vault(x, y, width, height, ui) {
+            return hit;
+        }
+
         if y < TITLEBAR_H {
             if x >= width - CAPTION_BTN_W {
                 return HitRegion::Caption(CaptionBtn::Close);
@@ -2529,7 +2570,7 @@ impl ScreenPainter {
             if x >= width - CAPTION_BTN_W * 3.0 {
                 return HitRegion::Caption(CaptionBtn::Minimize);
             }
-            if m.tab_overflow && x >= 6.0 && x < m.tab_left_start {
+            if m.tab_overflow && x >= 8.0 + VAULT_TOGGLE_W && x < m.tab_left_start {
                 return HitRegion::TabScrollLeft;
             }
             if m.tab_overflow {
@@ -2565,7 +2606,7 @@ impl ScreenPainter {
                 return HitRegion::Status(StatusAction::LineCol);
             }
             let mut rx = width - 10.0;
-            for (act, w) in [
+            let mut status_hits: Vec<(StatusAction, f32)> = vec![
                 (StatusAction::Help, 24.0),
                 (StatusAction::Theme, 58.0),
                 (StatusAction::History, 50.0),
@@ -2574,7 +2615,11 @@ impl ScreenPainter {
                 (StatusAction::Wrap, 42.0),
                 (StatusAction::Zoom, 42.0),
                 (StatusAction::Eol, 38.0),
-            ] {
+            ];
+            if !ui.vault.related.is_empty() {
+                status_hits.push((StatusAction::RelatedChip, 74.0));
+            }
+            for (act, w) in status_hits {
                 let x0 = rx - w;
                 if x >= x0 && x <= rx {
                     return HitRegion::Status(act);
@@ -2630,9 +2675,9 @@ impl ScreenPainter {
             }
         }
 
-        if ui.line_numbers && x <= m.primary.gutter_w {
+        if ui.line_numbers && x >= m.primary.x && x <= m.primary.x + m.primary.gutter_w {
             // Check fold chevron hit on primary pane.
-            if x >= m.primary.gutter_w - 15.0 {
+            if x >= m.primary.x + m.primary.gutter_w - 15.0 {
                 let line_h = m.line_h;
                 let total_v = active.display.total_visual_rows(&active.engine).max(1);
                 let first_v = (active.scroll_line.floor().max(0.0) as usize).min(total_v - 1);
@@ -2649,7 +2694,7 @@ impl ScreenPainter {
         HitRegion::EditorPane(0)
     }
 
-    unsafe fn fill_rect(
+    pub(crate) unsafe fn fill_rect(
         &self,
         dc: &ID2D1DeviceContext,
         brush: &ID2D1SolidColorBrush,
@@ -2663,7 +2708,7 @@ impl ScreenPainter {
         dc.FillRectangle(&D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }, brush);
     }
 
-    unsafe fn fill_rounded(
+    pub(crate) unsafe fn fill_rounded(
         &self,
         dc: &ID2D1DeviceContext,
         brush: &ID2D1SolidColorBrush,
@@ -2685,7 +2730,7 @@ impl ScreenPainter {
         );
     }
 
-    unsafe fn stroke_rounded(
+    pub(crate) unsafe fn stroke_rounded(
         &self,
         dc: &ID2D1DeviceContext,
         brush: &ID2D1SolidColorBrush,
@@ -2710,7 +2755,7 @@ impl ScreenPainter {
         );
     }
 
-    unsafe fn draw_x_icon(
+    pub(crate) unsafe fn draw_x_icon(
         &self,
         dc: &ID2D1DeviceContext,
         brush: &ID2D1SolidColorBrush,
@@ -2727,7 +2772,7 @@ impl ScreenPainter {
         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
     }
 
-    unsafe fn draw_ui_text(
+    pub(crate) unsafe fn draw_ui_text(
         &self,
         dc: &ID2D1DeviceContext,
         brush: &ID2D1SolidColorBrush,
@@ -2818,13 +2863,14 @@ fn create_ui_fmt(
             .map(|f| {
                 let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
                 let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                let ellipsis = dwrite.CreateEllipsisTrimmingSign(&f).ok();
                 let _ = f.SetTrimming(
                     &DWRITE_TRIMMING {
                         granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
                         delimiter: 0,
                         delimiterCount: 0,
                     },
-                    None,
+                    ellipsis.as_ref(),
                 );
                 f
             })
