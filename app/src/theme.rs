@@ -81,6 +81,12 @@ pub struct Theme {
     pub md_quote: D2D1_COLOR_F,
     pub md_link: D2D1_COLOR_F,
     pub md_fence: D2D1_COLOR_F,
+    pub diff_add_bg: D2D1_COLOR_F,
+    pub diff_del_bg: D2D1_COLOR_F,
+    pub diff_add_bar: D2D1_COLOR_F,
+    pub diff_del_bar: D2D1_COLOR_F,
+    pub ghost_tint: D2D1_COLOR_F,
+    pub bookmark: D2D1_COLOR_F,
 }
 
 #[inline]
@@ -129,6 +135,12 @@ pub fn get_theme(kind: ThemeKind) -> Theme {
             md_quote: hex(0x939BA9, 1.0),
             md_link: hex(0x7DB4FF, 1.0),
             md_fence: hex(0x626B7C, 1.0),
+            diff_add_bg: hex(0x1E462F, 0.48),
+            diff_del_bg: hex(0x522126, 0.48),
+            diff_add_bar: hex(0x4ADE80, 0.85),
+            diff_del_bar: hex(0xF87171, 0.85),
+            ghost_tint: hex(0xA78BFA, 0.90),
+            bookmark: hex(0x60A5FA, 0.95),
         },
         ThemeKind::Paper => Theme {
             kind,
@@ -164,6 +176,12 @@ pub fn get_theme(kind: ThemeKind) -> Theme {
             md_quote: hex(0x5B6270, 1.0),
             md_link: hex(0x1D5ED7, 1.0),
             md_fence: hex(0x8D94A1, 1.0),
+            diff_add_bg: hex(0xDCFCE7, 0.92),
+            diff_del_bg: hex(0xFEE2E2, 0.92),
+            diff_add_bar: hex(0x16A34A, 0.85),
+            diff_del_bar: hex(0xDC2626, 0.85),
+            ghost_tint: hex(0x6D28D9, 0.85),
+            bookmark: hex(0x2563EB, 0.90),
         },
         ThemeKind::Oled => Theme {
             kind,
@@ -199,6 +217,12 @@ pub fn get_theme(kind: ThemeKind) -> Theme {
             md_quote: hex(0x828A98, 1.0),
             md_link: hex(0x75AEFF, 1.0),
             md_fence: hex(0x525A68, 1.0),
+            diff_add_bg: hex(0x133822, 0.62),
+            diff_del_bg: hex(0x47171C, 0.62),
+            diff_add_bar: hex(0x4ADE80, 0.90),
+            diff_del_bar: hex(0xF87171, 0.90),
+            ghost_tint: hex(0xA78BFA, 0.95),
+            bookmark: hex(0x60A5FA, 0.95),
         },
     }
 }

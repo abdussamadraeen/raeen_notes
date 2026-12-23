@@ -3,6 +3,7 @@
 mod editor_state;
 mod file_reader;
 mod live_bridge;
+mod mcp_server;
 mod screen_painter;
 mod storage_dir;
 mod theme;
@@ -101,6 +102,10 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        "mcp" => {
+            ensure_console_if_needed();
+            mcp_server::run_mcp_stdio();
+        }
         "--new-window" => {
             let files: Vec<PathBuf> = args[1..].iter().map(PathBuf::from).collect();
             let _ = window_app::run_gui(files);
@@ -147,7 +152,10 @@ fn print_help() {
          \tslate bench [mb]\n\
          \n\
          Live IPC (running window):\n\
-         \tslate live <ping|status|tabs|open|read|insert|replace_lines|append|search|save|goto|history|undo|redo|focus|close> [json-or-args]"
+         \tslate live <ping|status|tabs|open|read|insert|replace_lines|append|search|save|goto|history|undo|redo|focus|close> [json-or-args]\n\
+         \n\
+         MCP (2026-07-28 stdio server for AI agents):\n\
+         \tslate mcp"
     );
 }
 
@@ -507,6 +515,11 @@ fn cmd_live(args: &[String]) -> Result<(), String> {
                 if let Some(v) = args.get(1) {
                     let on = matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes");
                     m.insert("enabled".into(), Json::Bool(on));
+                }
+            }
+            "split" => {
+                if let Some(v) = args.get(1) {
+                    m.insert("mode".into(), Json::Str(v.clone()));
                 }
             }
             _ => {}

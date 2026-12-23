@@ -3,9 +3,10 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use slate_core::{
-    compute_stats, crc32c, find_all, highlight_markdown_line, next_grapheme, next_word,
-    prev_grapheme, prev_word, replace_all, word_range_at, ByteStore, CoalesceKind, HistoryTree,
-    Json, LineEnding, LogOp, MiniRegex, SafetyLog, SearchOptions, SpanKind, TextEngine,
+    compute_stats, crc32c, diff_engines, find_all, highlight_markdown_line, next_grapheme,
+    next_word, prev_grapheme, prev_word, replace_all, word_range_at, ByteStore, CoalesceKind,
+    DiffKind, DisplayMap, HistoryTree, Json, LineEnding, LogOp, MacroOp, MacroRecorder, MiniRegex,
+    SafetyLog, SearchOptions, SpanKind, TextEngine,
 };
 
 struct VecStore(Vec<u8>);
@@ -364,3 +365,59 @@ fn markdown_hints_and_json_roundtrip() {
     let parsed = Json::parse(&encoded).unwrap();
     assert_eq!(parsed, Json::Obj(obj));
 }
+
+#[test]
+fn display_map_folding_bookmarks_and_wrap_mapping() {
+    let doc = "# Top\nFirst paragraph line that is quite long and wraps across rows\nSecond\n# Next\nTail";
+    let eng = TextEngine::from_text(doc);
+    let mut dm = DisplayMap::new();
+
+    // Sync with wrap at 20 cols: line 1 wraps into multiple visual rows.
+    dm.sync(&eng, 1, Some(20), 4);
+    assert!(dm.total_visual_rows(&eng) > eng.line_count());
+    let vr_next = dm.logical_to_visual_row(3);
+    let (back_line, sub) = dm.visual_row_to_logical(vr_next);
+    assert_eq!((back_line, sub), (3, 0));
+
+    // Fold heading "# Top" (lines 0..=2).
+    assert!(dm.toggle_fold_at(&eng, 0));
+    assert!(dm.is_line_hidden(1));
+    assert!(dm.is_line_hidden(2));
+    assert!(!dm.is_line_hidden(3));
+
+    dm.sync(&eng, 2, Some(20), 4);
+    assert_eq!(dm.step_visible_line(0, 1, eng.line_count()), 3);
+    assert_eq!(dm.step_visible_line(3, -1, eng.line_count()), 0);
+
+    // Bookmarks wrap around smoothly.
+    assert!(dm.toggle_bookmark(4));
+    assert!(dm.toggle_bookmark(0));
+    assert_eq!(dm.next_bookmark(0), Some(4));
+    assert_eq!(dm.next_bookmark(4), Some(0));
+    assert_eq!(dm.prev_bookmark(4), Some(0));
+
+    dm.adjust_for_line_delta(1, 2);
+    assert!(dm.is_bookmarked(6));
+}
+
+#[test]
+fn myers_diff_and_macro_recorder() {
+    let a = TextEngine::from_text("one\ntwo\nthree\nfour");
+    let b = TextEngine::from_text("one\nTWO\nthree\nfour\nfive");
+    let rows = diff_engines(&a, &b);
+    assert!(rows.iter().any(|r| r.kind == DiffKind::Delete && r.text == "two"));
+    assert!(rows.iter().any(|r| r.kind == DiffKind::Insert && r.text == "TWO"));
+    assert!(rows.iter().any(|r| r.kind == DiffKind::Insert && r.text == "five"));
+
+    let mut rec = MacroRecorder::new();
+    assert!(rec.toggle());
+    rec.push(MacroOp::Insert("foo".into()));
+    rec.push(MacroOp::Insert("bar".into()));
+    rec.push(MacroOp::Newline);
+    assert!(!rec.toggle());
+    assert_eq!(
+        rec.saved_ops(),
+        &[MacroOp::Insert("foobar".into()), MacroOp::Newline]
+    );
+}
+

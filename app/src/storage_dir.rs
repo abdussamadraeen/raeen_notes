@@ -68,6 +68,7 @@ pub struct AppSettings {
     pub word_wrap: bool,
     pub line_numbers: bool,
     pub markdown_tint: bool,
+    pub clean_markdown: bool,
     pub tab_size: usize,
     pub use_spaces: bool,
     pub win_width: i32,
@@ -85,6 +86,7 @@ impl Default for AppSettings {
             word_wrap: true,
             line_numbers: true,
             markdown_tint: true,
+            clean_markdown: false,
             tab_size: 4,
             use_spaces: true,
             win_width: 1120,
@@ -124,6 +126,9 @@ impl AppSettings {
         if let Some(b) = v.get("markdown_tint").and_then(|x| x.as_bool()) {
             s.markdown_tint = b;
         }
+        if let Some(b) = v.get("clean_markdown").and_then(|x| x.as_bool()) {
+            s.clean_markdown = b;
+        }
         if let Some(n) = v.get("tab_size").and_then(|x| x.as_u64()) {
             s.tab_size = (n as usize).clamp(1, 16);
         }
@@ -155,6 +160,7 @@ impl AppSettings {
         m.insert("word_wrap".into(), Json::Bool(self.word_wrap));
         m.insert("line_numbers".into(), Json::Bool(self.line_numbers));
         m.insert("markdown_tint".into(), Json::Bool(self.markdown_tint));
+        m.insert("clean_markdown".into(), Json::Bool(self.clean_markdown));
         m.insert("tab_size".into(), Json::Int(self.tab_size as i64));
         m.insert("use_spaces".into(), Json::Bool(self.use_spaces));
         m.insert("win_width".into(), Json::Int(self.win_width as i64));

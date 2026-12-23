@@ -6,12 +6,11 @@ use std::time::Instant;
 
 use slate_core::{
     find_all, next_grapheme, next_word, prev_grapheme, prev_word, word_range_at, CoalesceKind,
-    HistoryTree, Json, LineEnding, SafetyLog, SearchOptions, TextEngine,
+    DisplayMap, HistoryTree, Json, LineEnding, MacroOp, MacroRecorder, SafetyLog, SearchOptions,
+    TextEngine,
 };
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{
-    HGLOBAL, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
-};
+use windows::Win32::Foundation::{HGLOBAL, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -24,7 +23,6 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
     OFN_PATHMUSTEXIST, OPENFILENAMEW,
@@ -39,30 +37,32 @@ use windows::Win32::UI::Input::Ime::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F3, VK_F5,
-    VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
+    VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F2, VK_F3,
+    VK_F5, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB,
+    VK_UP,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement, IsZoomed, KillTimer,
-    LoadCursorW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage,
-    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT,
-    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, IDC_ARROW, IDC_IBEAM, IDNO, IDYES, MB_ICONQUESTION, MB_YESNOCANCEL,
-    MSG, NCCALCSIZE_PARAMS, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SM_CXPADDEDBORDER,
-    SM_CXSIZEFRAME, SM_CYSIZEFRAME, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, WINDOWPLACEMENT, WM_CHAR,
-    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_IME_COMPOSITION,
-    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_PAINT,
-    WM_SETFOCUS, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_ACCEPTFILES,
-    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_THICKFRAME,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement, IsZoomed, KillTimer, LoadCursorW,
+    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, CS_DBLCLKS,
+    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
+    HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_IBEAM,
+    IDC_SIZEWE, IDNO, IDYES, MB_ICONQUESTION, MB_YESNOCANCEL, MSG, NCCALCSIZE_PARAMS, SC_MAXIMIZE,
+    SC_MINIMIZE, SC_RESTORE, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYSIZEFRAME, SW_MAXIMIZE,
+    SW_RESTORE, SW_SHOW, WINDOWPLACEMENT, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
+    WM_DROPFILES, WM_ERASEBKGND, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE,
+    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_PAINT, WM_SETFOCUS,
+    WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_ACCEPTFILES,
+    WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_SYSMENU,
+    WS_THICKFRAME,
 };
 
 use crate::editor_state::{
-    filter_palette, CaptionBtn, HitRegion, OverlayKind, StatusAction, TabDoc, UiSnapshot,
+    filter_palette, CaptionBtn, HitRegion, OverlayKind, SplitMode, StatusAction, TabDoc, UiSnapshot,
 };
 use crate::file_reader::{file_stamp, load_file, save_atomic};
 use crate::live_bridge::{start_server, IpcRequest, WM_APP_INDEX_CHUNK, WM_APP_IPC};
@@ -92,8 +92,11 @@ struct WindowState {
     painter: ScreenPainter,
     tabs: Vec<TabDoc>,
     ui: UiSnapshot,
+    macros: MacroRecorder,
     untitled_seq: u64,
+    ghost_seq: u64,
     dragging_sel: bool,
+    dragging_splitter: bool,
     dragging_scroll_offset: f32,
     tracking_mouse: bool,
     last_click_time: Instant,
@@ -141,7 +144,7 @@ pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
     let style = WS_OVERLAPPEDWINDOW | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
     let hwnd = unsafe {
         CreateWindowExW(
-            WS_EX_ACCEPTFILES,
+            WS_EX_ACCEPTFILES | WS_EX_NOREDIRECTIONBITMAP,
             class_name,
             w!("Slate"),
             style,
@@ -159,11 +162,6 @@ pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
 
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
     let has_mica = apply_dwm_style(hwnd, theme_kind);
-    let painter = ScreenPainter::new(hwnd, dpi, theme_kind, settings.font_size)
-        .map_err(|e| format!("Direct2D init failed: {e}"))?;
-
-    let (ipc_tx, ipc_rx) = mpsc::channel();
-    let (index_tx, index_rx) = mpsc::channel();
 
     let mut rect = RECT::default();
     unsafe {
@@ -172,6 +170,12 @@ pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
     let width_px = (rect.right - rect.left).max(1) as u32;
     let height_px = (rect.bottom - rect.top).max(1) as u32;
     let scale = dpi / 96.0;
+
+    let painter = ScreenPainter::new(hwnd, dpi, width_px, height_px, theme_kind, settings.font_size)
+        .map_err(|e| format!("DirectComposition init failed: {e}"))?;
+
+    let (ipc_tx, ipc_rx) = mpsc::channel();
+    let (index_tx, index_rx) = mpsc::channel();
 
     let ui = UiSnapshot {
         width: width_px as f32 / scale,
@@ -183,11 +187,20 @@ pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
         word_wrap: settings.word_wrap,
         line_numbers: settings.line_numbers,
         markdown_tint: settings.markdown_tint,
+        clean_markdown: settings.clean_markdown,
+        macro_recording: false,
         font_size: settings.font_size,
         active_tab: 0,
+        split_mode: SplitMode::None,
+        split_tab: None,
+        split_ratio: 0.5,
+        focused_pane: 0,
+        tab_scroll_idx: 0,
         hover_tab: None,
         hover_tab_close: None,
         hover_new_tab: false,
+        hover_new_ghost: false,
+        hover_tab_nav: None,
         hover_caption: None,
         hover_scroll: false,
         dragging_scroll: false,
@@ -209,8 +222,11 @@ pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
         painter,
         tabs: Vec::new(),
         ui,
+        macros: MacroRecorder::new(),
         untitled_seq: 1,
+        ghost_seq: 1,
         dragging_sel: false,
+        dragging_splitter: false,
         dragging_scroll_offset: 0.0,
         tracking_mouse: false,
         last_click_time: Instant::now(),
@@ -243,19 +259,17 @@ pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_ptr as isize);
         DragAcceptFiles(hwnd, true);
+        let st = &mut *raw_ptr;
+        st.sync_window_title();
+        st.render_now();
         let _ = ShowWindow(hwnd, if maximized { SW_MAXIMIZE } else { SW_SHOW });
         let _ = SetForegroundWindow(hwnd);
         SetTimer(Some(hwnd), TIMER_CARET, 530, None);
         SetTimer(Some(hwnd), TIMER_WATCH, 2000, None);
+        st.kick_lazy_indexer_if_needed();
     }
 
     start_server(hwnd.0 as isize, ipc_tx);
-
-    unsafe {
-        let st = &mut *raw_ptr;
-        st.kick_lazy_indexer_if_needed();
-        st.request_redraw();
-    }
 
     let mut msg = MSG::default();
     unsafe {
@@ -263,14 +277,12 @@ pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        // Cleanly drop WindowState after WM_DESTROY.
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState;
         if !ptr.is_null() {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             drop(Box::from_raw(ptr));
         }
     }
-    let _ = GetCurrentThreadId;
     Ok(())
 }
 
@@ -283,7 +295,6 @@ fn apply_dwm_style(hwnd: HWND, theme: ThemeKind) -> bool {
             &dark as *const i32 as *const c_void,
             std::mem::size_of::<i32>() as u32,
         );
-        // DWMWCP_ROUND = 2
         let round: i32 = 2;
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -291,7 +302,6 @@ fn apply_dwm_style(hwnd: HWND, theme: ThemeKind) -> bool {
             &round as *const i32 as *const c_void,
             std::mem::size_of::<i32>() as u32,
         );
-        // Full-frame extension lets Mica show behind the top tab strip.
         let margins = MARGINS {
             cxLeftWidth: -1,
             cxRightWidth: -1,
@@ -299,7 +309,6 @@ fn apply_dwm_style(hwnd: HWND, theme: ThemeKind) -> bool {
             cyBottomHeight: -1,
         };
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-        // DWMSBT_MAINWINDOW = 2 (Mica). Succeeds on Windows 11 22H2+.
         let backdrop: i32 = if theme == ThemeKind::Oled { 1 } else { 2 };
         let res = DwmSetWindowAttribute(
             hwnd,
@@ -348,8 +357,7 @@ unsafe extern "system" fn wnd_proc(
                 let _ = ScreenToClient(hwnd, &mut pt);
             }
             let (xd, yd) = st.painter.px_to_dip(pt.x, pt.y);
-            let maximized = unsafe { IsZoomed(hwnd) }.as_bool();
-            if !maximized {
+            if !unsafe { IsZoomed(hwnd) }.as_bool() {
                 let b = 6.0;
                 let w = st.ui.width;
                 let h = st.ui.height;
@@ -357,35 +365,18 @@ unsafe extern "system" fn wnd_proc(
                 let right = xd >= w - b;
                 let top = yd < b;
                 let bottom = yd >= h - b;
-                if top && left {
-                    return LRESULT(HTTOPLEFT as isize);
-                }
-                if top && right {
-                    return LRESULT(HTTOPRIGHT as isize);
-                }
-                if bottom && left {
-                    return LRESULT(HTBOTTOMLEFT as isize);
-                }
-                if bottom && right {
-                    return LRESULT(HTBOTTOMRIGHT as isize);
-                }
-                if left {
-                    return LRESULT(HTLEFT as isize);
-                }
-                if right {
-                    return LRESULT(HTRIGHT as isize);
-                }
-                if top {
-                    return LRESULT(HTTOP as isize);
-                }
-                if bottom {
-                    return LRESULT(HTBOTTOM as isize);
-                }
+                if top && left { return LRESULT(HTTOPLEFT as isize); }
+                if top && right { return LRESULT(HTTOPRIGHT as isize); }
+                if bottom && left { return LRESULT(HTBOTTOMLEFT as isize); }
+                if bottom && right { return LRESULT(HTBOTTOMRIGHT as isize); }
+                if left { return LRESULT(HTLEFT as isize); }
+                if right { return LRESULT(HTRIGHT as isize); }
+                if top { return LRESULT(HTTOP as isize); }
+                if bottom { return LRESULT(HTBOTTOM as isize); }
             }
             let hit = st.painter.hit_test_chrome(xd, yd, st.ui.width, st.ui.height, &st.tabs, &st.ui);
             match hit {
                 HitRegion::DragBar => LRESULT(HTCAPTION as isize),
-                // Returning HTMAXBUTTON unlocks native Windows 11 Snap Layouts flyout!
                 HitRegion::Caption(CaptionBtn::Maximize) => {
                     if st.ui.hover_caption != Some(CaptionBtn::Maximize) {
                         st.ui.hover_caption = Some(CaptionBtn::Maximize);
@@ -429,7 +420,8 @@ unsafe extern "system" fn wnd_proc(
                 st.ui.height = h as f32 / scale;
                 st.painter.is_maximized = unsafe { IsZoomed(hwnd) }.as_bool();
                 st.painter.resize(w, h);
-                st.request_redraw();
+                // Synchronous present prevents DirectComposition resize black flicker.
+                st.render_now();
             }
             LRESULT(0)
         }
@@ -439,7 +431,7 @@ unsafe extern "system" fn wnd_proc(
             let scale = new_dpi / 96.0;
             st.ui.width = st.width_px as f32 / scale;
             st.ui.height = st.height_px as f32 / scale;
-            st.request_redraw();
+            st.render_now();
             LRESULT(0)
         }
         WM_PAINT => {
@@ -447,10 +439,9 @@ unsafe extern "system" fn wnd_proc(
             unsafe {
                 let _ = BeginPaint(hwnd, &mut ps);
             }
-            st.painter.is_maximized = unsafe { IsZoomed(hwnd) }.as_bool();
-            st.painter.render(st.width_px, st.height_px, &st.tabs, &st.ui);
+            st.render_now();
             unsafe {
-                let _ = EndPaint(hwnd, &ps);
+                let _ = EndPaint(hwnd, &mut ps);
             }
             LRESULT(0)
         }
@@ -538,12 +529,7 @@ unsafe extern "system" fn wnd_proc(
                     if bytes > 0 {
                         let mut buf = vec![0u16; (bytes as usize) / 2];
                         unsafe {
-                            ImmGetCompositionStringW(
-                                himc,
-                                GCS_COMPSTR,
-                                Some(buf.as_mut_ptr() as *mut _),
-                                bytes as u32,
-                            );
+                            ImmGetCompositionStringW(himc, GCS_COMPSTR, Some(buf.as_mut_ptr() as *mut _), bytes as u32);
                         }
                         st.ui.ime_composition = String::from_utf16_lossy(&buf);
                     } else {
@@ -556,12 +542,7 @@ unsafe extern "system" fn wnd_proc(
                     if bytes > 0 {
                         let mut buf = vec![0u16; (bytes as usize) / 2];
                         unsafe {
-                            ImmGetCompositionStringW(
-                                himc,
-                                GCS_RESULTSTR,
-                                Some(buf.as_mut_ptr() as *mut _),
-                                bytes as u32,
-                            );
+                            ImmGetCompositionStringW(himc, GCS_RESULTSTR, Some(buf.as_mut_ptr() as *mut _), bytes as u32);
                         }
                         let text = String::from_utf16_lossy(&buf);
                         st.ui.ime_composition.clear();
@@ -606,6 +587,8 @@ unsafe extern "system" fn wnd_proc(
             st.ui.hover_tab = None;
             st.ui.hover_tab_close = None;
             st.ui.hover_new_tab = false;
+            st.ui.hover_new_ghost = false;
+            st.ui.hover_tab_nav = None;
             st.ui.hover_caption = None;
             st.ui.hover_scroll = false;
             st.ui.hover_status = None;
@@ -617,13 +600,14 @@ unsafe extern "system" fn wnd_proc(
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let (xd, yd) = st.painter.px_to_dip(x, y);
-            st.on_left_down(xd, yd, shift_down());
+            st.on_left_down(xd, yd, shift_down(), alt_down());
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            if st.dragging_sel || st.ui.dragging_scroll {
+            if st.dragging_sel || st.ui.dragging_scroll || st.dragging_splitter {
                 st.dragging_sel = false;
                 st.ui.dragging_scroll = false;
+                st.dragging_splitter = false;
                 unsafe {
                     let _ = ReleaseCapture();
                 }
@@ -645,40 +629,41 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32;
             let lines_delta = -(delta / 120.0) * 3.0;
-            if ctrl_down() {
-                if delta > 0.0 {
-                    st.zoom_by(1.0);
-                } else {
-                    st.zoom_by(-1.0);
+            let mut pt = POINT {
+                x: (lparam.0 & 0xFFFF) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+            };
+            unsafe {
+                let _ = ScreenToClient(hwnd, &mut pt);
+            }
+            let (xd, yd) = st.painter.px_to_dip(pt.x, pt.y);
+            if yd < 36.0 {
+                if delta > 0.0 && st.ui.tab_scroll_idx > 0 {
+                    st.ui.tab_scroll_idx -= 1;
+                } else if delta < 0.0 && st.ui.tab_scroll_idx + 1 < st.tabs.len() {
+                    st.ui.tab_scroll_idx += 1;
                 }
+                st.request_redraw();
+            } else if ctrl_down() {
+                if delta > 0.0 { st.zoom_by(1.0); } else { st.zoom_by(-1.0); }
             } else if shift_down() {
-                let tab = &mut st.tabs[st.ui.active_tab];
-                tab.scroll_x = (tab.scroll_x + lines_delta * 24.0).max(0.0);
+                let idx = st.editing_tab_idx();
+                st.tabs[idx].scroll_x = (st.tabs[idx].scroll_x + lines_delta * 24.0).max(0.0);
+                st.request_redraw();
+            } else if st.ui.history_open && xd >= st.painter.last_metrics.history_x {
+                let max_h = (st.active_tab().history.node_count() as f32 * 28.0 - 120.0).max(0.0);
+                st.ui.history_scroll = (st.ui.history_scroll + lines_delta * 28.0).clamp(0.0, max_h);
                 st.request_redraw();
             } else {
-                let mut pt = POINT {
-                    x: (lparam.0 & 0xFFFF) as i16 as i32,
-                    y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
-                };
-                unsafe {
-                    let _ = ScreenToClient(hwnd, &mut pt);
-                }
-                let (xd, _) = st.painter.px_to_dip(pt.x, pt.y);
-                if st.ui.history_open && xd >= st.painter.last_metrics.history_x {
-                    let max_h = (st.tabs[st.ui.active_tab].history.node_count() as f32 * 28.0 - 120.0).max(0.0);
-                    st.ui.history_scroll = (st.ui.history_scroll + lines_delta * 28.0).clamp(0.0, max_h);
-                    st.request_redraw();
-                } else {
-                    st.scroll_by(lines_delta as f64);
-                }
+                st.scroll_by(lines_delta as f64);
             }
             LRESULT(0)
         }
         WM_MOUSEHWHEEL => {
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32;
             if !st.ui.word_wrap {
-                let tab = &mut st.tabs[st.ui.active_tab];
-                tab.scroll_x = (tab.scroll_x + (delta / 120.0) * 48.0).max(0.0);
+                let idx = st.editing_tab_idx();
+                st.tabs[idx].scroll_x = (st.tabs[idx].scroll_x + (delta / 120.0) * 48.0).max(0.0);
                 st.request_redraw();
             }
             LRESULT(0)
@@ -716,13 +701,30 @@ unsafe extern "system" fn wnd_proc(
 }
 
 impl WindowState {
+    #[inline]
+    fn editing_tab_idx(&self) -> usize {
+        if self.ui.split_mode == SplitMode::SideBySide && self.ui.focused_pane == 1 {
+            self.ui
+                .split_tab
+                .unwrap_or(self.ui.active_tab)
+                .min(self.tabs.len() - 1)
+        } else {
+            self.ui.active_tab.min(self.tabs.len() - 1)
+        }
+    }
+
     fn active_tab(&self) -> &TabDoc {
-        &self.tabs[self.ui.active_tab.min(self.tabs.len() - 1)]
+        &self.tabs[self.editing_tab_idx()]
     }
 
     fn active_tab_mut(&mut self) -> &mut TabDoc {
-        let idx = self.ui.active_tab.min(self.tabs.len() - 1);
+        let idx = self.editing_tab_idx();
         &mut self.tabs[idx]
+    }
+
+    fn render_now(&mut self) {
+        self.painter.is_maximized = unsafe { IsZoomed(self.hwnd) }.as_bool();
+        self.painter.render(self.width_px, self.height_px, &mut self.tabs, &self.ui);
     }
 
     fn request_redraw(&self) {
@@ -732,12 +734,29 @@ impl WindowState {
     }
 
     fn sync_window_title(&self) {
-        let tab = self.active_tab();
+        let tab = &self.tabs[self.ui.active_tab.min(self.tabs.len() - 1)];
         let dot = if tab.is_dirty() { "• " } else { "" };
-        let title = format!("{dot}{} — Slate", tab.title);
+        let prefix = if tab.ephemeral { "[Ghost] " } else { "" };
+        let title = format!("{prefix}{dot}{} — Slate", tab.title);
         let w = to_wide_str(&title);
         unsafe {
             let _ = SetWindowTextW(self.hwnd, PCWSTR(w.as_ptr()));
+        }
+    }
+
+    fn ensure_tab_visible_in_strip(&mut self, idx: usize) {
+        if idx < self.ui.tab_scroll_idx {
+            self.ui.tab_scroll_idx = idx;
+            return;
+        }
+        for _ in 0..self.tabs.len() {
+            let m = self.painter.compute_metrics(self.ui.width, self.ui.height, &self.tabs, &self.ui);
+            let drawn = m.tab_count_drawn.max(1);
+            let last_drawn = self.ui.tab_scroll_idx + drawn - 1;
+            if idx <= last_drawn || self.ui.tab_scroll_idx + 1 >= self.tabs.len() {
+                break;
+            }
+            self.ui.tab_scroll_idx += 1;
         }
     }
 
@@ -767,6 +786,9 @@ impl WindowState {
     }
 
     fn arm_wal_timer(&mut self) {
+        if self.active_tab().ephemeral {
+            return;
+        }
         self.active_tab_mut().log_dirty_pending = true;
         if !self.wal_timer_armed {
             self.wal_timer_armed = true;
@@ -778,8 +800,6 @@ impl WindowState {
 
     fn step_animation(&mut self) {
         let mut keep_going = false;
-
-        // Smooth scroll damping (~120Hz exponential convergence).
         let tab = self.active_tab_mut();
         let diff = tab.target_scroll_line - tab.scroll_line;
         if diff.abs() > 0.004 {
@@ -789,7 +809,6 @@ impl WindowState {
             tab.scroll_line = tab.target_scroll_line;
         }
 
-        // Toast fade-out
         if let Some(started) = self.toast_started {
             let secs = started.elapsed().as_secs_f32();
             if secs < 0.95 {
@@ -815,25 +834,40 @@ impl WindowState {
         self.request_redraw();
     }
 
-    fn scroll_by(&mut self, lines: f64) {
+    fn scroll_by(&mut self, rows_delta: f64) {
         let tab = self.active_tab_mut();
-        let max_line = tab.engine.line_count().saturating_sub(1) as f64;
-        tab.target_scroll_line = (tab.target_scroll_line + lines).clamp(0.0, max_line);
+        let max_vrow = tab.display.total_visual_rows(&tab.engine).saturating_sub(1) as f64;
+        tab.target_scroll_line = (tab.target_scroll_line + rows_delta).clamp(0.0, max_vrow);
         self.ensure_anim_timer();
     }
 
     fn ensure_caret_visible(&mut self) {
         let vis = self.painter.last_metrics.visible_lines.max(1);
         let cursor = self.active_tab().cursor;
-        let caret_line = self.active_tab().engine.byte_to_line_col(cursor).0 as f64;
-        let max_line = self.active_tab().engine.line_count().saturating_sub(1) as f64;
+        let caret_line = self.active_tab().engine.byte_to_line_col(cursor).0;
+        if self.active_tab_mut().display.unfold_containing(caret_line) {
+            let rev = self.active_tab().revision;
+            let eng = self.active_tab().engine.clone();
+            let wrap_cols = if self.ui.word_wrap {
+                Some(self.painter.wrap_cols_for_pane(&self.painter.last_metrics.primary))
+            } else {
+                None
+            };
+            self.active_tab_mut().display.sync(&eng, rev, wrap_cols, 4);
+        }
+        let caret_vrow = self.active_tab().display.logical_to_visual_row(caret_line) as f64;
+        let max_vrow = self
+            .active_tab()
+            .display
+            .total_visual_rows(&self.active_tab().engine)
+            .saturating_sub(1) as f64;
         {
             let tab = self.active_tab_mut();
-            if caret_line < tab.target_scroll_line {
-                tab.target_scroll_line = caret_line;
-                tab.scroll_line = caret_line;
-            } else if caret_line >= tab.target_scroll_line + (vis.saturating_sub(1)) as f64 {
-                let tgt = (caret_line - (vis.saturating_sub(2)) as f64).clamp(0.0, max_line);
+            if caret_vrow < tab.target_scroll_line {
+                tab.target_scroll_line = caret_vrow;
+                tab.scroll_line = caret_vrow;
+            } else if caret_vrow >= tab.target_scroll_line + (vis.saturating_sub(1)) as f64 {
+                let tgt = (caret_vrow - (vis.saturating_sub(2)) as f64).clamp(0.0, max_vrow);
                 tab.target_scroll_line = tgt;
                 tab.scroll_line = tgt;
             }
@@ -842,7 +876,7 @@ impl WindowState {
             let tab_copy = self.active_tab().clone();
             let ui_copy = self.ui.clone();
             let cx = self.painter.caret_visual_x(&tab_copy, cursor, &ui_copy);
-            let avail = (self.painter.last_metrics.text_area_w - 28.0).max(80.0);
+            let avail = (self.painter.last_metrics.primary.text_area_w - 28.0).max(80.0);
             let tab = self.active_tab_mut();
             if cx < tab.scroll_x {
                 tab.scroll_x = (cx - 24.0).max(0.0);
@@ -863,21 +897,29 @@ impl WindowState {
     }
 
     fn on_mouse_move(&mut self, x: f32, y: f32) {
+        if self.dragging_splitter {
+            let hx = self.painter.last_metrics.history_x.max(200.0);
+            self.ui.split_ratio = (x / hx).clamp(0.25, 0.75);
+            self.painter.invalidate_cache();
+            self.request_redraw();
+            return;
+        }
         if self.ui.dragging_scroll {
             let m = self.painter.last_metrics;
             let track = (m.editor_h - 8.0 - m.scroll_thumb_h).max(1.0);
             let frac = ((y - m.editor_top - 4.0 - self.dragging_scroll_offset) / track).clamp(0.0, 1.0);
             let tab = self.active_tab_mut();
-            let max_l = tab.engine.line_count().saturating_sub(1) as f64;
-            tab.scroll_line = frac as f64 * max_l;
+            let max_v = tab.display.total_visual_rows(&tab.engine).saturating_sub(1) as f64;
+            tab.scroll_line = frac as f64 * max_v;
             tab.target_scroll_line = tab.scroll_line;
             self.request_redraw();
             return;
         }
         if self.dragging_sel {
+            let pane = self.ui.focused_pane;
             let tab = self.active_tab().clone();
             let ui = self.ui.clone();
-            let pos = self.painter.hit_test_editor_dip(x, y, &tab, &ui);
+            let pos = self.painter.hit_test_editor_dip(x, y, pane, &tab, &ui);
             let t = self.active_tab_mut();
             t.cursor = pos;
             t.preferred_x = None;
@@ -891,6 +933,8 @@ impl WindowState {
             self.ui.hover_tab,
             self.ui.hover_tab_close,
             self.ui.hover_new_tab,
+            self.ui.hover_new_ghost,
+            self.ui.hover_tab_nav,
             self.ui.hover_caption,
             self.ui.hover_scroll,
             self.ui.hover_status,
@@ -899,44 +943,31 @@ impl WindowState {
         self.ui.hover_tab = None;
         self.ui.hover_tab_close = None;
         self.ui.hover_new_tab = false;
+        self.ui.hover_new_ghost = false;
+        self.ui.hover_tab_nav = None;
         self.ui.hover_caption = None;
         self.ui.hover_scroll = false;
         self.ui.hover_status = None;
         self.ui.history_hover = None;
 
         let cursor_id = match hit {
-            HitRegion::Tab(i) => {
-                self.ui.hover_tab = Some(i);
-                IDC_ARROW
-            }
+            HitRegion::Tab(i) => { self.ui.hover_tab = Some(i); IDC_ARROW }
             HitRegion::TabClose(i) => {
                 self.ui.hover_tab = Some(i);
                 self.ui.hover_tab_close = Some(i);
                 IDC_ARROW
             }
-            HitRegion::NewTab => {
-                self.ui.hover_new_tab = true;
-                IDC_ARROW
-            }
-            HitRegion::Caption(b) => {
-                self.ui.hover_caption = Some(b);
-                IDC_ARROW
-            }
-            HitRegion::Scrollbar => {
-                self.ui.hover_scroll = true;
-                IDC_ARROW
-            }
-            HitRegion::Status(act) => {
-                self.ui.hover_status = Some(act);
-                IDC_ARROW
-            }
-            HitRegion::HistoryNode(id) => {
-                self.ui.history_hover = Some(id);
-                IDC_ARROW
-            }
-            HitRegion::Editor => IDC_IBEAM,
-            HitRegion::Gutter => IDC_ARROW,
-            HitRegion::FindQueryInput | HitRegion::FindReplaceInput => IDC_IBEAM,
+            HitRegion::NewTab => { self.ui.hover_new_tab = true; IDC_ARROW }
+            HitRegion::NewGhostTab => { self.ui.hover_new_ghost = true; IDC_ARROW }
+            HitRegion::TabScrollLeft => { self.ui.hover_tab_nav = Some(-1); IDC_ARROW }
+            HitRegion::TabScrollRight => { self.ui.hover_tab_nav = Some(1); IDC_ARROW }
+            HitRegion::Caption(b) => { self.ui.hover_caption = Some(b); IDC_ARROW }
+            HitRegion::Scrollbar => { self.ui.hover_scroll = true; IDC_ARROW }
+            HitRegion::Splitter => IDC_SIZEWE,
+            HitRegion::Status(act) => { self.ui.hover_status = Some(act); IDC_ARROW }
+            HitRegion::HistoryNode(id) => { self.ui.history_hover = Some(id); IDC_ARROW }
+            HitRegion::EditorPane(_) | HitRegion::FindQueryInput | HitRegion::FindReplaceInput => IDC_IBEAM,
+            HitRegion::Gutter(_) | HitRegion::GutterFold(_, _) => IDC_ARROW,
             _ => IDC_ARROW,
         };
         unsafe {
@@ -948,6 +979,8 @@ impl WindowState {
             self.ui.hover_tab,
             self.ui.hover_tab_close,
             self.ui.hover_new_tab,
+            self.ui.hover_new_ghost,
+            self.ui.hover_tab_nav,
             self.ui.hover_caption,
             self.ui.hover_scroll,
             self.ui.hover_status,
@@ -958,7 +991,7 @@ impl WindowState {
         }
     }
 
-    fn on_left_down(&mut self, x: f32, y: f32, shift: bool) {
+    fn on_left_down(&mut self, x: f32, y: f32, shift: bool, alt: bool) {
         let hit = self.painter.hit_test_chrome(x, y, self.ui.width, self.ui.height, &self.tabs, &self.ui);
         match hit {
             HitRegion::Caption(CaptionBtn::Minimize) => unsafe {
@@ -968,9 +1001,22 @@ impl WindowState {
             HitRegion::Caption(CaptionBtn::Close) => unsafe {
                 let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             },
+            HitRegion::TabScrollLeft => {
+                if self.ui.tab_scroll_idx > 0 {
+                    self.ui.tab_scroll_idx -= 1;
+                    self.request_redraw();
+                }
+            }
+            HitRegion::TabScrollRight => {
+                if self.ui.tab_scroll_idx + 1 < self.tabs.len() {
+                    self.ui.tab_scroll_idx += 1;
+                    self.request_redraw();
+                }
+            }
             HitRegion::Tab(i) => {
                 if i < self.tabs.len() {
                     self.ui.active_tab = i;
+                    self.ui.focused_pane = 0;
                     self.painter.invalidate_cache();
                     self.update_find_matches();
                     self.kick_lazy_indexer_if_needed();
@@ -980,36 +1026,39 @@ impl WindowState {
                 }
             }
             HitRegion::TabClose(i) => self.close_tab(i),
-            HitRegion::NewTab => self.new_tab(),
+            HitRegion::NewTab => self.new_tab(false),
+            HitRegion::NewGhostTab => self.new_tab(true),
             HitRegion::Status(StatusAction::LineCol) => self.open_overlay(OverlayKind::GoToLine),
             HitRegion::Status(StatusAction::Eol) => self.toggle_line_ending(),
             HitRegion::Status(StatusAction::Zoom) => self.set_font_size(14.0),
             HitRegion::Status(StatusAction::Wrap) => self.toggle_wrap(),
+            HitRegion::Status(StatusAction::CleanMd) => self.run_command("clean_md"),
+            HitRegion::Status(StatusAction::Split) => {
+                if self.ui.split_mode == SplitMode::None {
+                    self.run_command("split_toggle");
+                } else if self.ui.split_mode == SplitMode::SideBySide {
+                    self.run_command("diff_toggle");
+                } else {
+                    self.ui.split_mode = SplitMode::None;
+                    self.ui.focused_pane = 0;
+                    self.request_redraw();
+                }
+            }
             HitRegion::Status(StatusAction::History) => self.toggle_history(),
             HitRegion::Status(StatusAction::Theme) => self.set_theme(self.theme_kind.next()),
             HitRegion::Status(StatusAction::Help) => self.open_overlay(OverlayKind::Shortcuts),
             HitRegion::ConflictReload => {
                 let p = self.active_tab().path.clone();
-                if let Some(path) = p {
-                    self.reload_tab_from_disk(&path);
-                }
+                if let Some(path) = p { self.reload_tab_from_disk(&path); }
             }
             HitRegion::ConflictKeep => {
                 let tab = self.active_tab_mut();
                 tab.disk_conflict = false;
-                if let Some(p) = tab.path.clone() {
-                    tab.disk_stamp = file_stamp(&p);
-                }
+                if let Some(p) = tab.path.clone() { tab.disk_stamp = file_stamp(&p); }
                 self.request_redraw();
             }
-            HitRegion::FindQueryInput => {
-                self.ui.find.focus_replace = false;
-                self.request_redraw();
-            }
-            HitRegion::FindReplaceInput => {
-                self.ui.find.focus_replace = true;
-                self.request_redraw();
-            }
+            HitRegion::FindQueryInput => { self.ui.find.focus_replace = false; self.request_redraw(); }
+            HitRegion::FindReplaceInput => { self.ui.find.focus_replace = true; self.request_redraw(); }
             HitRegion::FindCase => {
                 self.ui.find.case_sensitive = !self.ui.find.case_sensitive;
                 self.update_find_matches();
@@ -1022,18 +1071,19 @@ impl WindowState {
             }
             HitRegion::FindPrev => self.step_match(false),
             HitRegion::FindNext => self.step_match(true),
-            HitRegion::FindClose => {
-                self.ui.overlay = OverlayKind::None;
-                self.request_redraw();
-            }
+            HitRegion::FindClose => { self.ui.overlay = OverlayKind::None; self.request_redraw(); }
             HitRegion::FindReplaceOne => self.replace_current_match(),
             HitRegion::FindReplaceAll => self.replace_all_matches(),
             HitRegion::PaletteRow(idx) => {
-                let items = filter_palette(&self.ui.overlay_input);
-                if let Some(item) = items.get(idx) {
-                    let cmd = item.id;
-                    self.ui.overlay = OverlayKind::None;
-                    self.run_command(cmd);
+                if self.ui.overlay == OverlayKind::TabSwitcher {
+                    self.activate_filtered_tab(idx);
+                } else {
+                    let items = filter_palette(&self.ui.overlay_input);
+                    if let Some(item) = items.get(idx) {
+                        let cmd = item.id;
+                        self.ui.overlay = OverlayKind::None;
+                        self.run_command(cmd);
+                    }
                 }
             }
             HitRegion::HistoryNode(id) => {
@@ -1042,11 +1092,16 @@ impl WindowState {
                     tab.engine = node.snapshot.clone();
                     tab.cursor = node.cursor.min(tab.engine.len_bytes());
                     tab.anchor = node.anchor.min(tab.engine.len_bytes());
+                    tab.extra_carets.clear();
                     tab.revision += 1;
                     self.ensure_caret_visible();
                     self.arm_wal_timer();
                     self.request_redraw();
                 }
+            }
+            HitRegion::Splitter => {
+                self.dragging_splitter = true;
+                unsafe { SetCapture(self.hwnd); }
             }
             HitRegion::Scrollbar => {
                 let m = self.painter.last_metrics;
@@ -1058,17 +1113,28 @@ impl WindowState {
                     let track = (m.editor_h - 8.0 - m.scroll_thumb_h).max(1.0);
                     let frac = ((y - m.editor_top - 4.0 - self.dragging_scroll_offset) / track).clamp(0.0, 1.0);
                     let tab = self.active_tab_mut();
-                    let max_l = tab.engine.line_count().saturating_sub(1) as f64;
-                    tab.scroll_line = frac as f64 * max_l;
+                    let max_v = tab.display.total_visual_rows(&tab.engine).saturating_sub(1) as f64;
+                    tab.scroll_line = frac as f64 * max_v;
                     tab.target_scroll_line = tab.scroll_line;
                 }
-                unsafe {
-                    SetCapture(self.hwnd);
-                }
+                unsafe { SetCapture(self.hwnd); }
                 self.request_redraw();
             }
-            HitRegion::Editor | HitRegion::Gutter => {
-                if matches!(self.ui.overlay, OverlayKind::Palette | OverlayKind::GoToLine | OverlayKind::Shortcuts) {
+            HitRegion::GutterFold(pane, line) => {
+                self.ui.focused_pane = pane;
+                let changed = {
+                    let tab = self.active_tab_mut();
+                    let eng = tab.engine.clone();
+                    tab.display.toggle_fold_at(&eng, line)
+                };
+                if changed {
+                    self.painter.invalidate_cache();
+                    self.request_redraw();
+                }
+            }
+            HitRegion::EditorPane(pane) | HitRegion::Gutter(pane) => {
+                self.ui.focused_pane = pane;
+                if matches!(self.ui.overlay, OverlayKind::Palette | OverlayKind::GoToLine | OverlayKind::Shortcuts | OverlayKind::TabSwitcher) {
                     self.ui.overlay = OverlayKind::None;
                 }
                 let now = Instant::now();
@@ -1083,13 +1149,22 @@ impl WindowState {
 
                 let tab_copy = self.active_tab().clone();
                 let ui_copy = self.ui.clone();
-                let pos = self.painter.hit_test_editor_dip(x, y, &tab_copy, &ui_copy);
+                let pos = self.painter.hit_test_editor_dip(x, y, pane, &tab_copy, &ui_copy);
 
                 let clicks = self.click_count;
                 let hwnd = self.hwnd;
                 let mut start_drag = false;
                 let tab = self.active_tab_mut();
-                if clicks == 2 {
+
+                if alt && !shift {
+                    // Alt+Click adds/toggles a multi-cursor caret!
+                    if let Some(ei) = tab.extra_carets.iter().position(|&(c, _)| c == pos) {
+                        tab.extra_carets.remove(ei);
+                    } else if pos != tab.cursor {
+                        tab.extra_carets.push((pos, pos));
+                    }
+                } else if clicks == 2 {
+                    tab.extra_carets.clear();
                     let (line, col_b) = tab.engine.byte_to_line_col(pos);
                     let ls = tab.engine.line_start_byte(line);
                     let lt = tab.engine.line_text(line);
@@ -1097,10 +1172,12 @@ impl WindowState {
                     tab.anchor = ls + ws;
                     tab.cursor = ls + we;
                 } else if clicks == 3 {
+                    tab.extra_carets.clear();
                     let (line, _) = tab.engine.byte_to_line_col(pos);
                     tab.anchor = tab.engine.line_start_byte(line);
                     tab.cursor = tab.engine.line_end_byte(line, true);
                 } else {
+                    tab.extra_carets.clear();
                     tab.cursor = pos;
                     if !shift {
                         tab.anchor = pos;
@@ -1111,9 +1188,7 @@ impl WindowState {
                 tab.history.seal_current();
                 if start_drag {
                     self.dragging_sel = true;
-                    unsafe {
-                        SetCapture(hwnd);
-                    }
+                    unsafe { SetCapture(hwnd); }
                 }
                 self.reset_caret_blink();
                 self.request_redraw();
@@ -1127,7 +1202,6 @@ impl WindowState {
         let shift = shift_down();
         let alt = alt_down();
 
-        // Global shortcuts
         if vk == VK_F1 {
             let next = if self.ui.overlay == OverlayKind::Shortcuts {
                 OverlayKind::None
@@ -1137,9 +1211,22 @@ impl WindowState {
             self.open_overlay(next);
             return true;
         }
+        if vk == VK_F2 {
+            if ctrl {
+                self.toggle_bookmark();
+            } else {
+                self.jump_bookmark(!shift);
+            }
+            return true;
+        }
         if vk == VK_ESCAPE {
             if self.ui.overlay != OverlayKind::None {
                 self.ui.overlay = OverlayKind::None;
+                self.request_redraw();
+                return true;
+            }
+            if !self.active_tab().extra_carets.is_empty() {
+                self.active_tab_mut().extra_carets.clear();
                 self.request_redraw();
                 return true;
             }
@@ -1163,31 +1250,45 @@ impl WindowState {
             return true;
         }
 
-        // Ctrl / Alt shortcuts
         if ctrl && alt {
             match vk.0 {
                 0x48 /* H */ => { self.toggle_history(); return true; }
                 0x4C /* L */ => { self.run_command("line_nums"); return true; }
+                0x4D /* M */ => { self.run_command("clean_md"); return true; }
+                0x52 /* R */ => { self.play_macro(); return true; }
                 _ => {}
             }
         }
-        if alt && !ctrl {
+        if alt && shift && !ctrl {
+            match vk {
+                VK_UP => { self.add_column_caret(false); return true; }
+                VK_DOWN => { self.add_column_caret(true); return true; }
+                _ => {}
+            }
+        }
+        if alt && !ctrl && !shift {
             match vk {
                 VK_UP => { self.move_current_line(false); return true; }
                 VK_DOWN => { self.move_current_line(true); return true; }
                 VIRTUAL_KEY(0x5A) /* Z */ => { self.toggle_wrap(); return true; }
+                VIRTUAL_KEY(0x44) /* D */ => { self.run_command("diff_toggle"); return true; }
                 _ => {}
             }
         }
         if ctrl && !alt {
             match vk.0 {
-                0x4E /* N */ => { self.new_tab(); return true; }
+                0x4E /* N */ => { self.new_tab(shift); return true; }
                 0x4F /* O */ => { self.dialog_open(); return true; }
                 0x53 /* S */ => {
                     if shift { self.dialog_save_as(); } else { self.save_active(); }
                     return true;
                 }
                 0x57 /* W */ => { self.close_tab(self.ui.active_tab); return true; }
+                0x41 /* A */ if shift => { self.open_overlay(OverlayKind::TabSwitcher); return true; }
+                0x52 /* R */ if shift => { self.toggle_macro_record(); return true; }
+                0xDB /* [ */ if shift => { self.run_command("fold_toggle"); return true; }
+                0xDD /* ] */ if shift => { self.run_command("unfold_all"); return true; }
+                0xDC /* \ */ => { self.run_command("split_toggle"); return true; }
                 0x46 /* F */ => { self.open_overlay(OverlayKind::Find); return true; }
                 0x48 /* H */ => { self.open_overlay(OverlayKind::Replace); return true; }
                 0x47 /* G */ => { self.open_overlay(OverlayKind::GoToLine); return true; }
@@ -1200,6 +1301,7 @@ impl WindowState {
                 0x59 /* Y */ => { self.redo(); return true; }
                 0x41 /* A */ if self.ui.overlay == OverlayKind::None => {
                     let tab = self.active_tab_mut();
+                    tab.extra_carets.clear();
                     tab.anchor = 0;
                     tab.cursor = tab.engine.len_bytes();
                     self.request_redraw();
@@ -1208,7 +1310,10 @@ impl WindowState {
                 0x43 /* C */ if self.ui.overlay == OverlayKind::None => { self.copy_selection(); return true; }
                 0x58 /* X */ if self.ui.overlay == OverlayKind::None => { self.cut_selection(); return true; }
                 0x56 /* V */ => { self.paste_clipboard(); return true; }
-                0x44 /* D */ if self.ui.overlay == OverlayKind::None => { self.duplicate_line(); return true; }
+                0x44 /* D */ if self.ui.overlay == OverlayKind::None => {
+                    if shift { self.duplicate_line(); } else { self.add_next_match_cursor(); }
+                    return true;
+                }
                 0x4B /* K */ if shift && self.ui.overlay == OverlayKind::None => { self.delete_current_line(); return true; }
                 0xBB /* = */ | 0x6B /* + */ => { self.zoom_by(1.0); return true; }
                 0xBD /* - */ | 0x6D /* - */ => { self.zoom_by(-1.0); return true; }
@@ -1222,86 +1327,95 @@ impl WindowState {
                     } else {
                         self.ui.active_tab = (self.ui.active_tab + 1) % self.tabs.len();
                     }
+                    self.ensure_tab_visible_in_strip(self.ui.active_tab);
                     self.painter.invalidate_cache();
                     self.update_find_matches();
+                    self.sync_window_title();
                     self.request_redraw();
                 }
                 return true;
             }
         }
 
-        // Overlay-specific key handling
+        // Overlays
         match self.ui.overlay {
-            OverlayKind::Find | OverlayKind::Replace => {
-                match vk {
-                    VK_RETURN => {
-                        if self.ui.overlay == OverlayKind::Replace && self.ui.find.focus_replace {
-                            self.replace_current_match();
-                        } else {
-                            self.step_match(!shift);
-                        }
-                        return true;
+            OverlayKind::Find | OverlayKind::Replace => match vk {
+                VK_RETURN => {
+                    if self.ui.overlay == OverlayKind::Replace && self.ui.find.focus_replace {
+                        self.replace_current_match();
+                    } else {
+                        self.step_match(!shift);
                     }
-                    VK_TAB => {
-                        if self.ui.overlay == OverlayKind::Replace {
-                            self.ui.find.focus_replace = !self.ui.find.focus_replace;
-                            self.request_redraw();
-                        }
-                        return true;
-                    }
-                    VK_BACK => {
-                        if self.ui.find.focus_replace {
-                            self.ui.find.replace.pop();
-                        } else {
-                            self.ui.find.query.pop();
-                            self.update_find_matches();
-                        }
-                        self.request_redraw();
-                        return true;
-                    }
-                    _ => return false,
+                    return true;
                 }
-            }
-            OverlayKind::GoToLine => {
-                match vk {
-                    VK_RETURN => {
-                        if let Ok(line1) = self.ui.overlay_input.trim().parse::<usize>() {
-                            self.goto_line(line1, 1);
-                        }
-                        self.ui.overlay = OverlayKind::None;
+                VK_TAB => {
+                    if self.ui.overlay == OverlayKind::Replace {
+                        self.ui.find.focus_replace = !self.ui.find.focus_replace;
                         self.request_redraw();
-                        return true;
                     }
-                    VK_BACK => {
-                        self.ui.overlay_input.pop();
-                        self.request_redraw();
-                        return true;
-                    }
-                    _ => return false,
+                    return true;
                 }
-            }
-            OverlayKind::Palette => {
-                let items = filter_palette(&self.ui.overlay_input);
+                VK_BACK => {
+                    if self.ui.find.focus_replace {
+                        self.ui.find.replace.pop();
+                    } else {
+                        self.ui.find.query.pop();
+                        self.update_find_matches();
+                    }
+                    self.request_redraw();
+                    return true;
+                }
+                _ => return false,
+            },
+            OverlayKind::GoToLine => match vk {
+                VK_RETURN => {
+                    if let Ok(line1) = self.ui.overlay_input.trim().parse::<usize>() {
+                        self.goto_line(line1, 1);
+                    }
+                    self.ui.overlay = OverlayKind::None;
+                    self.request_redraw();
+                    return true;
+                }
+                VK_BACK => {
+                    self.ui.overlay_input.pop();
+                    self.request_redraw();
+                    return true;
+                }
+                _ => return false,
+            },
+            OverlayKind::Palette | OverlayKind::TabSwitcher => {
+                let is_tabs = self.ui.overlay == OverlayKind::TabSwitcher;
+                let count = if is_tabs {
+                    let q = self.ui.overlay_input.trim().to_ascii_lowercase();
+                    self.tabs.iter().filter(|t| q.is_empty() || t.title.to_ascii_lowercase().contains(&q)).count()
+                } else {
+                    filter_palette(&self.ui.overlay_input).len()
+                };
                 match vk {
                     VK_DOWN => {
-                        if !items.is_empty() {
-                            self.ui.palette_selected = (self.ui.palette_selected + 1) % items.len();
+                        if count > 0 {
+                            self.ui.palette_selected = (self.ui.palette_selected + 1) % count;
                             self.request_redraw();
                         }
                         return true;
                     }
                     VK_UP => {
-                        if !items.is_empty() {
-                            self.ui.palette_selected = (self.ui.palette_selected + items.len() - 1) % items.len();
+                        if count > 0 {
+                            self.ui.palette_selected = (self.ui.palette_selected + count - 1) % count;
                             self.request_redraw();
                         }
                         return true;
                     }
                     VK_RETURN => {
-                        if let Some(item) = items.get(self.ui.palette_selected) {
-                            let id = item.id;
-                            self.ui.overlay = OverlayKind::None;
-                            self.run_command(id);
+                        if is_tabs {
+                            self.activate_filtered_tab(self.ui.palette_selected);
+                        } else {
+                            let items = filter_palette(&self.ui.overlay_input);
+                            if let Some(item) = items.get(self.ui.palette_selected) {
+                                let id = item.id;
+                                self.ui.overlay = OverlayKind::None;
+                                self.run_command(id);
+                            }
                         }
                         return true;
                     }
@@ -1318,12 +1432,12 @@ impl WindowState {
             OverlayKind::None => {}
         }
 
-        // Standard editor navigation & editing keys
+        // Standard editing & navigation (with Macro recording!)
         match vk {
-            VK_LEFT => { self.move_horizontal(false, ctrl, shift); true }
-            VK_RIGHT => { self.move_horizontal(true, ctrl, shift); true }
-            VK_UP => { self.move_vertical(-1, shift); true }
-            VK_DOWN => { self.move_vertical(1, shift); true }
+            VK_LEFT => { self.macros.push(MacroOp::MoveLeft { word: ctrl, shift }); self.move_horizontal(false, ctrl, shift); true }
+            VK_RIGHT => { self.macros.push(MacroOp::MoveRight { word: ctrl, shift }); self.move_horizontal(true, ctrl, shift); true }
+            VK_UP => { self.macros.push(MacroOp::MoveUp { shift }); self.move_vertical(-1, shift); true }
+            VK_DOWN => { self.macros.push(MacroOp::MoveDown { shift }); self.move_vertical(1, shift); true }
             VK_PRIOR => {
                 let step = self.painter.last_metrics.visible_lines.saturating_sub(2).max(1) as isize;
                 self.move_vertical(-step, shift);
@@ -1334,12 +1448,12 @@ impl WindowState {
                 self.move_vertical(step, shift);
                 true
             }
-            VK_HOME => { self.move_home_end(false, ctrl, shift); true }
-            VK_END => { self.move_home_end(true, ctrl, shift); true }
-            VK_BACK => { self.delete_direction(false, ctrl); true }
-            VK_DELETE => { self.delete_direction(true, ctrl); true }
-            VK_RETURN => { self.insert_newline(); true }
-            VK_TAB => { self.handle_tab(shift); true }
+            VK_HOME => { self.macros.push(MacroOp::Home { ctrl, shift }); self.move_home_end(false, ctrl, shift); true }
+            VK_END => { self.macros.push(MacroOp::End { ctrl, shift }); self.move_home_end(true, ctrl, shift); true }
+            VK_BACK => { self.macros.push(MacroOp::Backspace { word: ctrl }); self.delete_direction(false, ctrl); true }
+            VK_DELETE => { self.macros.push(MacroOp::Delete { word: ctrl }); self.delete_direction(true, ctrl); true }
+            VK_RETURN => { self.macros.push(MacroOp::Newline); self.insert_newline(); true }
+            VK_TAB => { self.macros.push(MacroOp::Tab { shift }); self.handle_tab(shift); true }
             _ => false,
         }
     }
@@ -1367,7 +1481,7 @@ impl WindowState {
                     self.request_redraw();
                 }
             }
-            OverlayKind::Palette => {
+            OverlayKind::Palette | OverlayKind::TabSwitcher => {
                 self.ui.overlay_input.push(ch);
                 self.ui.palette_selected = 0;
                 self.request_redraw();
@@ -1376,6 +1490,7 @@ impl WindowState {
             OverlayKind::None => {
                 let mut buf = [0u8; 4];
                 let s = ch.encode_utf8(&mut buf);
+                self.macros.push(MacroOp::Insert(s.to_owned()));
                 self.insert_user_text(s);
             }
         }
@@ -1386,36 +1501,75 @@ impl WindowState {
             return;
         }
         let is_word_char = text.chars().all(|c| !c.is_whitespace());
-        let coalesce = if text.len() <= 4 && is_word_char {
+        let coalesce = if self.active_tab().extra_carets.is_empty() && text.len() <= 4 && is_word_char {
             CoalesceKind::TypingWord
         } else {
             CoalesceKind::None
         };
-        let label = if text == "\n" || text == "\r\n" {
-            "Newline"
-        } else if text.len() > 8 {
-            "Paste"
-        } else {
-            "Type"
-        };
+        let label = if text == "\n" || text == "\r\n" { "Newline" } else if text.len() > 8 { "Paste" } else { "Type" };
+
         {
             let tab = self.active_tab_mut();
-            let (s, e) = tab.selection_range().unwrap_or((tab.cursor, tab.cursor));
-            let after = if s != e {
-                tab.engine.replace(s, e, text)
+            let old_lines = tab.engine.line_count();
+            let (edit_line, _) = tab.engine.byte_to_line_col(tab.cursor);
+
+            if tab.extra_carets.is_empty() {
+                let (s, e) = tab.selection_range().unwrap_or((tab.cursor, tab.cursor));
+                let after = if s != e {
+                    tab.engine.replace(s, e, text)
+                } else {
+                    tab.engine.insert(s, text) + text.len()
+                };
+                tab.cursor = after;
+                tab.anchor = after;
             } else {
-                let pos = tab.engine.insert(s, text);
-                pos + text.len()
-            };
-            tab.cursor = after;
-            tab.anchor = after;
+                // Multi-caret edit: process back-to-front by range start so offsets stay exact.
+                let mut carets: Vec<(usize, usize, bool)> = Vec::with_capacity(1 + tab.extra_carets.len());
+                carets.push((tab.cursor, tab.anchor, true));
+                for &(c, a) in &tab.extra_carets {
+                    carets.push((c, a, false));
+                }
+                carets.sort_by_key(|&(c, a, _)| std::cmp::Reverse(c.min(a)));
+
+                let mut updated: Vec<(usize, usize, bool)> = Vec::with_capacity(carets.len());
+                for (i, &(c, a, is_main)) in carets.iter().enumerate() {
+                    let s = c.min(a);
+                    let e = c.max(a);
+                    let removed = e - s;
+                    let after = if s != e {
+                        tab.engine.replace(s, e, text)
+                    } else {
+                        tab.engine.insert(s, text) + text.len()
+                    };
+                    let delta = text.len() as isize - removed as isize;
+                    // Shift already-processed carets to the right.
+                    for prev in &mut updated {
+                        prev.0 = (prev.0 as isize + delta).max(0) as usize;
+                        prev.1 = (prev.1 as isize + delta).max(0) as usize;
+                    }
+                    let _ = i;
+                    updated.push((after, after, is_main));
+                }
+                tab.extra_carets.clear();
+                for (c, a, is_main) in updated {
+                    if is_main {
+                        tab.cursor = c;
+                        tab.anchor = a;
+                    } else {
+                        tab.extra_carets.push((c, a));
+                    }
+                }
+            }
+            let new_lines = tab.engine.line_count();
+            tab.display.adjust_for_line_delta(edit_line, new_lines as isize - old_lines as isize);
             tab.preferred_x = None;
             tab.revision += 1;
-            tab.history.record(tab.engine.clone(), after, after, label, coalesce);
+            tab.history.record(tab.engine.clone(), tab.cursor, tab.anchor, label, coalesce);
         }
         self.ensure_caret_visible();
         self.reset_caret_blink();
         self.arm_wal_timer();
+        self.sync_window_title();
         self.request_redraw();
     }
 
@@ -1477,6 +1631,7 @@ impl WindowState {
         tab.revision += 1;
         tab.history.record(tab.engine.clone(), tab.cursor, tab.anchor, if shift { "Unindent" } else { "Indent" }, CoalesceKind::None);
         self.arm_wal_timer();
+        self.sync_window_title();
         self.request_redraw();
     }
 
@@ -1486,99 +1641,113 @@ impl WindowState {
         }
         {
             let tab = self.active_tab_mut();
-            if let Some((s, e)) = tab.selection_range() {
-                tab.engine.delete_range(s, e);
-                tab.cursor = s;
-                tab.anchor = s;
-                tab.revision += 1;
-                tab.history.record(tab.engine.clone(), s, s, "Delete", CoalesceKind::None);
-            } else {
-                let pos = tab.cursor;
-                let (line, col_b) = tab.engine.byte_to_line_col(pos);
-                let ls = tab.engine.line_start_byte(line);
-                let (ds, de) = if forward {
-                    if pos >= tab.engine.len_bytes() {
-                        return;
-                    }
-                    let le = tab.engine.line_end_byte(line, false);
-                    if pos == le {
-                        (pos, tab.engine.line_end_byte(line, true))
-                    } else {
-                        let lt = tab.engine.line_text(line);
-                        let end_rel = if word {
-                            next_word(&lt, col_b)
-                        } else {
-                            next_grapheme(&lt, col_b)
-                        };
-                        (pos, ls + end_rel)
-                    }
+            let old_lines = tab.engine.line_count();
+            let (edit_line, _) = tab.engine.byte_to_line_col(tab.cursor);
+
+            if tab.extra_carets.is_empty() {
+                if let Some((s, e)) = tab.selection_range() {
+                    tab.engine.delete_range(s, e);
+                    tab.cursor = s;
+                    tab.anchor = s;
+                    tab.history.record(tab.engine.clone(), s, s, "Delete", CoalesceKind::None);
                 } else {
-                    if pos == 0 {
+                    let pos = tab.cursor;
+                    let (ds, de) = compute_delete_span(&tab.engine, pos, forward, word);
+                    if ds == de {
                         return;
                     }
-                    if pos == ls {
-                        let prev_end = tab.engine.line_end_byte(line - 1, false);
-                        (prev_end, pos)
-                    } else {
-                        let lt = tab.engine.line_text(line);
-                        let start_rel = if word {
-                            prev_word(&lt, col_b)
-                        } else {
-                            prev_grapheme(&lt, col_b)
-                        };
-                        (ls + start_rel, pos)
-                    }
-                };
-                if ds == de {
-                    return;
+                    tab.engine.delete_range(ds, de);
+                    tab.cursor = ds;
+                    tab.anchor = ds;
+                    tab.history.record(tab.engine.clone(), ds, ds, "Delete", CoalesceKind::Deleting);
                 }
-                tab.engine.delete_range(ds, de);
-                tab.cursor = ds;
-                tab.anchor = ds;
-                tab.revision += 1;
-                tab.history.record(tab.engine.clone(), ds, ds, "Delete", CoalesceKind::Deleting);
+            } else {
+                let mut carets: Vec<(usize, usize, bool)> = Vec::with_capacity(1 + tab.extra_carets.len());
+                carets.push((tab.cursor, tab.anchor, true));
+                for &(c, a) in &tab.extra_carets {
+                    carets.push((c, a, false));
+                }
+                carets.sort_by_key(|&(c, a, _)| std::cmp::Reverse(c.min(a)));
+
+                let mut updated: Vec<(usize, usize, bool)> = Vec::with_capacity(carets.len());
+                for &(c, a, is_main) in &carets {
+                    let (ds, de) = if c != a {
+                        (c.min(a), c.max(a))
+                    } else {
+                        compute_delete_span(&tab.engine, c, forward, word)
+                    };
+                    if ds < de {
+                        tab.engine.delete_range(ds, de);
+                        let delta = de - ds;
+                        for prev in &mut updated {
+                            prev.0 = prev.0.saturating_sub(delta);
+                            prev.1 = prev.1.saturating_sub(delta);
+                        }
+                    }
+                    updated.push((ds, ds, is_main));
+                }
+                tab.extra_carets.clear();
+                for (c, a, is_main) in updated {
+                    if is_main {
+                        tab.cursor = c;
+                        tab.anchor = a;
+                    } else {
+                        tab.extra_carets.push((c, a));
+                    }
+                }
+                tab.history.record(tab.engine.clone(), tab.cursor, tab.anchor, "Delete", CoalesceKind::None);
             }
+
+            let new_lines = tab.engine.line_count();
+            tab.display.adjust_for_line_delta(edit_line, new_lines as isize - old_lines as isize);
+            tab.revision += 1;
             tab.preferred_x = None;
         }
         self.ensure_caret_visible();
         self.reset_caret_blink();
         self.arm_wal_timer();
+        self.sync_window_title();
         self.request_redraw();
     }
 
     fn move_horizontal(&mut self, right: bool, word: bool, shift: bool) {
         let tab = self.active_tab_mut();
-        if !shift && tab.has_selection() && !word {
-            let (s, e) = tab.selection_range().unwrap();
-            let target = if right { e } else { s };
-            tab.cursor = target;
-            tab.anchor = target;
-        } else {
-            let pos = tab.cursor;
-            let (line, col_b) = tab.engine.byte_to_line_col(pos);
-            let ls = tab.engine.line_start_byte(line);
-            let le = tab.engine.line_end_byte(line, false);
-            let next_pos = if right {
-                if pos >= tab.engine.len_bytes() {
-                    pos
-                } else if pos == le {
-                    tab.engine.line_start_byte(line + 1)
-                } else {
-                    let lt = tab.engine.line_text(line);
-                    ls + if word { next_word(&lt, col_b) } else { next_grapheme(&lt, col_b) }
-                }
-            } else if pos == 0 {
-                0
-            } else if pos == ls {
-                tab.engine.line_end_byte(line - 1, false)
+        let step_one = |eng: &TextEngine, c: usize, a: usize| -> (usize, usize) {
+            if !shift && c != a && !word {
+                let t = if right { c.max(a) } else { c.min(a) };
+                (t, t)
             } else {
-                let lt = tab.engine.line_text(line);
-                ls + if word { prev_word(&lt, col_b) } else { prev_grapheme(&lt, col_b) }
-            };
-            tab.cursor = next_pos;
-            if !shift {
-                tab.anchor = next_pos;
+                let (line, col_b) = eng.byte_to_line_col(c);
+                let ls = eng.line_start_byte(line);
+                let le = eng.line_end_byte(line, false);
+                let np = if right {
+                    if c >= eng.len_bytes() {
+                        c
+                    } else if c == le {
+                        eng.line_start_byte(line + 1)
+                    } else {
+                        let lt = eng.line_text(line);
+                        ls + if word { next_word(&lt, col_b) } else { next_grapheme(&lt, col_b) }
+                    }
+                } else if c == 0 {
+                    0
+                } else if c == ls {
+                    eng.line_end_byte(line - 1, false)
+                } else {
+                    let lt = eng.line_text(line);
+                    ls + if word { prev_word(&lt, col_b) } else { prev_grapheme(&lt, col_b) }
+                };
+                (np, if shift { a } else { np })
             }
+        };
+        let (nc, na) = step_one(&tab.engine, tab.cursor, tab.anchor);
+        tab.cursor = nc;
+        tab.anchor = na;
+        let eng = tab.engine.clone();
+        for (ec, ea) in &mut tab.extra_carets {
+            let (c2, a2) = step_one(&eng, *ec, *ea);
+            *ec = c2;
+            *ea = a2;
         }
         tab.preferred_x = None;
         tab.history.seal_current();
@@ -1594,14 +1763,16 @@ impl WindowState {
             .preferred_x
             .unwrap_or_else(|| self.painter.caret_visual_x(&tab_copy, tab_copy.cursor, &ui_copy));
         let (cur_line, _) = tab_copy.engine.byte_to_line_col(tab_copy.cursor);
-        let max_line = tab_copy.engine.line_count().saturating_sub(1) as isize;
-        let tgt_line = (cur_line as isize + delta_lines).clamp(0, max_line) as usize;
+        let tgt_line = tab_copy
+            .display
+            .step_visible_line(cur_line, delta_lines, tab_copy.engine.line_count());
         let ls = tab_copy.engine.line_start_byte(tgt_line);
         let le = tab_copy.engine.line_end_byte(tgt_line, false);
         let approx_u16 = ((cur_x / (self.ui.font_size * 0.60)).round().max(0.0)) as usize;
         let new_pos = tab_copy.engine.line_utf16_to_byte(tgt_line, approx_u16).clamp(ls, le);
 
         let tab = self.active_tab_mut();
+        tab.extra_carets.clear();
         tab.cursor = new_pos;
         if !shift {
             tab.anchor = new_pos;
@@ -1615,27 +1786,29 @@ impl WindowState {
 
     fn move_home_end(&mut self, end: bool, ctrl: bool, shift: bool) {
         let tab = self.active_tab_mut();
-        let target = if ctrl {
-            if end { tab.engine.len_bytes() } else { 0 }
-        } else {
-            let (line, col_b) = tab.engine.byte_to_line_col(tab.cursor);
-            let ls = tab.engine.line_start_byte(line);
-            let le = tab.engine.line_end_byte(line, false);
-            if end {
-                le
+        let calc = |eng: &TextEngine, pos: usize| -> usize {
+            if ctrl {
+                if end { eng.len_bytes() } else { 0 }
             } else {
-                let lt = tab.engine.line_text(line);
-                let first_non_ws = lt.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
-                if col_b == first_non_ws && first_non_ws > 0 {
-                    ls
+                let (line, col_b) = eng.byte_to_line_col(pos);
+                let ls = eng.line_start_byte(line);
+                let le = eng.line_end_byte(line, false);
+                if end {
+                    le
                 } else {
-                    ls + first_non_ws
+                    let lt = eng.line_text(line);
+                    let first_non_ws = lt.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+                    if col_b == first_non_ws && first_non_ws > 0 { ls } else { ls + first_non_ws }
                 }
             }
         };
+        let eng = tab.engine.clone();
+        let target = calc(&eng, tab.cursor);
         tab.cursor = target;
-        if !shift {
-            tab.anchor = target;
+        if !shift { tab.anchor = target; }
+        for (ec, ea) in &mut tab.extra_carets {
+            *ec = calc(&eng, *ec);
+            if !shift { *ea = *ec; }
         }
         tab.preferred_x = None;
         self.ensure_caret_visible();
@@ -1643,10 +1816,125 @@ impl WindowState {
         self.request_redraw();
     }
 
-    fn duplicate_line(&mut self) {
-        if self.active_tab().read_only {
+    fn add_next_match_cursor(&mut self) {
+        let tab = self.active_tab_mut();
+        if tab.cursor == tab.anchor {
+            let (line, col_b) = tab.engine.byte_to_line_col(tab.cursor);
+            let ls = tab.engine.line_start_byte(line);
+            let lt = tab.engine.line_text(line);
+            let (ws, we) = word_range_at(&lt, col_b);
+            if ws < we {
+                tab.anchor = ls + ws;
+                tab.cursor = ls + we;
+                self.request_redraw();
+            }
             return;
         }
+        let (ps, pe) = (tab.cursor.min(tab.anchor), tab.cursor.max(tab.anchor));
+        let query = tab.engine.slice_to_string(ps, pe);
+        if query.is_empty() {
+            return;
+        }
+        let search_after = tab
+            .extra_carets
+            .iter()
+            .map(|&(c, a)| c.max(a))
+            .max()
+            .unwrap_or(pe)
+            .max(pe);
+        if let Ok(hits) = find_all(&tab.engine, &query, SearchOptions { case_sensitive: true, regex: false, max_results: 5000 }) {
+            let next = hits
+                .iter()
+                .find(|m| m.start >= search_after)
+                .or_else(|| hits.first())
+                .copied();
+            if let Some(m) = next {
+                if (m.end, m.start) != (tab.cursor, tab.anchor)
+                    && !tab.extra_carets.contains(&(m.end, m.start))
+                {
+                    tab.extra_carets.push((m.end, m.start));
+                    let _ = m;
+                    self.request_redraw();
+                }
+            }
+        }
+    }
+
+    fn add_column_caret(&mut self, down: bool) {
+        let tab = self.active_tab_mut();
+        let ref_pos = tab.extra_carets.last().map(|x| x.0).unwrap_or(tab.cursor);
+        let (cur_line, col_b) = tab.engine.byte_to_line_col(ref_pos);
+        let tgt_line = tab
+            .display
+            .step_visible_line(cur_line, if down { 1 } else { -1 }, tab.engine.line_count());
+        if tgt_line == cur_line {
+            return;
+        }
+        let ls = tab.engine.line_start_byte(tgt_line);
+        let le = tab.engine.line_end_byte(tgt_line, false);
+        let pos = tab.engine.snap_byte((ls + col_b).min(le));
+        if pos != tab.cursor && !tab.extra_carets.contains(&(pos, pos)) {
+            tab.extra_carets.push((pos, pos));
+            self.request_redraw();
+        }
+    }
+
+    fn toggle_bookmark(&mut self) {
+        let tab = self.active_tab_mut();
+        let (line, _) = tab.engine.byte_to_line_col(tab.cursor);
+        let on = tab.display.toggle_bookmark(line);
+        self.show_toast(if on { "Bookmarked" } else { "Unbookmarked" });
+    }
+
+    fn jump_bookmark(&mut self, forward: bool) {
+        let line = {
+            let tab = self.active_tab();
+            let (cur, _) = tab.engine.byte_to_line_col(tab.cursor);
+            if forward {
+                tab.display.next_bookmark(cur)
+            } else {
+                tab.display.prev_bookmark(cur)
+            }
+        };
+        if let Some(l) = line {
+            self.goto_line(l + 1, 1);
+        } else {
+            self.show_toast("No bookmarks");
+        }
+    }
+
+    fn toggle_macro_record(&mut self) {
+        let on = self.macros.toggle();
+        self.ui.macro_recording = on;
+        self.show_toast(if on { "Recording macro" } else { "Macro saved" });
+    }
+
+    fn play_macro(&mut self) {
+        if self.macros.is_recording() || !self.macros.has_saved() {
+            return;
+        }
+        let ops = self.macros.saved_ops().to_vec();
+        for op in ops {
+            match op {
+                MacroOp::Insert(s) => self.insert_user_text(&s),
+                MacroOp::Newline => self.insert_newline(),
+                MacroOp::Backspace { word } => self.delete_direction(false, word),
+                MacroOp::Delete { word } => self.delete_direction(true, word),
+                MacroOp::MoveLeft { word, shift } => self.move_horizontal(false, word, shift),
+                MacroOp::MoveRight { word, shift } => self.move_horizontal(true, word, shift),
+                MacroOp::MoveUp { shift } => self.move_vertical(-1, shift),
+                MacroOp::MoveDown { shift } => self.move_vertical(1, shift),
+                MacroOp::Home { ctrl, shift } => self.move_home_end(false, ctrl, shift),
+                MacroOp::End { ctrl, shift } => self.move_home_end(true, ctrl, shift),
+                MacroOp::Tab { shift } => self.handle_tab(shift),
+                MacroOp::DuplicateLine => self.duplicate_line(),
+                MacroOp::DeleteLine => self.delete_current_line(),
+            }
+        }
+    }
+
+    fn duplicate_line(&mut self) {
+        if self.active_tab().read_only { return; }
         let tab = self.active_tab_mut();
         if let Some((s, e)) = tab.selection_range() {
             let txt = tab.engine.slice_to_string(s, e);
@@ -1661,6 +1949,7 @@ impl WindowState {
             tab.engine.insert(le, &insert_s);
             tab.cursor += insert_s.len();
             tab.anchor = tab.cursor;
+            tab.display.adjust_for_line_delta(line, 1);
         }
         tab.revision += 1;
         tab.history.record(tab.engine.clone(), tab.cursor, tab.anchor, "Duplicate", CoalesceKind::None);
@@ -1670,9 +1959,7 @@ impl WindowState {
     }
 
     fn delete_current_line(&mut self) {
-        if self.active_tab().read_only {
-            return;
-        }
+        if self.active_tab().read_only { return; }
         let tab = self.active_tab_mut();
         let (line, _) = tab.engine.byte_to_line_col(tab.cursor);
         let ls = tab.engine.line_start_byte(line);
@@ -1685,6 +1972,7 @@ impl WindowState {
         tab.engine.delete_range(ds, de);
         tab.cursor = ds.min(tab.engine.len_bytes());
         tab.anchor = tab.cursor;
+        tab.display.adjust_for_line_delta(line, -1);
         tab.revision += 1;
         tab.history.record(tab.engine.clone(), tab.cursor, tab.anchor, "Delete line", CoalesceKind::None);
         self.arm_wal_timer();
@@ -1692,15 +1980,11 @@ impl WindowState {
     }
 
     fn move_current_line(&mut self, down: bool) {
-        if self.active_tab().read_only {
-            return;
-        }
+        if self.active_tab().read_only { return; }
         let tab = self.active_tab_mut();
         let (line, col_b) = tab.engine.byte_to_line_col(tab.cursor);
         let lines = tab.engine.line_count();
-        if (!down && line == 0) || (down && line + 1 >= lines) {
-            return;
-        }
+        if (!down && line == 0) || (down && line + 1 >= lines) { return; }
         let (a, b) = if down { (line, line + 1) } else { (line - 1, line) };
         let ta = tab.engine.line_text(a);
         let tb = tab.engine.line_text(b);
@@ -1736,9 +2020,7 @@ impl WindowState {
     }
 
     fn cut_selection(&mut self) {
-        if self.active_tab().read_only {
-            return;
-        }
+        if self.active_tab().read_only { return; }
         self.copy_selection();
         let tab = self.active_tab_mut();
         if let Some((s, e)) = tab.selection_range() {
@@ -1768,7 +2050,7 @@ impl WindowState {
                 }
                 self.request_redraw();
             }
-            OverlayKind::Palette => {
+            OverlayKind::Palette | OverlayKind::TabSwitcher => {
                 self.ui.overlay_input.push_str(&txt.replace(['\r', '\n'], ""));
                 self.ui.palette_selected = 0;
                 self.request_redraw();
@@ -1793,9 +2075,11 @@ impl WindowState {
             tab.engine = node.snapshot.clone();
             tab.cursor = node.cursor.min(tab.engine.len_bytes());
             tab.anchor = node.anchor.min(tab.engine.len_bytes());
+            tab.extra_carets.clear();
             tab.revision += 1;
             self.ensure_caret_visible();
             self.arm_wal_timer();
+            self.sync_window_title();
             self.request_redraw();
         }
     }
@@ -1806,44 +2090,54 @@ impl WindowState {
             tab.engine = node.snapshot.clone();
             tab.cursor = node.cursor.min(tab.engine.len_bytes());
             tab.anchor = node.anchor.min(tab.engine.len_bytes());
+            tab.extra_carets.clear();
             tab.revision += 1;
             self.ensure_caret_visible();
             self.arm_wal_timer();
+            self.sync_window_title();
             self.request_redraw();
         }
     }
 
-    fn new_tab(&mut self) {
-        let id = AppPaths::new_untitled_id(self.untitled_seq);
-        self.untitled_seq += 1;
-        let tab = TabDoc::new_empty(id, "Untitled".to_owned());
+    fn new_tab(&mut self, ephemeral: bool) {
+        let tab = if ephemeral {
+            let id = format!("ghost-{}", self.ghost_seq);
+            let title = if self.ghost_seq == 1 {
+                "Ghost".to_owned()
+            } else {
+                format!("Ghost {}", self.ghost_seq)
+            };
+            self.ghost_seq += 1;
+            TabDoc::new_ephemeral(id, title)
+        } else {
+            let id = AppPaths::new_untitled_id(self.untitled_seq);
+            self.untitled_seq += 1;
+            TabDoc::new_empty(id, "Untitled".to_owned())
+        };
         self.tabs.push(tab);
         self.ui.active_tab = self.tabs.len() - 1;
+        self.ui.focused_pane = 0;
+        self.ensure_tab_visible_in_strip(self.ui.active_tab);
         self.painter.invalidate_cache();
         self.reset_caret_blink();
+        self.sync_window_title();
         self.request_redraw();
     }
 
     fn close_tab(&mut self, idx: usize) {
-        if idx >= self.tabs.len() {
-            return;
-        }
-        if self.tabs[idx].is_dirty() {
+        if idx >= self.tabs.len() { return; }
+        if self.tabs[idx].ephemeral {
+            // Ephemeral scratch tabs wipe immediately with zero disk prompts or traces.
+            self.tabs[idx].wipe_ephemeral();
+        } else if self.tabs[idx].is_dirty() {
             let msg = format!("Save changes to {}?", self.tabs[idx].title);
             let wmsg = to_wide_str(&msg);
             let res = unsafe {
-                MessageBoxW(
-                    Some(self.hwnd),
-                    PCWSTR(wmsg.as_ptr()),
-                    w!("Slate"),
-                    MB_YESNOCANCEL | MB_ICONQUESTION,
-                )
+                MessageBoxW(Some(self.hwnd), PCWSTR(wmsg.as_ptr()), w!("Slate"), MB_YESNOCANCEL | MB_ICONQUESTION)
             };
             if res == IDYES {
                 self.ui.active_tab = idx;
-                if !self.save_active() {
-                    return;
-                }
+                if !self.save_active() { return; }
             } else if res != IDNO {
                 return;
             }
@@ -1856,25 +2150,59 @@ impl WindowState {
             self.untitled_seq += 1;
             self.tabs.push(TabDoc::new_empty(id, "Untitled".to_owned()));
             self.ui.active_tab = 0;
-        } else if self.ui.active_tab >= self.tabs.len() {
-            self.ui.active_tab = self.tabs.len() - 1;
+            self.ui.split_mode = SplitMode::None;
+        } else {
+            if self.ui.active_tab >= self.tabs.len() {
+                self.ui.active_tab = self.tabs.len() - 1;
+            }
+            if let Some(st) = self.ui.split_tab {
+                if st >= self.tabs.len() {
+                    self.ui.split_tab = Some(self.ui.active_tab);
+                }
+            }
         }
+        if self.ui.tab_scroll_idx >= self.tabs.len() {
+            self.ui.tab_scroll_idx = self.tabs.len().saturating_sub(1);
+        }
+        self.ui.focused_pane = 0;
         self.painter.invalidate_cache();
         self.update_find_matches();
+        self.sync_window_title();
         self.request_redraw();
     }
 
+    fn activate_filtered_tab(&mut self, filtered_idx: usize) {
+        let q = self.ui.overlay_input.trim().to_ascii_lowercase();
+        let matched: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| q.is_empty() || t.title.to_ascii_lowercase().contains(&q))
+            .map(|(i, _)| i)
+            .collect();
+        if let Some(&real_idx) = matched.get(filtered_idx) {
+            self.ui.active_tab = real_idx;
+            self.ui.focused_pane = 0;
+            self.ui.overlay = OverlayKind::None;
+            self.ensure_tab_visible_in_strip(real_idx);
+            self.painter.invalidate_cache();
+            self.sync_window_title();
+            self.request_redraw();
+        }
+    }
+
     fn open_path(&mut self, path: &Path, focus: bool, goto_line: Option<usize>) {
-        // Reuse existing tab if already open (strip Windows \\?\ verbatim prefix for clean display & IPC).
         let canonical = strip_verbatim(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
         if let Some(pos) = self.tabs.iter().position(|t| {
-            t.path
-                .as_ref()
-                .map(|p| strip_verbatim(p.canonicalize().unwrap_or_else(|_| p.clone())) == canonical)
-                .unwrap_or(false)
+            !t.ephemeral
+                && t.path
+                    .as_ref()
+                    .map(|p| strip_verbatim(p.canonicalize().unwrap_or_else(|_| p.clone())) == canonical)
+                    .unwrap_or(false)
         }) {
             if focus {
                 self.ui.active_tab = pos;
+                self.ensure_tab_visible_in_strip(pos);
                 self.sync_window_title();
             }
             if let Some(ln) = goto_line {
@@ -1895,8 +2223,10 @@ impl WindowState {
                     title: String::new(),
                     engine: loaded.engine,
                     history,
+                    display: DisplayMap::new(),
                     cursor: 0,
                     anchor: 0,
+                    extra_carets: Vec::new(),
                     preferred_x: None,
                     scroll_line: 0.0,
                     target_scroll_line: 0.0,
@@ -1904,6 +2234,7 @@ impl WindowState {
                     line_ending: le,
                     has_bom: loaded.has_bom,
                     read_only: false,
+                    ephemeral: false,
                     used_mmap: loaded.used_mmap,
                     disk_stamp: loaded.stamp,
                     disk_conflict: false,
@@ -1914,8 +2245,8 @@ impl WindowState {
                 };
                 tab.refresh_title();
 
-                // Replace lone clean empty Untitled tab cleanly.
                 if self.tabs.len() == 1
+                    && !self.tabs[0].ephemeral
                     && self.tabs[0].path.is_none()
                     && self.tabs[0].engine.is_empty()
                     && !self.tabs[0].is_dirty()
@@ -1930,6 +2261,7 @@ impl WindowState {
                         self.ui.active_tab = self.tabs.len() - 1;
                     }
                 }
+                self.ensure_tab_visible_in_strip(self.ui.active_tab);
                 if let Some(ln) = goto_line {
                     self.goto_line(ln, 1);
                 }
@@ -1952,8 +2284,10 @@ impl WindowState {
                     let prev_cursor = tab.cursor.min(loaded.engine.len_bytes());
                     tab.engine = loaded.engine;
                     tab.history.reset(tab.engine.clone(), prev_cursor, "Reload");
+                    tab.display = DisplayMap::new();
                     tab.cursor = prev_cursor;
                     tab.anchor = prev_cursor;
+                    tab.extra_carets.clear();
                     tab.line_ending = le;
                     tab.has_bom = loaded.has_bom;
                     tab.used_mmap = loaded.used_mmap;
@@ -1965,6 +2299,7 @@ impl WindowState {
                 SafetyLog::clear(&self.paths.recovery_path_for_id(&doc_id));
                 self.kick_lazy_indexer_if_needed();
                 self.update_find_matches();
+                self.sync_window_title();
                 self.show_toast("Reloaded");
             }
             Err(e) => self.show_toast(format!("Reload failed: {e}")),
@@ -1972,17 +2307,16 @@ impl WindowState {
     }
 
     fn save_active(&mut self) -> bool {
-        let path_opt = self.active_tab().path.clone();
+        let idx = self.editing_tab_idx();
+        let path_opt = self.tabs[idx].path.clone();
         match path_opt {
-            Some(p) => self.save_tab_to_path(self.ui.active_tab, &p),
+            Some(p) => self.save_tab_to_path(idx, &p),
             None => self.dialog_save_as(),
         }
     }
 
     fn save_tab_to_path(&mut self, idx: usize, path: &Path) -> bool {
-        if idx >= self.tabs.len() {
-            return false;
-        }
+        if idx >= self.tabs.len() { return false; }
         self.tabs[idx].engine.finish_indexing();
         let has_bom = self.tabs[idx].has_bom;
         match save_atomic(path, &self.tabs[idx].engine, has_bom) {
@@ -1990,7 +2324,8 @@ impl WindowState {
                 let old_log = self.paths.recovery_path_for_id(&self.tabs[idx].doc_id);
                 SafetyLog::clear(&old_log);
                 let tab = &mut self.tabs[idx];
-                tab.path = Some(path.to_path_buf());
+                tab.ephemeral = false; // Saving explicitly promotes an Ephemeral Ghost tab!
+                tab.path = Some(strip_verbatim(path.to_path_buf()));
                 tab.doc_id = AppPaths::doc_id_for_path(path);
                 tab.refresh_title();
                 tab.history.mark_saved();
@@ -1998,6 +2333,7 @@ impl WindowState {
                 tab.disk_conflict = false;
                 tab.log_dirty_pending = false;
                 tab.recovery_needs_rewrite = true;
+                self.sync_window_title();
                 self.show_toast("Saved");
                 true
             }
@@ -2030,8 +2366,9 @@ impl WindowState {
     }
 
     fn dialog_save_as(&mut self) -> bool {
+        let idx = self.editing_tab_idx();
         let mut buf = vec![0u16; 4096];
-        let init_name = self.active_tab().title.clone();
+        let init_name = self.tabs[idx].title.clone();
         for (i, u) in init_name.encode_utf16().enumerate().take(buf.len() - 1) {
             buf[i] = u;
         }
@@ -2052,7 +2389,7 @@ impl WindowState {
         if unsafe { GetSaveFileNameW(&mut ofn) }.as_bool() {
             let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
             let p = String::from_utf16_lossy(&buf[..end]);
-            return self.save_tab_to_path(self.ui.active_tab, Path::new(&p));
+            return self.save_tab_to_path(idx, Path::new(&p));
         }
         false
     }
@@ -2071,7 +2408,6 @@ impl WindowState {
                     self.request_redraw();
                 }
             } else {
-                // Clean tab modified externally (e.g. by AI agent or git): reload silently!
                 self.reload_tab_from_disk(&path);
             }
         }
@@ -2129,19 +2465,11 @@ impl WindowState {
     }
 
     fn step_match(&mut self, forward: bool) {
-        if self.ui.find.matches.is_empty() {
-            self.update_find_matches();
-        }
+        if self.ui.find.matches.is_empty() { self.update_find_matches(); }
         let len = self.ui.find.matches.len();
-        if len == 0 {
-            return;
-        }
+        if len == 0 { return; }
         let cur = self.ui.find.active_match.unwrap_or(0);
-        let next = if forward {
-            (cur + 1) % len
-        } else {
-            (cur + len - 1) % len
-        };
+        let next = if forward { (cur + 1) % len } else { (cur + len - 1) % len };
         self.ui.find.active_match = Some(next);
         let m = self.ui.find.matches[next];
         self.select_and_reveal(m.start, m.end);
@@ -2149,9 +2477,7 @@ impl WindowState {
     }
 
     fn replace_current_match(&mut self) {
-        if self.active_tab().read_only {
-            return;
-        }
+        if self.active_tab().read_only { return; }
         let Some(idx) = self.ui.find.active_match else { return };
         let Some(m) = self.ui.find.matches.get(idx).copied() else { return };
         let rep = self.ui.find.replace.clone();
@@ -2169,16 +2495,10 @@ impl WindowState {
     }
 
     fn replace_all_matches(&mut self) {
-        if self.active_tab().read_only || self.ui.find.query.is_empty() {
-            return;
-        }
+        if self.active_tab().read_only || self.ui.find.query.is_empty() { return; }
         let q = self.ui.find.query.clone();
         let rep = self.ui.find.replace.clone();
-        let opts = SearchOptions {
-            case_sensitive: self.ui.find.case_sensitive,
-            regex: self.ui.find.regex,
-            max_results: usize::MAX,
-        };
+        let opts = SearchOptions { case_sensitive: self.ui.find.case_sensitive, regex: self.ui.find.regex, max_results: usize::MAX };
         let res = {
             let tab = self.active_tab_mut();
             slate_core::replace_all(&mut tab.engine, &q, &rep, opts)
@@ -2201,6 +2521,7 @@ impl WindowState {
 
     fn select_and_reveal(&mut self, start: usize, end: usize) {
         let tab = self.active_tab_mut();
+        tab.extra_carets.clear();
         tab.anchor = start.min(tab.engine.len_bytes());
         tab.cursor = end.min(tab.engine.len_bytes());
         self.ensure_caret_visible();
@@ -2213,12 +2534,11 @@ impl WindowState {
         let lt = tab.engine.line_text(line0);
         let mut byte_col = 0usize;
         for (i, ch) in lt.chars().enumerate() {
-            if i + 1 >= col1 {
-                break;
-            }
+            if i + 1 >= col1 { break; }
             byte_col += ch.len_utf8();
         }
         let pos = ls + byte_col;
+        tab.extra_carets.clear();
         tab.cursor = pos;
         tab.anchor = pos;
         tab.preferred_x = None;
@@ -2271,11 +2591,46 @@ impl WindowState {
 
     fn run_command(&mut self, id: &str) {
         match id {
-            "new_tab" => self.new_tab(),
+            "new_tab" => self.new_tab(false),
+            "new_ghost" => self.new_tab(true),
+            "keep_ghost" => { self.dialog_save_as(); }
             "open" => self.dialog_open(),
             "save" => { self.save_active(); }
             "save_as" => { self.dialog_save_as(); }
             "close_tab" => self.close_tab(self.ui.active_tab),
+            "switch_tab" => self.open_overlay(OverlayKind::TabSwitcher),
+            "split_toggle" => {
+                if self.ui.split_mode == SplitMode::SideBySide {
+                    self.ui.split_mode = SplitMode::None;
+                    self.ui.focused_pane = 0;
+                } else {
+                    self.ui.split_mode = SplitMode::SideBySide;
+                    let other = if self.tabs.len() > 1 {
+                        (self.ui.active_tab + 1) % self.tabs.len()
+                    } else {
+                        self.ui.active_tab
+                    };
+                    self.ui.split_tab = Some(other);
+                }
+                self.painter.invalidate_cache();
+                self.request_redraw();
+            }
+            "diff_toggle" => {
+                if self.ui.split_mode == SplitMode::Diff {
+                    self.ui.split_mode = SplitMode::None;
+                } else {
+                    self.ui.split_mode = SplitMode::Diff;
+                    let other = if self.tabs.len() > 1 {
+                        (self.ui.active_tab + 1) % self.tabs.len()
+                    } else {
+                        self.ui.active_tab
+                    };
+                    self.ui.split_tab = Some(other);
+                    self.ui.focused_pane = 0;
+                }
+                self.painter.invalidate_cache();
+                self.request_redraw();
+            }
             "find" => self.open_overlay(OverlayKind::Find),
             "replace" => self.open_overlay(OverlayKind::Replace),
             "goto" => self.open_overlay(OverlayKind::GoToLine),
@@ -2286,12 +2641,43 @@ impl WindowState {
                 self.settings.line_numbers = self.ui.line_numbers;
                 self.request_redraw();
             }
-            "markdown" => {
-                self.ui.markdown_tint = !self.ui.markdown_tint;
-                self.settings.markdown_tint = self.ui.markdown_tint;
+            "clean_md" => {
+                self.ui.clean_markdown = !self.ui.clean_markdown;
+                self.settings.clean_markdown = self.ui.clean_markdown;
+                self.painter.invalidate_cache();
+                self.show_toast(if self.ui.clean_markdown { "Clean MD" } else { "Raw MD" });
+            }
+            "fold_toggle" => {
+                let changed = {
+                    let tab = self.active_tab_mut();
+                    let (line, _) = tab.engine.byte_to_line_col(tab.cursor);
+                    let eng = tab.engine.clone();
+                    tab.display.toggle_fold_at(&eng, line)
+                };
+                if changed {
+                    self.painter.invalidate_cache();
+                    self.request_redraw();
+                }
+            }
+            "fold_all" => {
+                {
+                    let tab = self.active_tab_mut();
+                    let eng = tab.engine.clone();
+                    tab.display.fold_all_top_level(&eng);
+                }
                 self.painter.invalidate_cache();
                 self.request_redraw();
             }
+            "unfold_all" => {
+                self.active_tab_mut().display.unfold_all();
+                self.painter.invalidate_cache();
+                self.request_redraw();
+            }
+            "bookmark_toggle" => self.toggle_bookmark(),
+            "bookmark_next" => self.jump_bookmark(true),
+            "macro_record" => self.toggle_macro_record(),
+            "macro_play" => self.play_macro(),
+            "add_cursor_next" => self.add_next_match_cursor(),
             "eol" => self.toggle_line_ending(),
             "theme_graphite" => self.set_theme(ThemeKind::Graphite),
             "theme_paper" => self.set_theme(ThemeKind::Paper),
@@ -2313,7 +2699,6 @@ impl WindowState {
             "zoom_in" => self.zoom_by(1.0),
             "zoom_out" => self.zoom_by(-1.0),
             "zoom_reset" => self.set_font_size(14.0),
-            "duplicate" => self.duplicate_line(),
             "shortcuts" => self.open_overlay(OverlayKind::Shortcuts),
             _ => {}
         }
@@ -2321,23 +2706,19 @@ impl WindowState {
 
     fn update_ime_window(&mut self) {
         let himc = unsafe { ImmGetContext(self.hwnd) };
-        if himc.0.is_null() {
-            return;
-        }
+        if himc.0.is_null() { return; }
         let tab = self.active_tab().clone();
         let ui = self.ui.clone();
         let cx = self.painter.caret_visual_x(&tab, tab.cursor, &ui);
         let (line, _) = tab.engine.byte_to_line_col(tab.cursor);
+        let vrow = tab.display.logical_to_visual_row(line);
         let m = self.painter.last_metrics;
         let scale = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as f32 / 96.0;
-        let dip_x = m.text_x + cx - if ui.word_wrap { 0.0 } else { tab.scroll_x };
-        let dip_y = m.text_top + (line as f64 - tab.scroll_line) as f32 * m.line_h;
+        let dip_x = m.primary.text_x + cx - if ui.word_wrap { 0.0 } else { tab.scroll_x };
+        let dip_y = m.primary.y + 10.0 + (vrow as f64 - tab.scroll_line) as f32 * m.line_h;
         let form = COMPOSITIONFORM {
             dwStyle: CFS_POINT,
-            ptCurrentPos: POINT {
-                x: (dip_x * scale) as i32,
-                y: (dip_y * scale) as i32,
-            },
+            ptCurrentPos: POINT { x: (dip_x * scale) as i32, y: (dip_y * scale) as i32 },
             rcArea: RECT::default(),
         };
         unsafe {
@@ -2347,12 +2728,8 @@ impl WindowState {
     }
 
     fn kick_lazy_indexer_if_needed(&mut self) {
-        if self.index_in_flight {
-            return;
-        }
-        let Some((block, start, total)) = self.active_tab().engine.lazy_tail_cursor() else {
-            return;
-        };
+        if self.index_in_flight { return; }
+        let Some((block, start, total)) = self.active_tab().engine.lazy_tail_cursor() else { return };
         let doc_id = self.active_tab().doc_id.clone();
         let end = (start + 8 * 1024 * 1024).min(total);
         let tx = self.index_tx.clone();
@@ -2360,11 +2737,7 @@ impl WindowState {
         self.index_in_flight = true;
         thread::spawn(move || {
             let (chunks, new_end) = TextEngine::index_block_slice(&block, start, end);
-            let _ = tx.send(IndexDoneMsg {
-                doc_id,
-                chunks,
-                new_end,
-            });
+            let _ = tx.send(IndexDoneMsg { doc_id, chunks, new_end });
             unsafe {
                 let _ = PostMessageW(Some(HWND(hwnd_raw as *mut _)), WM_APP_INDEX_CHUNK, WPARAM(0), LPARAM(0));
             }
@@ -2385,6 +2758,9 @@ impl WindowState {
 
     fn flush_recovery_logs(&mut self) {
         for tab in &mut self.tabs {
+            if tab.ephemeral {
+                continue;
+            }
             if tab.is_dirty() && tab.log_dirty_pending {
                 let log_path = self.paths.recovery_path_for_id(&tab.doc_id);
                 let doc_path_s = tab.path.as_ref().map(|p| p.to_string_lossy().into_owned());
@@ -2401,9 +2777,10 @@ impl WindowState {
     }
 
     fn save_session(&self) {
-        let tabs = self
+        let tabs: Vec<SessionTab> = self
             .tabs
             .iter()
+            .filter(|t| !t.ephemeral)
             .map(|t| SessionTab {
                 doc_id: t.doc_id.clone(),
                 path: t.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
@@ -2413,7 +2790,7 @@ impl WindowState {
             })
             .collect();
         let sess = SessionState {
-            active_index: self.ui.active_tab,
+            active_index: self.ui.active_tab.min(tabs.len().saturating_sub(1)),
             tabs,
         };
         sess.save(&self.paths.session_file);
@@ -2425,10 +2802,7 @@ impl WindowState {
             let log_path = self.paths.recovery_path_for_id(&st.doc_id);
             if st.dirty && log_path.exists() {
                 if let Ok(rec) = SafetyLog::replay(&log_path) {
-                    let path_opt = st
-                        .path
-                        .map(PathBuf::from)
-                        .or_else(|| rec.file_path.map(PathBuf::from));
+                    let path_opt = st.path.map(PathBuf::from).or_else(|| rec.file_path.map(PathBuf::from));
                     let le = rec.text.detect_line_ending();
                     let mut history = HistoryTree::new(TextEngine::new(), 0);
                     history.record(rec.text.clone(), st.cursor, st.cursor, "Recovered", CoalesceKind::None);
@@ -2438,8 +2812,10 @@ impl WindowState {
                         title: "Untitled".to_owned(),
                         engine: rec.text,
                         history,
+                        display: DisplayMap::new(),
                         cursor: st.cursor,
                         anchor: st.cursor,
+                        extra_carets: Vec::new(),
                         preferred_x: None,
                         scroll_line: st.scroll_line,
                         target_scroll_line: st.scroll_line,
@@ -2447,6 +2823,7 @@ impl WindowState {
                         line_ending: le,
                         has_bom: false,
                         read_only: false,
+                        ephemeral: false,
                         used_mmap: false,
                         disk_stamp: path_opt.as_deref().and_then(file_stamp),
                         disk_conflict: false,
@@ -2481,6 +2858,12 @@ impl WindowState {
     }
 
     fn persist_all_before_exit(&mut self) {
+        // Wipe ephemeral ghost buffers cleanly before saving session.
+        for t in &mut self.tabs {
+            if t.ephemeral {
+                t.wipe_ephemeral();
+            }
+        }
         self.flush_recovery_logs();
         let mut wp = WINDOWPLACEMENT {
             length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
@@ -2518,7 +2901,7 @@ impl WindowState {
             .unwrap_or(self.ui.active_tab);
 
         match cmd {
-            "ping" => r#"{"ok":true,"app":"slate","version":"0.1.0"}"#.to_owned(),
+            "ping" => r#"{"ok":true,"app":"slate","version":"0.2.0"}"#.to_owned(),
             "focus" => {
                 unsafe {
                     let _ = ShowWindow(self.hwnd, if IsZoomed(self.hwnd).as_bool() { SW_MAXIMIZE } else { SW_RESTORE });
@@ -2534,17 +2917,21 @@ impl WindowState {
                 m.insert("active_tab".into(), Json::Int(self.ui.active_tab as i64));
                 m.insert("tabs".into(), Json::Int(self.tabs.len() as i64));
                 m.insert("title".into(), Json::Str(t.title.clone()));
-                if let Some(p) = &t.path {
-                    m.insert("path".into(), Json::Str(p.to_string_lossy().into_owned()));
+                m.insert("ephemeral".into(), Json::Bool(t.ephemeral));
+                if !t.ephemeral {
+                    if let Some(p) = &t.path {
+                        m.insert("path".into(), Json::Str(p.to_string_lossy().into_owned()));
+                    }
+                    m.insert("line".into(), Json::Int(ln as i64));
+                    m.insert("col".into(), Json::Int(col as i64));
+                    m.insert("lines".into(), Json::Int(t.engine.line_count() as i64));
+                    m.insert("bytes".into(), Json::Int(t.engine.total_bytes_including_tail() as i64));
                 }
-                m.insert("line".into(), Json::Int(ln as i64));
-                m.insert("col".into(), Json::Int(col as i64));
-                m.insert("lines".into(), Json::Int(t.engine.line_count() as i64));
-                m.insert("bytes".into(), Json::Int(t.engine.total_bytes_including_tail() as i64));
                 m.insert("dirty".into(), Json::Bool(t.is_dirty()));
                 m.insert("eol".into(), Json::Str(t.line_ending.label().to_owned()));
                 m.insert("theme".into(), Json::Str(self.theme_kind.name().to_owned()));
                 m.insert("wrap".into(), Json::Bool(self.ui.word_wrap));
+                m.insert("split".into(), Json::Str(match self.ui.split_mode { SplitMode::None => "none", SplitMode::SideBySide => "side", SplitMode::Diff => "diff" }.into()));
                 Json::Obj(m).to_json_string()
             }
             "tabs" => {
@@ -2553,13 +2940,16 @@ impl WindowState {
                     let mut m = Json::obj();
                     m.insert("index".into(), Json::Int(i as i64));
                     m.insert("active".into(), Json::Bool(i == self.ui.active_tab));
+                    m.insert("ephemeral".into(), Json::Bool(t.ephemeral));
                     m.insert("title".into(), Json::Str(t.title.clone()));
-                    if let Some(p) = &t.path {
-                        m.insert("path".into(), Json::Str(p.to_string_lossy().into_owned()));
+                    if !t.ephemeral {
+                        if let Some(p) = &t.path {
+                            m.insert("path".into(), Json::Str(p.to_string_lossy().into_owned()));
+                        }
+                        m.insert("lines".into(), Json::Int(t.engine.line_count() as i64));
+                        m.insert("bytes".into(), Json::Int(t.engine.total_bytes_including_tail() as i64));
                     }
                     m.insert("dirty".into(), Json::Bool(t.is_dirty()));
-                    m.insert("lines".into(), Json::Int(t.engine.line_count() as i64));
-                    m.insert("bytes".into(), Json::Int(t.engine.total_bytes_including_tail() as i64));
                     arr.push(Json::Obj(m));
                 }
                 let mut root = Json::obj();
@@ -2575,9 +2965,7 @@ impl WindowState {
                 let line = v.get("line").and_then(|x| x.as_u64()).map(|n| n as usize);
                 self.open_path(Path::new(path_s), focus, line);
                 if focus {
-                    unsafe {
-                        let _ = SetForegroundWindow(self.hwnd);
-                    }
+                    unsafe { let _ = SetForegroundWindow(self.hwnd); }
                 }
                 r#"{"ok":true}"#.to_owned()
             }
@@ -2585,6 +2973,9 @@ impl WindowState {
                 let Some(t) = self.tabs.get(tab_idx) else {
                     return r#"{"ok":false,"error":"invalid tab"}"#.to_owned();
                 };
+                if t.ephemeral {
+                    return r#"{"ok":false,"error":"ephemeral tab is private"}"#.to_owned();
+                }
                 let total = t.engine.line_count();
                 let start1 = v.get("start_line").and_then(|x| x.as_u64()).unwrap_or(1) as usize;
                 let end1 = v.get("end_line").and_then(|x| x.as_u64()).unwrap_or(total as u64) as usize;
@@ -2593,8 +2984,7 @@ impl WindowState {
                 let text = if e0 >= s0 {
                     let bs = t.engine.line_start_byte(s0);
                     let be = t.engine.line_end_byte(e0, true);
-                    let cap = 2 * 1024 * 1024;
-                    t.engine.slice_to_string(bs, be.min(bs + cap))
+                    t.engine.slice_to_string(bs, be.min(bs + 2 * 1024 * 1024))
                 } else {
                     String::new()
                 };
@@ -2613,6 +3003,9 @@ impl WindowState {
                 let Some(t) = self.tabs.get_mut(tab_idx) else {
                     return r#"{"ok":false,"error":"invalid tab"}"#.to_owned();
                 };
+                if t.ephemeral {
+                    return r#"{"ok":false,"error":"ephemeral tab is private"}"#.to_owned();
+                }
                 let pos = if v.get("end").and_then(|x| x.as_bool()).unwrap_or(false) {
                     t.engine.len_bytes()
                 } else if let Some(b) = v.get("byte").and_then(|x| x.as_u64()) {
@@ -2650,6 +3043,9 @@ impl WindowState {
                 let Some(t) = self.tabs.get_mut(tab_idx) else {
                     return r#"{"ok":false,"error":"invalid tab"}"#.to_owned();
                 };
+                if t.ephemeral {
+                    return r#"{"ok":false,"error":"ephemeral tab is private"}"#.to_owned();
+                }
                 let end = t.engine.len_bytes();
                 t.engine.insert(end, text);
                 t.cursor = t.engine.len_bytes();
@@ -2671,6 +3067,9 @@ impl WindowState {
                 let Some(t) = self.tabs.get_mut(tab_idx) else {
                     return r#"{"ok":false,"error":"invalid tab"}"#.to_owned();
                 };
+                if t.ephemeral {
+                    return r#"{"ok":false,"error":"ephemeral tab is private"}"#.to_owned();
+                }
                 let total = t.engine.line_count();
                 let s0 = (s1 as usize).saturating_sub(1).min(total.saturating_sub(1));
                 let e0 = (e1 as usize).saturating_sub(1).min(total.saturating_sub(1));
@@ -2704,6 +3103,7 @@ impl WindowState {
                 let col = v.get("col").and_then(|x| x.as_u64()).unwrap_or(1) as usize;
                 if tab_idx < self.tabs.len() {
                     self.ui.active_tab = tab_idx;
+                    self.ui.focused_pane = 0;
                     self.goto_line(line, col);
                     r#"{"ok":true}"#.to_owned()
                 } else {
@@ -2717,6 +3117,9 @@ impl WindowState {
                 let Some(t) = self.tabs.get(tab_idx) else {
                     return r#"{"ok":false,"error":"invalid tab"}"#.to_owned();
                 };
+                if t.ephemeral {
+                    return r#"{"ok":false,"error":"ephemeral tab is private"}"#.to_owned();
+                }
                 let opts = SearchOptions {
                     regex: v.get("regex").and_then(|x| x.as_bool()).unwrap_or(false),
                     case_sensitive: v.get("case").and_then(|x| x.as_bool()).unwrap_or(false),
@@ -2753,6 +3156,9 @@ impl WindowState {
                 let Some(t) = self.tabs.get(tab_idx) else {
                     return r#"{"ok":false,"error":"invalid tab"}"#.to_owned();
                 };
+                if t.ephemeral {
+                    return r#"{"ok":false,"error":"ephemeral tab is private"}"#.to_owned();
+                }
                 let arr = t
                     .history
                     .outline()
@@ -2760,9 +3166,7 @@ impl WindowState {
                     .map(|e| {
                         let mut o = Json::obj();
                         o.insert("id".into(), Json::Int(e.id as i64));
-                        if let Some(p) = e.parent {
-                            o.insert("parent".into(), Json::Int(p as i64));
-                        }
+                        if let Some(p) = e.parent { o.insert("parent".into(), Json::Int(p as i64)); }
                         o.insert("current".into(), Json::Bool(e.is_current));
                         o.insert("saved".into(), Json::Bool(e.saved));
                         o.insert("label".into(), Json::Str(e.label));
@@ -2803,13 +3207,62 @@ impl WindowState {
                 root.insert("wrap".into(), Json::Bool(self.ui.word_wrap));
                 Json::Obj(root).to_json_string()
             }
-            "close" => {
-                unsafe {
-                    let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            "ghost" => {
+                self.new_tab(true);
+                r#"{"ok":true,"ephemeral":true}"#.to_owned()
+            }
+            "split" => {
+                let mode = v.get("mode").and_then(|x| x.as_str()).unwrap_or("side");
+                match mode {
+                    "diff" => self.run_command("diff_toggle"),
+                    "none" | "off" => {
+                        self.ui.split_mode = SplitMode::None;
+                        self.ui.focused_pane = 0;
+                        self.request_redraw();
+                    }
+                    _ => self.run_command("split_toggle"),
                 }
                 r#"{"ok":true}"#.to_owned()
             }
+            "clean" => {
+                self.run_command("clean_md");
+                r#"{"ok":true}"#.to_owned()
+            }
+            "close" => {
+                unsafe { let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)); }
+                r#"{"ok":true}"#.to_owned()
+            }
             _ => r#"{"ok":false,"error":"unknown cmd"}"#.to_owned(),
+        }
+    }
+}
+
+fn compute_delete_span(engine: &TextEngine, pos: usize, forward: bool, word: bool) -> (usize, usize) {
+    let (line, col_b) = engine.byte_to_line_col(pos);
+    let ls = engine.line_start_byte(line);
+    if forward {
+        if pos >= engine.len_bytes() {
+            return (pos, pos);
+        }
+        let le = engine.line_end_byte(line, false);
+        if pos == le {
+            (pos, engine.line_end_byte(line, true))
+        } else {
+            let lt = engine.line_text(line);
+            let end_rel = if word { next_word(&lt, col_b) } else { next_grapheme(&lt, col_b) };
+            (pos, ls + end_rel)
+        }
+    } else {
+        if pos == 0 {
+            return (0, 0);
+        }
+        if pos == ls {
+            let prev_end = engine.line_end_byte(line - 1, false);
+            (prev_end, pos)
+        } else {
+            let lt = engine.line_text(line);
+            let start_rel = if word { prev_word(&lt, col_b) } else { prev_grapheme(&lt, col_b) };
+            (ls + start_rel, pos)
         }
     }
 }
@@ -2846,9 +3299,7 @@ fn set_clipboard_text(hwnd: HWND, text: &str) -> bool {
     let wide = to_wide_str(text);
     let byte_len = wide.len() * 2;
     unsafe {
-        if OpenClipboard(Some(hwnd)).is_err() {
-            return false;
-        }
+        if OpenClipboard(Some(hwnd)).is_err() { return false; }
         let _ = EmptyClipboard();
         let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, byte_len) else {
             let _ = CloseClipboard();
@@ -2876,9 +3327,7 @@ fn get_clipboard_text(hwnd: HWND) -> Option<String> {
             return None;
         }
         let mut len = 0usize;
-        while *ptr.add(len) != 0 {
-            len += 1;
-        }
+        while *ptr.add(len) != 0 { len += 1; }
         let slice = std::slice::from_raw_parts(ptr, len);
         let out = String::from_utf16_lossy(slice);
         let _ = GlobalUnlock(hmem);

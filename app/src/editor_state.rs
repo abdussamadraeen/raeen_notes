@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use slate_core::{
-    highlight_markdown_line, HistoryTree, LineEnding, MatchRange, StyleSpan, TextEngine,
+    highlight_markdown_line, DisplayMap, HistoryTree, LineEnding, MatchRange, StyleSpan, TextEngine,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12,6 +12,14 @@ pub enum OverlayKind {
     GoToLine,
     Palette,
     Shortcuts,
+    TabSwitcher,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitMode {
+    None,
+    SideBySide,
+    Diff,
 }
 
 #[derive(Clone, Debug)]
@@ -23,17 +31,30 @@ pub struct PaletteItem {
 
 pub const PALETTE_COMMANDS: &[PaletteItem] = &[
     PaletteItem { id: "new_tab", label: "New Tab", shortcut: "Ctrl+N" },
+    PaletteItem { id: "new_ghost", label: "New Ephemeral Ghost Tab", shortcut: "Ctrl+Shift+N" },
+    PaletteItem { id: "keep_ghost", label: "Save / Keep Ephemeral Tab", shortcut: "Ctrl+S" },
     PaletteItem { id: "open", label: "Open File", shortcut: "Ctrl+O" },
     PaletteItem { id: "save", label: "Save", shortcut: "Ctrl+S" },
     PaletteItem { id: "save_as", label: "Save As", shortcut: "Ctrl+Shift+S" },
     PaletteItem { id: "close_tab", label: "Close Tab", shortcut: "Ctrl+W" },
+    PaletteItem { id: "switch_tab", label: "Switch Tab", shortcut: "Ctrl+Shift+A" },
+    PaletteItem { id: "split_toggle", label: "Toggle Split View", shortcut: "Ctrl+\\" },
+    PaletteItem { id: "diff_toggle", label: "Toggle Compare Diff Split", shortcut: "Alt+D" },
     PaletteItem { id: "find", label: "Find", shortcut: "Ctrl+F" },
     PaletteItem { id: "replace", label: "Replace", shortcut: "Ctrl+H" },
     PaletteItem { id: "goto", label: "Go to Line", shortcut: "Ctrl+G" },
     PaletteItem { id: "history", label: "History Tree", shortcut: "Ctrl+Alt+H" },
     PaletteItem { id: "wrap", label: "Toggle Word Wrap", shortcut: "Alt+Z" },
     PaletteItem { id: "line_nums", label: "Toggle Line Numbers", shortcut: "Ctrl+Alt+L" },
-    PaletteItem { id: "markdown", label: "Toggle Markdown Tint", shortcut: "" },
+    PaletteItem { id: "clean_md", label: "Toggle Clean Markdown (Hide Markers)", shortcut: "Ctrl+Alt+M" },
+    PaletteItem { id: "fold_toggle", label: "Fold / Unfold Block", shortcut: "Ctrl+Shift+[" },
+    PaletteItem { id: "fold_all", label: "Fold All Blocks", shortcut: "" },
+    PaletteItem { id: "unfold_all", label: "Unfold All Blocks", shortcut: "Ctrl+Shift+]" },
+    PaletteItem { id: "bookmark_toggle", label: "Toggle Bookmark", shortcut: "Ctrl+F2" },
+    PaletteItem { id: "bookmark_next", label: "Next Bookmark", shortcut: "F2" },
+    PaletteItem { id: "macro_record", label: "Record / Stop Macro", shortcut: "Ctrl+Shift+R" },
+    PaletteItem { id: "macro_play", label: "Play Macro", shortcut: "Ctrl+Alt+R" },
+    PaletteItem { id: "add_cursor_next", label: "Add Next Match Cursor", shortcut: "Ctrl+D" },
     PaletteItem { id: "eol", label: "Switch LF / CRLF", shortcut: "" },
     PaletteItem { id: "theme_graphite", label: "Theme: Graphite", shortcut: "" },
     PaletteItem { id: "theme_paper", label: "Theme: Paper", shortcut: "" },
@@ -44,7 +65,6 @@ pub const PALETTE_COMMANDS: &[PaletteItem] = &[
     PaletteItem { id: "zoom_in", label: "Zoom In", shortcut: "Ctrl+=" },
     PaletteItem { id: "zoom_out", label: "Zoom Out", shortcut: "Ctrl+-" },
     PaletteItem { id: "zoom_reset", label: "Reset Zoom", shortcut: "Ctrl+0" },
-    PaletteItem { id: "duplicate", label: "Duplicate Line", shortcut: "Ctrl+D" },
     PaletteItem { id: "shortcuts", label: "Shortcuts", shortcut: "F1" },
 ];
 
@@ -55,15 +75,20 @@ pub struct TabDoc {
     pub title: String,
     pub engine: TextEngine,
     pub history: HistoryTree,
+    pub display: DisplayMap,
     pub cursor: usize,
     pub anchor: usize,
+    /// Additional carets `(cursor, anchor)` for multi-cursor & column editing.
+    pub extra_carets: Vec<(usize, usize)>,
     pub preferred_x: Option<f32>,
+    /// Visual row offset (display rows when DisplayMap is active).
     pub scroll_line: f64,
     pub target_scroll_line: f64,
     pub scroll_x: f32,
     pub line_ending: LineEnding,
     pub has_bom: bool,
     pub read_only: bool,
+    pub ephemeral: bool,
     pub used_mmap: bool,
     pub disk_stamp: Option<(u64, u64)>,
     pub disk_conflict: bool,
@@ -83,8 +108,10 @@ impl TabDoc {
             title,
             engine,
             history,
+            display: DisplayMap::new(),
             cursor: 0,
             anchor: 0,
+            extra_carets: Vec::new(),
             preferred_x: None,
             scroll_line: 0.0,
             target_scroll_line: 0.0,
@@ -92,6 +119,7 @@ impl TabDoc {
             line_ending: LineEnding::Lf,
             has_bom: false,
             read_only: false,
+            ephemeral: false,
             used_mmap: false,
             disk_stamp: None,
             disk_conflict: false,
@@ -102,8 +130,18 @@ impl TabDoc {
         }
     }
 
+    pub fn new_ephemeral(doc_id: String, title: String) -> Self {
+        let mut t = Self::new_empty(doc_id, title);
+        t.ephemeral = true;
+        t.recovery_needs_rewrite = false;
+        t
+    }
+
     #[inline]
     pub fn is_dirty(&self) -> bool {
+        if self.ephemeral {
+            return !self.engine.is_empty();
+        }
         self.history.is_dirty()
     }
 
@@ -118,7 +156,19 @@ impl TabDoc {
 
     #[inline]
     pub fn has_selection(&self) -> bool {
-        self.cursor != self.anchor
+        self.cursor != self.anchor || self.extra_carets.iter().any(|(c, a)| c != a)
+    }
+
+    #[inline]
+    pub fn caret_count(&self) -> usize {
+        1 + self.extra_carets.len()
+    }
+
+    pub fn all_carets(&self) -> Vec<(usize, usize)> {
+        let mut all = Vec::with_capacity(1 + self.extra_carets.len());
+        all.push((self.cursor, self.anchor));
+        all.extend_from_slice(&self.extra_carets);
+        all
     }
 
     pub fn display_title(&self) -> &str {
@@ -148,6 +198,17 @@ impl TabDoc {
         let chars = String::from_utf8_lossy(&prefix).chars().count();
         (line + 1, chars + 1)
     }
+
+    /// Overwrites in-memory text buffers when closing an ephemeral ghost tab.
+    pub fn wipe_ephemeral(&mut self) {
+        if self.ephemeral {
+            self.engine = TextEngine::new();
+            self.history = HistoryTree::new(TextEngine::new(), 0);
+            self.extra_carets.clear();
+            self.cursor = 0;
+            self.anchor = 0;
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -173,11 +234,20 @@ pub struct UiSnapshot {
     pub word_wrap: bool,
     pub line_numbers: bool,
     pub markdown_tint: bool,
+    pub clean_markdown: bool,
+    pub macro_recording: bool,
     pub font_size: f32,
     pub active_tab: usize,
+    pub split_mode: SplitMode,
+    pub split_tab: Option<usize>,
+    pub split_ratio: f32,
+    pub focused_pane: u8, // 0 = left/primary, 1 = right/split
+    pub tab_scroll_idx: usize,
     pub hover_tab: Option<usize>,
     pub hover_tab_close: Option<usize>,
     pub hover_new_tab: bool,
+    pub hover_new_ghost: bool,
+    pub hover_tab_nav: Option<i8>, // -1 = left arrow, +1 = right arrow
     pub hover_caption: Option<CaptionBtn>,
     pub hover_scroll: bool,
     pub dragging_scroll: bool,
@@ -205,6 +275,8 @@ pub enum StatusAction {
     Eol,
     Zoom,
     Wrap,
+    CleanMd,
+    Split,
     History,
     Theme,
     Help,
@@ -215,11 +287,16 @@ pub enum HitRegion {
     None,
     DragBar,
     Caption(CaptionBtn),
+    TabScrollLeft,
+    TabScrollRight,
     Tab(usize),
     TabClose(usize),
     NewTab,
-    Editor,
-    Gutter,
+    NewGhostTab,
+    EditorPane(u8),
+    GutterFold(u8, usize),
+    Gutter(u8),
+    Splitter,
     Scrollbar,
     Status(StatusAction),
     ConflictReload,
@@ -239,47 +316,78 @@ pub enum HitRegion {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct LayoutMetrics {
-    pub line_h: f32,
+pub struct PaneRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
     pub gutter_w: f32,
     pub text_x: f32,
-    pub text_top: f32,
+    pub text_area_w: f32,
+}
+
+impl Default for PaneRect {
+    fn default() -> Self {
+        Self {
+            x: 0.0,
+            y: 36.0,
+            w: 1120.0,
+            h: 680.0,
+            gutter_w: 54.0,
+            text_x: 72.0,
+            text_area_w: 1020.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct LayoutMetrics {
+    pub line_h: f32,
     pub editor_top: f32,
     pub editor_bottom: f32,
     pub editor_h: f32,
-    pub text_area_w: f32,
     pub visible_lines: usize,
+    pub primary: PaneRect,
+    pub secondary: Option<PaneRect>,
+    pub splitter_x: f32,
     pub scrollbar_x: f32,
     pub scroll_thumb_y: f32,
     pub scroll_thumb_h: f32,
     pub has_scrollbar: bool,
-    pub tab_widths: [f32; 32],
+    pub tab_left_start: f32,
+    pub tab_overflow: bool,
+    pub tab_widths: [f32; 64],
+    pub tab_indices: [usize; 64],
     pub tab_count_drawn: usize,
     pub new_tab_x: f32,
+    pub new_ghost_x: f32,
     pub history_x: f32,
     pub history_w: f32,
-    pub find_rect: [f32; 4], // x, y, w, h
+    pub find_rect: [f32; 4],
 }
 
 impl Default for LayoutMetrics {
     fn default() -> Self {
         Self {
             line_h: 21.0,
-            gutter_w: 52.0,
-            text_x: 68.0,
-            text_top: 46.0,
             editor_top: 36.0,
             editor_bottom: 700.0,
             editor_h: 664.0,
-            text_area_w: 800.0,
             visible_lines: 30,
+            primary: PaneRect::default(),
+            secondary: None,
+            splitter_x: 0.0,
             scrollbar_x: 1000.0,
             scroll_thumb_y: 36.0,
             scroll_thumb_h: 60.0,
             has_scrollbar: false,
-            tab_widths: [0.0; 32],
+            tab_left_start: 8.0,
+            tab_overflow: false,
+            tab_widths: [0.0; 64],
+            tab_indices: [0; 64],
             tab_count_drawn: 0,
             new_tab_x: 200.0,
+            new_ghost_x: 230.0,
             history_x: 800.0,
             history_w: 0.0,
             find_rect: [0.0; 4],
@@ -299,8 +407,6 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// Checks whether `line_idx` starts inside a fenced ``` code block by scanning
-/// at most the preceding 512 lines (fast & bounded even on huge files).
 pub fn is_line_in_fence(engine: &TextEngine, line_idx: usize) -> bool {
     let start = line_idx.saturating_sub(512);
     let mut in_fence = false;
@@ -330,7 +436,6 @@ pub fn filter_palette(query: &str) -> Vec<&'static PaletteItem> {
             scored.push((pos as i32, item));
             continue;
         }
-        // Simple subsequence fuzzy match.
         let mut qi = q.bytes().peekable();
         let mut score = 100;
         for (idx, b) in label.bytes().enumerate() {
