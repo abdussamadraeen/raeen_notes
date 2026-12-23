@@ -457,3 +457,35 @@ fn vault_metadata_tasks_and_avx2_vector_rrf() {
     assert_eq!(fused[0].0, "b");
 }
 
+#[test]
+fn three_way_merge_mindmap_and_smart_format() {
+    let base = "line1\nline2\nline3\nline4";
+    let ours = "line1-local\nline2\nline3\nline4";
+    let theirs = "line1\nline2\nline3\nline4-remote";
+    let clean = slate_core::merge_three_way(base, ours, theirs);
+    assert_eq!(clean.conflicts, 0);
+    assert!(clean.text.contains("line1-local") && clean.text.contains("line4-remote"));
+
+    let collide_a = "line1-A\nline2\nline3\nline4";
+    let collide_b = "line1-B\nline2\nline3\nline4";
+    let conflict = slate_core::merge_three_way(base, collide_a, collide_b);
+    assert_eq!(conflict.conflicts, 1);
+    assert!(conflict.text.contains("<<<<<<< LOCAL"));
+
+    let mm = slate_core::parse_outline_tree(
+        "# Product Plan\n## Engine\n- Rope\n- [x] SIMD\n## Design\n- Glass UI\n",
+        "fallback",
+    );
+    assert!(mm.nodes.len() >= 5);
+    assert_eq!(mm.edges.len() + 1, mm.nodes.len());
+
+    let fmt = slate_core::smart_format_note("Launch Notes\ntodo: Ship UI\n• Fast startup\nnote: Pure Rust\n");
+    assert!(fmt.contains("# Launch Notes"));
+    assert!(fmt.contains("- [ ] Ship UI"));
+    assert!(fmt.contains("- Fast startup"));
+    assert!(fmt.contains("> [!NOTE] Pure Rust"));
+
+    assert_eq!(slate_core::parse_media_embed("![diagram](assets/d.png)"), Some(("diagram", "assets/d.png")));
+    assert_eq!(slate_core::frontmatter_body_start_line("---\na: 1\n---\nbody"), 3);
+}
+

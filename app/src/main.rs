@@ -1,14 +1,20 @@
 #![windows_subsystem = "windows"]
 
+mod crypto_lock;
 mod editor_state;
 mod file_reader;
+mod icons;
+mod ink_store;
 mod live_bridge;
 mod mcp_server;
+mod media_store;
 mod screen_painter;
 mod storage_dir;
+mod studio_views;
 mod theme;
 mod vault_painter;
 mod vault_store;
+mod voice_memo;
 mod window_app;
 
 use std::io::{self, Read};
@@ -123,6 +129,32 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        "format" => {
+            ensure_console_if_needed();
+            if let Err(e) = cmd_format(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
+        "merge" => {
+            ensure_console_if_needed();
+            if let Err(e) = cmd_merge(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
+        "export" => {
+            ensure_console_if_needed();
+            if let Err(e) = cmd_export(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
+        "crypto-info" => {
+            ensure_console_if_needed();
+            let (mlkem, mldsa) = crypto_lock::probe_pqc_algorithms();
+            println!("aes_256_gcm=true\npbkdf2_sha256=true\npqc_mlkem={mlkem}\npqc_mldsa={mldsa}");
+        }
         "--new-window" => {
             let files: Vec<PathBuf> = args[1..].iter().map(PathBuf::from).collect();
             let _ = window_app::run_gui(files);
@@ -171,9 +203,13 @@ fn print_help() {
          Live IPC (running window):\n\
          \tslate live <ping|status|tabs|open|read|insert|replace_lines|append|search|save|goto|history|undo|redo|focus|close> [json-or-args]\n\
          \n\
-         Vault & Capture:\n\
+         Vault & Studio:\n\
          \tslate vault <sync|list|search|tasks|new> [args] [--json]\n\
          \tslate capture <text...>\n\
+         \tslate format <file> [--in-place]\n\
+         \tslate merge <base> <ours> <theirs> [--out merged.md]\n\
+         \tslate export <file> [--out card.png] [--theme graphite|paper|sepia|oled]\n\
+         \tslate crypto-info\n\
          \n\
          MCP (2026-07-28 stdio server for AI agents):\n\
          \tslate mcp"
@@ -707,4 +743,66 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
     args.windows(2)
         .find(|w| w[0] == flag)
         .map(|w| w[1].clone())
+}
+
+fn cmd_format(args: &[String]) -> Result<(), String> {
+    let path = args.first().ok_or("missing file path")?;
+    let in_place = args.iter().any(|a| a == "--in-place");
+    let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let formatted = slate_core::smart_format_note(&raw);
+    if in_place {
+        let eng = TextEngine::from_text(&formatted);
+        save_atomic(Path::new(path), &eng, false).map_err(|e| e.to_string())?;
+        println!("formatted: {path}");
+    } else {
+        print!("{formatted}");
+    }
+    Ok(())
+}
+
+fn cmd_merge(args: &[String]) -> Result<(), String> {
+    if args.len() < 3 {
+        return Err("usage: slate merge <base> <ours> <theirs> [--out merged.md]".to_owned());
+    }
+    let base = std::fs::read_to_string(&args[0]).map_err(|e| e.to_string())?;
+    let ours = std::fs::read_to_string(&args[1]).map_err(|e| e.to_string())?;
+    let theirs = std::fs::read_to_string(&args[2]).map_err(|e| e.to_string())?;
+    let res = slate_core::merge_three_way(&base, &ours, &theirs);
+    if let Some(out) = flag_value(&args[3..], "--out") {
+        let eng = TextEngine::from_text(&res.text);
+        save_atomic(Path::new(&out), &eng, false).map_err(|e| e.to_string())?;
+        println!("merged: {out} (conflicts={})", res.conflicts);
+    } else {
+        print!("{}", res.text);
+    }
+    Ok(())
+}
+
+fn cmd_export(args: &[String]) -> Result<(), String> {
+    let path = args.first().ok_or("missing file path")?;
+    let md = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let stem = Path::new(path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("note");
+    let out = flag_value(&args[1..], "--out")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(path).with_extension("png"));
+    let t = theme::ThemeKind::from_name(&flag_value(&args[1..], "--theme").unwrap_or_else(|| "graphite".to_owned()));
+    let d2d: windows::Win32::Graphics::Direct2D::ID2D1Factory1 = unsafe {
+        windows::Win32::Graphics::Direct2D::D2D1CreateFactory(
+            windows::Win32::Graphics::Direct2D::D2D1_FACTORY_TYPE_SINGLE_THREADED,
+            None,
+        )
+    }
+    .map_err(|e| format!("{e}"))?;
+    let dwrite: windows::Win32::Graphics::DirectWrite::IDWriteFactory = unsafe {
+        windows::Win32::Graphics::DirectWrite::DWriteCreateFactory(
+            windows::Win32::Graphics::DirectWrite::DWRITE_FACTORY_TYPE_SHARED,
+        )
+    }
+    .map_err(|e| format!("{e}"))?;
+    let saved = media_store::export_note_to_png_card(&d2d, &dwrite, &md, stem, t, &out)?;
+    println!("{}", saved.display());
+    Ok(())
 }

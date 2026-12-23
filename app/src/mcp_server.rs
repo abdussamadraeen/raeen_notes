@@ -370,6 +370,26 @@ fn tool_definitions() -> Vec<Json> {
             false,
             false,
         ),
+        make_tool(
+            "slate_vault_format",
+            "Smart-format raw text into structured Markdown headings, checkboxes, bullets, and callouts.",
+            vec![("text", prop("string", "Raw text or markdown to format"))],
+            &["text"],
+            false,
+            true,
+        ),
+        make_tool(
+            "slate_vault_merge",
+            "Non-interleaving 3-way line merge for human + AI collaborative edits.",
+            vec![
+                ("base", prop("string", "Common ancestor text")),
+                ("ours", prop("string", "Local version text")),
+                ("theirs", prop("string", "Incoming version text")),
+            ],
+            &["base", "ours", "theirs"],
+            false,
+            true,
+        ),
     ]
 }
 
@@ -636,6 +656,23 @@ fn execute_tool(name: &str, args: Option<&Json>) -> Result<String, String> {
             m.insert("ok".into(), Json::Bool(true));
             m.insert("done".into(), Json::Bool(done));
             m.insert("path".into(), Json::Str(p.to_string_lossy().into_owned()));
+            Ok(Json::Obj(m).to_json_string())
+        }
+        "slate_vault_format" => {
+            let text = get_str("text").ok_or("missing text")?;
+            let formatted = slate_core::smart_format_note(&text);
+            let mut m = Json::obj();
+            m.insert("formatted".into(), Json::Str(formatted));
+            Ok(Json::Obj(m).to_json_string())
+        }
+        "slate_vault_merge" => {
+            let base = get_str("base").ok_or("missing base")?;
+            let ours = get_str("ours").ok_or("missing ours")?;
+            let theirs = get_str("theirs").ok_or("missing theirs")?;
+            let res = slate_core::merge_three_way(&base, &ours, &theirs);
+            let mut m = Json::obj();
+            m.insert("text".into(), Json::Str(res.text));
+            m.insert("conflicts".into(), Json::Int(res.conflicts as i64));
             Ok(Json::Obj(m).to_json_string())
         }
         _ => Err(format!("unknown tool: {name}")),

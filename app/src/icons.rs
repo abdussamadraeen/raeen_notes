@@ -1,0 +1,418 @@
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1DeviceContext, ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_ALIASED,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ELLIPSE, D2D1_ROUNDED_RECT,
+};
+
+use crate::screen_painter::pt;
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IconKind {
+    Sidebar,
+    Notes,
+    Tasks,
+    Boards,
+    Calendar,
+    Graph,
+    MindMap,
+    Sketch,
+    Media,
+    Lock,
+    Unlock,
+    Trash,
+    Restore,
+    Plus,
+    Ghost,
+    Search,
+    Pin,
+    PinFilled,
+    Close,
+    Check,
+    ChevronLeft,
+    ChevronRight,
+    ChevronDown,
+    Sparkle,
+    Mic,
+    Export,
+    Sun,
+    Moon,
+    Command,
+    Split,
+    History,
+    Code,
+    Quote,
+    Bullet,
+    Heading,
+    Callout,
+    Divider,
+    Link,
+    Image,
+    Palette,
+    Eraser,
+    Undo,
+    Play,
+    Stop,
+    Info,
+    Warn,
+    Minimize,
+    Maximize,
+    RestoreWin,
+    Capture,
+}
+
+/// Crisp anti-aliased Direct2D vector icons snapped to a 16x16 coordinate box
+/// centered at `(cx, cy)` scaled to `size` DIPs. Zero emoji/font-glyph fallback noise!
+#[allow(unsafe_op_in_unsafe_fn)]
+pub(crate) unsafe fn draw_icon(
+    dc: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    round_stroke: Option<&ID2D1StrokeStyle>,
+    kind: IconKind,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    color: D2D1_COLOR_F,
+    stroke_w: f32,
+) {
+    let s = size / 16.0;
+    let p = |x: f32, y: f32| pt(cx + (x - 8.0) * s, cy + (y - 8.0) * s);
+    let rrect = |x: f32, y: f32, w: f32, h: f32, rad: f32| D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: cx + (x - 8.0) * s,
+            top: cy + (y - 8.0) * s,
+            right: cx + (x + w - 8.0) * s,
+            bottom: cy + (y + h - 8.0) * s,
+        },
+        radiusX: rad * s,
+        radiusY: rad * s,
+    };
+    let line = |x1: f32, y1: f32, x2: f32, y2: f32| {
+        dc.DrawLine(p(x1, y1), p(x2, y2), brush, stroke_w, round_stroke);
+    };
+    let circ = |x: f32, y: f32, r: f32| D2D1_ELLIPSE {
+        point: p(x, y),
+        radiusX: r * s,
+        radiusY: r * s,
+    };
+
+    dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    brush.SetColor(&color);
+
+    match kind {
+        IconKind::Sidebar => {
+            dc.DrawRoundedRectangle(&rrect(2.0, 2.5, 12.0, 11.0, 2.2), brush, stroke_w, round_stroke);
+            line(6.0, 2.8, 6.0, 13.2);
+            line(3.8, 5.8, 4.4, 5.8);
+            line(3.8, 8.2, 4.4, 8.2);
+        }
+        IconKind::Notes => {
+            dc.DrawRoundedRectangle(&rrect(3.0, 2.0, 10.0, 12.0, 2.0), brush, stroke_w, round_stroke);
+            line(5.5, 5.5, 10.5, 5.5);
+            line(5.5, 8.0, 10.5, 8.0);
+            line(5.5, 10.5, 8.5, 10.5);
+        }
+        IconKind::Tasks => {
+            dc.DrawRoundedRectangle(&rrect(2.5, 2.5, 11.0, 11.0, 2.6), brush, stroke_w, round_stroke);
+            line(5.2, 8.2, 7.2, 10.2);
+            line(7.2, 10.2, 11.0, 5.8);
+        }
+        IconKind::Boards => {
+            dc.DrawRoundedRectangle(&rrect(2.0, 2.5, 3.3, 11.0, 1.0), brush, stroke_w, round_stroke);
+            dc.DrawRoundedRectangle(&rrect(6.35, 2.5, 3.3, 7.6, 1.0), brush, stroke_w, round_stroke);
+            dc.DrawRoundedRectangle(&rrect(10.7, 2.5, 3.3, 9.4, 1.0), brush, stroke_w, round_stroke);
+        }
+        IconKind::Calendar => {
+            dc.DrawRoundedRectangle(&rrect(2.2, 3.5, 11.6, 10.3, 2.0), brush, stroke_w, round_stroke);
+            line(2.5, 6.8, 13.5, 6.8);
+            line(5.5, 1.9, 5.5, 4.5);
+            line(10.5, 1.9, 10.5, 4.5);
+            dc.FillEllipse(&circ(5.6, 9.8, 0.8), brush);
+            dc.FillEllipse(&circ(8.0, 9.8, 0.8), brush);
+            dc.FillEllipse(&circ(10.4, 9.8, 0.8), brush);
+        }
+        IconKind::Graph => {
+            line(4.5, 5.0, 11.5, 4.2);
+            line(4.5, 5.0, 7.8, 11.8);
+            line(11.5, 4.2, 7.8, 11.8);
+            dc.FillEllipse(&circ(4.5, 5.0, 1.8), brush);
+            dc.FillEllipse(&circ(11.5, 4.2, 1.8), brush);
+            dc.FillEllipse(&circ(7.8, 11.8, 1.8), brush);
+        }
+        IconKind::MindMap => {
+            line(4.5, 8.0, 10.2, 4.0);
+            line(4.5, 8.0, 11.0, 8.0);
+            line(4.5, 8.0, 10.2, 12.0);
+            dc.FillEllipse(&circ(3.6, 8.0, 2.0), brush);
+            dc.FillEllipse(&circ(11.6, 4.0, 1.4), brush);
+            dc.FillEllipse(&circ(12.2, 8.0, 1.4), brush);
+            dc.FillEllipse(&circ(11.6, 12.0, 1.4), brush);
+        }
+        IconKind::Sketch => {
+            line(3.2, 12.8, 11.8, 4.2);
+            line(10.2, 2.8, 13.2, 5.8);
+            line(3.2, 12.8, 6.2, 11.8);
+            line(3.2, 12.8, 4.2, 9.8);
+            line(3.0, 13.6, 12.8, 13.6);
+        }
+        IconKind::Media => {
+            dc.DrawRoundedRectangle(&rrect(2.0, 2.8, 12.0, 10.4, 2.0), brush, stroke_w, round_stroke);
+            dc.FillEllipse(&circ(5.6, 6.2, 1.2), brush);
+            line(3.2, 11.6, 6.8, 8.0);
+            line(6.8, 8.0, 9.2, 10.4);
+            line(9.2, 10.4, 11.0, 8.6);
+            line(11.0, 8.6, 13.0, 11.6);
+        }
+        IconKind::Lock => {
+            dc.DrawRoundedRectangle(&rrect(3.0, 7.0, 10.0, 7.0, 1.8), brush, stroke_w, round_stroke);
+            line(5.2, 7.0, 5.2, 4.8);
+            line(10.8, 7.0, 10.8, 4.8);
+            line(5.2, 4.8, 6.4, 3.0);
+            line(6.4, 3.0, 9.6, 3.0);
+            line(9.6, 3.0, 10.8, 4.8);
+            dc.FillEllipse(&circ(8.0, 10.5, 0.9), brush);
+        }
+        IconKind::Unlock => {
+            dc.DrawRoundedRectangle(&rrect(3.0, 7.0, 10.0, 7.0, 1.8), brush, stroke_w, round_stroke);
+            line(5.2, 7.0, 5.2, 4.5);
+            line(5.2, 4.5, 6.4, 2.8);
+            line(6.4, 2.8, 9.6, 2.8);
+            line(9.6, 2.8, 10.8, 4.2);
+            dc.FillEllipse(&circ(8.0, 10.5, 0.9), brush);
+        }
+        IconKind::Trash => {
+            line(2.8, 4.5, 13.2, 4.5);
+            line(6.0, 4.5, 6.5, 2.6);
+            line(6.5, 2.6, 9.5, 2.6);
+            line(9.5, 2.6, 10.0, 4.5);
+            line(4.2, 4.5, 4.8, 13.2);
+            line(4.8, 13.2, 11.2, 13.2);
+            line(11.2, 13.2, 11.8, 4.5);
+            line(6.8, 7.2, 6.8, 10.8);
+            line(9.2, 7.2, 9.2, 10.8);
+        }
+        IconKind::Restore => {
+            dc.DrawEllipse(&circ(8.0, 8.2, 4.6), brush, stroke_w, round_stroke);
+            line(4.5, 4.0, 3.2, 6.8);
+            line(3.2, 6.8, 6.0, 6.2);
+        }
+        IconKind::Plus => {
+            line(8.0, 3.2, 8.0, 12.8);
+            line(3.2, 8.0, 12.8, 8.0);
+        }
+        IconKind::Ghost => {
+            dc.DrawRoundedRectangle(&rrect(3.0, 2.4, 10.0, 10.8, 4.8), brush, stroke_w, round_stroke);
+            dc.FillEllipse(&circ(6.2, 7.2, 0.95), brush);
+            dc.FillEllipse(&circ(9.8, 7.2, 0.95), brush);
+        }
+        IconKind::Search => {
+            dc.DrawEllipse(&circ(7.0, 7.0, 4.2), brush, stroke_w, round_stroke);
+            line(10.1, 10.1, 13.4, 13.4);
+        }
+        IconKind::Pin => {
+            line(5.2, 3.2, 10.8, 3.2);
+            line(6.4, 3.2, 5.4, 8.2);
+            line(9.6, 3.2, 10.6, 8.2);
+            line(4.0, 8.2, 12.0, 8.2);
+            line(8.0, 8.2, 8.0, 13.5);
+        }
+        IconKind::PinFilled => {
+            dc.FillRoundedRectangle(&rrect(4.8, 2.8, 6.4, 5.2, 1.4), brush);
+            line(3.8, 8.2, 12.2, 8.2);
+            line(8.0, 8.2, 8.0, 13.5);
+        }
+        IconKind::Close => {
+            line(4.2, 4.2, 11.8, 11.8);
+            line(11.8, 4.2, 4.2, 11.8);
+        }
+        IconKind::Check => {
+            line(3.2, 8.2, 6.5, 11.6);
+            line(6.5, 11.6, 12.8, 4.6);
+        }
+        IconKind::ChevronLeft => {
+            line(10.0, 3.5, 5.5, 8.0);
+            line(5.5, 8.0, 10.0, 12.5);
+        }
+        IconKind::ChevronRight => {
+            line(6.0, 3.5, 10.5, 8.0);
+            line(10.5, 8.0, 6.0, 12.5);
+        }
+        IconKind::ChevronDown => {
+            line(3.8, 6.0, 8.0, 10.2);
+            line(8.0, 10.2, 12.2, 6.0);
+        }
+        IconKind::Sparkle => {
+            line(8.0, 2.2, 8.0, 13.8);
+            line(2.2, 8.0, 13.8, 8.0);
+            line(4.8, 4.8, 11.2, 11.2);
+            line(11.2, 4.8, 4.8, 11.2);
+        }
+        IconKind::Mic => {
+            dc.DrawRoundedRectangle(&rrect(5.8, 2.0, 4.4, 7.6, 2.2), brush, stroke_w, round_stroke);
+            line(3.8, 7.8, 3.8, 9.2);
+            line(3.8, 9.2, 6.0, 11.4);
+            line(6.0, 11.4, 10.0, 11.4);
+            line(10.0, 11.4, 12.2, 9.2);
+            line(12.2, 9.2, 12.2, 7.8);
+            line(8.0, 11.4, 8.0, 13.8);
+            line(5.6, 13.8, 10.4, 13.8);
+        }
+        IconKind::Export => {
+            line(8.0, 10.2, 8.0, 2.6);
+            line(5.0, 5.4, 8.0, 2.4);
+            line(11.0, 5.4, 8.0, 2.4);
+            line(3.0, 9.2, 3.0, 13.0);
+            line(3.0, 13.0, 13.0, 13.0);
+            line(13.0, 13.0, 13.0, 9.2);
+        }
+        IconKind::Sun => {
+            dc.DrawEllipse(&circ(8.0, 8.0, 3.1), brush, stroke_w, round_stroke);
+            for (x1, y1, x2, y2) in [
+                (8.0, 1.8, 8.0, 3.3),
+                (8.0, 12.7, 8.0, 14.2),
+                (1.8, 8.0, 3.3, 8.0),
+                (12.7, 8.0, 14.2, 8.0),
+                (3.6, 3.6, 4.7, 4.7),
+                (11.3, 11.3, 12.4, 12.4),
+                (12.4, 3.6, 11.3, 4.7),
+                (4.7, 11.3, 3.6, 12.4),
+            ] {
+                line(x1, y1, x2, y2);
+            }
+        }
+        IconKind::Moon => {
+            dc.DrawEllipse(&circ(8.0, 8.0, 4.6), brush, stroke_w, round_stroke);
+            dc.FillEllipse(&circ(9.9, 6.3, 2.5), brush);
+        }
+        IconKind::Command => {
+            dc.DrawRoundedRectangle(&rrect(5.5, 5.5, 5.0, 5.0, 0.5), brush, stroke_w, round_stroke);
+            dc.DrawEllipse(&circ(4.0, 4.0, 1.8), brush, stroke_w, round_stroke);
+            dc.DrawEllipse(&circ(12.0, 4.0, 1.8), brush, stroke_w, round_stroke);
+            dc.DrawEllipse(&circ(4.0, 12.0, 1.8), brush, stroke_w, round_stroke);
+            dc.DrawEllipse(&circ(12.0, 12.0, 1.8), brush, stroke_w, round_stroke);
+        }
+        IconKind::Split => {
+            dc.DrawRoundedRectangle(&rrect(2.0, 2.6, 12.0, 10.8, 2.0), brush, stroke_w, round_stroke);
+            line(8.0, 2.8, 8.0, 13.2);
+        }
+        IconKind::History => {
+            dc.DrawEllipse(&circ(8.0, 8.0, 5.2), brush, stroke_w, round_stroke);
+            line(8.0, 5.0, 8.0, 8.2);
+            line(8.0, 8.2, 10.4, 9.6);
+        }
+        IconKind::Code => {
+            line(5.8, 4.5, 2.6, 8.0);
+            line(2.6, 8.0, 5.8, 11.5);
+            line(10.2, 4.5, 13.4, 8.0);
+            line(13.4, 8.0, 10.2, 11.5);
+        }
+        IconKind::Quote => {
+            line(3.2, 4.0, 3.2, 12.2);
+            line(6.4, 5.6, 12.8, 5.6);
+            line(6.4, 8.6, 11.2, 8.6);
+            line(6.4, 11.4, 9.6, 11.4);
+        }
+        IconKind::Bullet => {
+            dc.FillEllipse(&circ(4.0, 5.0, 1.1), brush);
+            dc.FillEllipse(&circ(4.0, 8.0, 1.1), brush);
+            dc.FillEllipse(&circ(4.0, 11.0, 1.1), brush);
+            line(7.0, 5.0, 13.0, 5.0);
+            line(7.0, 8.0, 13.0, 8.0);
+            line(7.0, 11.0, 13.0, 11.0);
+        }
+        IconKind::Heading => {
+            line(4.0, 3.5, 4.0, 12.5);
+            line(11.8, 3.5, 11.8, 12.5);
+            line(4.0, 8.0, 11.8, 8.0);
+        }
+        IconKind::Callout => {
+            dc.DrawRoundedRectangle(&rrect(2.0, 3.0, 12.0, 10.0, 2.0), brush, stroke_w, round_stroke);
+            line(8.0, 6.2, 8.0, 10.4);
+            dc.FillEllipse(&circ(8.0, 4.6, 0.8), brush);
+        }
+        IconKind::Divider => {
+            line(2.2, 8.0, 13.8, 8.0);
+        }
+        IconKind::Link => {
+            line(6.5, 9.5, 9.5, 6.5);
+            dc.DrawRoundedRectangle(&rrect(2.2, 6.6, 5.6, 5.0, 2.4), brush, stroke_w, round_stroke);
+            dc.DrawRoundedRectangle(&rrect(8.2, 4.4, 5.6, 5.0, 2.4), brush, stroke_w, round_stroke);
+        }
+        IconKind::Image => {
+            dc.DrawRoundedRectangle(&rrect(2.0, 3.0, 12.0, 10.0, 1.8), brush, stroke_w, round_stroke);
+            dc.FillEllipse(&circ(5.5, 6.2, 1.0), brush);
+            line(3.5, 11.2, 7.2, 7.8);
+            line(7.2, 7.8, 12.5, 11.8);
+        }
+        IconKind::Palette => {
+            dc.DrawEllipse(&circ(8.0, 8.0, 5.2), brush, stroke_w, round_stroke);
+            dc.FillEllipse(&circ(6.0, 6.2, 0.9), brush);
+            dc.FillEllipse(&circ(9.8, 6.0, 0.9), brush);
+            dc.FillEllipse(&circ(10.6, 9.2, 0.9), brush);
+            dc.FillEllipse(&circ(6.2, 9.8, 0.9), brush);
+        }
+        IconKind::Eraser => {
+            line(3.0, 11.6, 9.8, 4.8);
+            line(9.8, 4.8, 13.0, 8.0);
+            line(13.0, 8.0, 8.2, 12.8);
+            line(3.0, 11.6, 4.2, 12.8);
+            line(4.2, 12.8, 13.2, 12.8);
+        }
+        IconKind::Undo => {
+            line(3.5, 6.5, 6.5, 3.5);
+            line(3.5, 6.5, 6.5, 9.5);
+            line(3.8, 6.5, 10.5, 6.5);
+            line(10.5, 6.5, 12.6, 8.6);
+            line(12.6, 8.6, 12.6, 10.8);
+            line(12.6, 10.8, 10.5, 12.6);
+            line(10.5, 12.6, 6.5, 12.6);
+        }
+        IconKind::Play => {
+            line(5.2, 3.4, 12.2, 8.0);
+            line(12.2, 8.0, 5.2, 12.6);
+            line(5.2, 12.6, 5.2, 3.4);
+        }
+        IconKind::Stop => {
+            dc.FillRoundedRectangle(&rrect(4.0, 4.0, 8.0, 8.0, 1.5), brush);
+        }
+        IconKind::Info => {
+            dc.DrawEllipse(&circ(8.0, 8.0, 5.2), brush, stroke_w, round_stroke);
+            line(8.0, 7.2, 8.0, 11.0);
+            dc.FillEllipse(&circ(8.0, 5.2, 0.8), brush);
+        }
+        IconKind::Warn => {
+            line(8.0, 2.8, 13.4, 12.8);
+            line(13.4, 12.8, 2.6, 12.8);
+            line(2.6, 12.8, 8.0, 2.8);
+            line(8.0, 6.4, 8.0, 9.5);
+            dc.FillEllipse(&circ(8.0, 11.1, 0.75), brush);
+        }
+        IconKind::Minimize => {
+            line(3.4, 8.0, 12.6, 8.0);
+        }
+        IconKind::Maximize => {
+            dc.DrawRoundedRectangle(&rrect(3.5, 3.5, 9.0, 9.0, 1.0), brush, stroke_w, round_stroke);
+        }
+        IconKind::RestoreWin => {
+            dc.DrawRoundedRectangle(&rrect(3.2, 5.2, 7.4, 7.4, 0.8), brush, stroke_w, round_stroke);
+            line(5.6, 5.0, 5.6, 3.2);
+            line(5.6, 3.2, 12.8, 3.2);
+            line(12.8, 3.2, 12.8, 10.4);
+            line(12.8, 10.4, 10.8, 10.4);
+        }
+        IconKind::Capture => {
+            line(2.5, 6.0, 2.5, 2.5);
+            line(2.5, 2.5, 6.0, 2.5);
+            line(10.0, 2.5, 13.5, 2.5);
+            line(13.5, 2.5, 13.5, 6.0);
+            line(13.5, 10.0, 13.5, 13.5);
+            line(13.5, 13.5, 10.0, 13.5);
+            line(6.0, 13.5, 2.5, 13.5);
+            line(2.5, 13.5, 2.5, 10.0);
+            line(8.0, 5.5, 8.0, 10.5);
+            line(5.5, 8.0, 10.5, 8.0);
+        }
+    }
+
+    dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+}

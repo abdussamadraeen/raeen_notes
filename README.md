@@ -20,9 +20,10 @@ Binary: `target\release\slate.exe`
   - `HistoryTree`: Non-destructive branching undo/redo DAG.
   - `SafetyLog`: CRC32C append-only crash recovery journal stored under `%LOCALAPPDATA%\Slate\recovery\`.
   - `TextFinder`: Zero-copy streaming literal search + single-pass linear-time Thompson NFA regex engine.
-  - `VaultMeta` & `VectorSearch`: YAML frontmatter, `#tags`, `[[WikiLinks]]`, `- [ ]` tasks, AVX2 `int8` semantic hashing, and Reciprocal Rank Fusion (RRF).
-- `app/` (`slate`, **`slate-core` + `windows` only**):
-  - `ScreenPainter` & `VaultPainter`: D3D11 + DXGI Flip-model `DirectComposition` + Direct2D / DirectWrite renderer (Win11 Mica, Clean Markdown, Split/Diff, Multi-Caret, Ephemeral Ghost tabs, collapsible `Ctrl+B` Vault Drawer, `Tasks`, `Boards`, `Calendar`, `Graph`, `/` Slash Menu, `[[WikiLinks]]`, Global Quick Capture `Ctrl+Alt+Space`).
+  - `VaultMeta`, `VectorSearch`, `MergeDiff`, `MindMap`, `AiFormat`: YAML frontmatter, `#tags`, `[[WikiLinks]]`, `- [ ]` tasks, media embeds, word/read-time stats, AVX2 `int8` semantic hashing + RRF, 3-way line merge, bidirectional Markdown outline -> Mind Map layout, and offline Smart Formatter.
+- `app/` (`slate`, **`slate-core` + `windows` + OS DLLs only**):
+  - `ScreenPainter`, `VaultPainter`, `StudioViews` & `Icons`: D3D11 + DXGI Flip-model `DirectComposition` + Direct2D / DirectWrite renderer with 4 themes (`Graphite`, `Paper`, `Sepia`, `OLED`), 50 anti-aliased vector icons, Win11 Mica titlebar with Command Pill (`Ctrl+P`), slim Activity Rail, floating Editorial Markdown sheet with hidden YAML + interactive Properties Bar, `Tasks`, `Boards`, `Calendar` (split Month + Agenda), `Graph`, live cubic-Bezier `Mind Map`, `Vector Sketchpad` (Dot Grid / Ruled / Blank -> `assets/*.ink.json`), `Media & Assets` gallery, `Encrypted Vault`, `/` Slash Menu, `[[WikiLinks]]`, and Global Quick Capture (`Ctrl+Alt+Space`).
+  - `CryptoLock`, `VoiceMemo` & `MediaStore`: Zero-dep Windows CNG (`bcrypt.dll`) AES-256-GCM + PBKDF2-SHA256 note encryption (`SLATE-ENC-V1:`, excluded from search when locked) + runtime PQC probe (`ML-KEM` / `ML-DSA`); `winmm.dll` MCI voice memo recording/playback; SHA-256 content-addressed drag-drop image dedup (`assets/<sha256_16>.<ext>`); offscreen Direct2D + WIC long shareable PNG card exporter.
   - `VaultStore`: Runtime-loaded `winsqlite3.dll` (`FTS5` BM25 + `WAL` + AVX2 `int8` vector hybrid search) stored in `%LOCALAPPDATA%\Slate\vault-index.db` over plain `.md` files with `.trash/` soft delete.
   - `FileReader`: Snapshots files `<= 16 MB` and closes handles immediately (zero file locks); maps larger files read-only with full share flags; writes atomically via temp file + fsync + `ReplaceFileW`.
   - `LiveBridge` & `McpServer`: Per-user Named Pipe JSON IPC (`PIPE_REJECT_REMOTE_CLIENTS`) and stateless MCP (`2026-07-28`) stdio server (`slate mcp`).
@@ -46,7 +47,13 @@ slate vault search "design doc" --json
 slate vault tasks --json
 slate vault new "Project Roadmap" --board Active --tag planning
 
-# Official MCP (2026-07-28 JSON-RPC 2.0 stdio)
+# Slate Studio: Smart Format, 3-Way Merge, PNG Card Export & Crypto Probe
+slate format notes.txt
+slate merge base.md ours.md theirs.md --out merged.md
+slate export notes.md --out card.png --theme graphite
+slate crypto-info
+
+# Official MCP (2026-07-28 JSON-RPC 2.0 stdio; includes slate_vault_format & slate_vault_merge)
 slate mcp
 
 # Talk directly to a running GUI window

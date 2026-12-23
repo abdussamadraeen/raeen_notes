@@ -5,9 +5,10 @@ use std::thread;
 use std::time::Instant;
 
 use slate_core::{
-    find_all, next_grapheme, next_word, parse_task_prefix, prev_grapheme, prev_word,
-    toggle_task_line, word_range_at, CoalesceKind, DisplayMap, HistoryTree, Json, LineEnding,
-    MacroOp, MacroRecorder, SafetyLog, SearchOptions, TextEngine,
+    find_all, next_grapheme, next_word, parse_note_metadata, parse_outline_tree, parse_task_prefix,
+    prev_grapheme, prev_word, set_frontmatter_field, smart_format_note, toggle_task_line,
+    word_range_at, CardColor, CoalesceKind, DisplayMap, HistoryTree, Json, LineEnding, MacroOp,
+    MacroRecorder, SafetyLog, SearchOptions, TextEngine,
 };
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HGLOBAL, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -61,17 +62,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_THICKFRAME,
 };
 
+use crate::crypto_lock::{decrypt_note_markdown, encrypt_note_markdown, probe_pqc_algorithms};
 use crate::editor_state::{
     filter_palette, CaptionBtn, EditorPopupKind, HitRegion, InlinePopupState, OverlayKind,
     SplitMode, StatusAction, TabDoc, UiSnapshot, VaultUiState, VaultView,
 };
 use crate::file_reader::{file_stamp, load_file, save_atomic};
+use crate::ink_store::{InkTool, PaperStyle, INK_PALETTE};
 use crate::live_bridge::{start_server, IpcRequest, WM_APP_INDEX_CHUNK, WM_APP_IPC};
+use crate::media_store::{export_note_to_png_card, scan_vault_media, MediaKind};
 use crate::screen_painter::ScreenPainter;
 use crate::storage_dir::{AppPaths, AppSettings, SessionState, SessionTab};
+use crate::studio_views::{filter_slash_options, filter_wikilinks};
 use crate::theme::ThemeKind;
-use crate::vault_painter::{filter_slash_options, filter_wikilinks};
 use crate::vault_store::{local_now_parts, VaultStore};
+use crate::voice_memo::VoiceMemo;
 
 const TIMER_CARET: usize = 1;
 const TIMER_ANIM: usize = 2;
@@ -117,6 +122,7 @@ struct WindowState {
     height_px: u32,
     theme_kind: ThemeKind,
     vault: VaultStore,
+    voice: VoiceMemo,
 }
 
 pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
@@ -220,10 +226,13 @@ pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
         toast: None,
         vault: {
             let (cal_year, cal_month, _, _, _) = local_now_parts();
+            let (pqc_mlkem, pqc_mldsa) = probe_pqc_algorithms();
             VaultUiState {
                 open: settings.vault_open,
                 cal_year,
                 cal_month,
+                pqc_mlkem,
+                pqc_mldsa,
                 ..Default::default()
             }
         },
@@ -261,6 +270,7 @@ pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
         height_px,
         theme_kind,
         vault,
+        voice: VoiceMemo::new(),
     });
 
     state.restore_session();
@@ -495,6 +505,10 @@ unsafe extern "system" fn wnd_proc(
         WM_TIMER => {
             match wparam.0 {
                 TIMER_CARET => {
+                    if st.voice.recording {
+                        st.ui.vault.voice_secs = st.voice.elapsed_secs();
+                        st.request_redraw();
+                    }
                     if st.ui.focused && st.ui.overlay == OverlayKind::None {
                         st.ui.caret_visible = !st.ui.caret_visible;
                         st.request_redraw();
@@ -543,7 +557,22 @@ unsafe extern "system" fn wnd_proc(
                         DragQueryFileW(hdrop, i, Some(&mut buf));
                     }
                     let path_str = String::from_utf16_lossy(&buf[..len as usize]);
-                    st.open_path(Path::new(&path_str), true, None);
+                    let dropped = Path::new(&path_str);
+                    let is_img = dropped
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp"))
+                        .unwrap_or(false);
+                    if is_img {
+                        if let Ok((_dst, rel)) = crate::media_store::import_image_dedup(&st.vault.vault_root, dropped) {
+                            let alt = dropped.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
+                            st.insert_user_text(&format!("\n![{alt}]({rel})\n"));
+                            let _ = st.refresh_vault(true);
+                            st.show_toast("Image imported to assets/");
+                        }
+                    } else {
+                        st.open_path(dropped, true, None);
+                    }
                 }
             }
             unsafe {
@@ -640,6 +669,13 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            if st.ui.vault.ink.drawing {
+                st.ui.vault.ink.end_stroke();
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                st.request_redraw();
+            }
             if st.dragging_sel || st.ui.dragging_scroll || st.dragging_splitter {
                 st.dragging_sel = false;
                 st.ui.dragging_scroll = false;
@@ -943,6 +979,14 @@ impl WindowState {
     }
 
     fn on_mouse_move(&mut self, x: f32, y: f32) {
+        if self.ui.vault.ink.drawing {
+            let m = self.painter.last_metrics;
+            let nx = x - (m.vault_w + 20.0);
+            let ny = y - (m.editor_top + 62.0);
+            self.ui.vault.ink.push_point(nx, ny);
+            self.request_redraw();
+            return;
+        }
         if self.dragging_splitter {
             let hx = self.painter.last_metrics.history_x.max(200.0);
             self.ui.split_ratio = (x / hx).clamp(0.25, 0.75);
@@ -976,17 +1020,23 @@ impl WindowState {
 
         let hit = self.painter.hit_test_chrome(x, y, self.ui.width, self.ui.height, &self.tabs, &self.ui);
         let prev = (
-            self.ui.hover_tab,
-            self.ui.hover_tab_close,
-            self.ui.hover_new_tab,
-            self.ui.hover_new_ghost,
-            self.ui.hover_tab_nav,
-            self.ui.hover_caption,
-            self.ui.hover_scroll,
-            self.ui.hover_status,
-            self.ui.history_hover,
-            self.ui.vault.hover_card,
-            self.ui.vault.graph_hover,
+            (
+                self.ui.hover_tab,
+                self.ui.hover_tab_close,
+                self.ui.hover_new_tab,
+                self.ui.hover_new_ghost,
+                self.ui.hover_tab_nav,
+                self.ui.hover_caption,
+                self.ui.hover_scroll,
+            ),
+            (
+                self.ui.hover_status,
+                self.ui.history_hover,
+                self.ui.vault.hover_card,
+                self.ui.vault.graph_hover,
+                self.ui.vault.hover_rail,
+                self.ui.vault.mindmap_hover,
+            ),
         );
         self.ui.hover_tab = None;
         self.ui.hover_tab_close = None;
@@ -999,6 +1049,8 @@ impl WindowState {
         self.ui.history_hover = None;
         self.ui.vault.hover_card = None;
         self.ui.vault.graph_hover = None;
+        self.ui.vault.hover_rail = None;
+        self.ui.vault.mindmap_hover = None;
 
         let cursor_id = match hit {
             HitRegion::Tab(i) => { self.ui.hover_tab = Some(i); IDC_ARROW }
@@ -1028,7 +1080,15 @@ impl WindowState {
                 self.ui.vault.graph_hover = Some(i);
                 IDC_ARROW
             }
-            HitRegion::VaultSearchBox => IDC_IBEAM,
+            HitRegion::VaultViewTab(v) => {
+                self.ui.vault.hover_rail = Some(v);
+                IDC_ARROW
+            }
+            HitRegion::VaultMindMapNode(i) => {
+                self.ui.vault.mindmap_hover = Some(i);
+                IDC_ARROW
+            }
+            HitRegion::VaultSearchBox | HitRegion::VaultTaskInput => IDC_IBEAM,
             HitRegion::EditorPane(_) | HitRegion::FindQueryInput | HitRegion::FindReplaceInput => IDC_IBEAM,
             HitRegion::Gutter(_) | HitRegion::GutterFold(_, _) => IDC_ARROW,
             _ => IDC_ARROW,
@@ -1039,17 +1099,23 @@ impl WindowState {
             }
         }
         let next = (
-            self.ui.hover_tab,
-            self.ui.hover_tab_close,
-            self.ui.hover_new_tab,
-            self.ui.hover_new_ghost,
-            self.ui.hover_tab_nav,
-            self.ui.hover_caption,
-            self.ui.hover_scroll,
-            self.ui.hover_status,
-            self.ui.history_hover,
-            self.ui.vault.hover_card,
-            self.ui.vault.graph_hover,
+            (
+                self.ui.hover_tab,
+                self.ui.hover_tab_close,
+                self.ui.hover_new_tab,
+                self.ui.hover_new_ghost,
+                self.ui.hover_tab_nav,
+                self.ui.hover_caption,
+                self.ui.hover_scroll,
+            ),
+            (
+                self.ui.hover_status,
+                self.ui.history_hover,
+                self.ui.vault.hover_card,
+                self.ui.vault.graph_hover,
+                self.ui.vault.hover_rail,
+                self.ui.vault.mindmap_hover,
+            ),
         );
         if prev != next {
             self.request_redraw();
@@ -1212,9 +1278,10 @@ impl WindowState {
             HitRegion::EditorPane(pane) | HitRegion::Gutter(pane) => {
                 self.ui.focused_pane = pane;
                 self.ui.vault.search_focused = false;
+                self.ui.vault.task_input_focused = false;
                 self.ui.vault.related_open = false;
                 self.ui.popup.kind = EditorPopupKind::None;
-                if matches!(self.ui.overlay, OverlayKind::Palette | OverlayKind::GoToLine | OverlayKind::Shortcuts | OverlayKind::TabSwitcher | OverlayKind::QuickCapture) {
+                if matches!(self.ui.overlay, OverlayKind::Palette | OverlayKind::GoToLine | OverlayKind::Shortcuts | OverlayKind::TabSwitcher | OverlayKind::QuickCapture | OverlayKind::LockNote | OverlayKind::UnlockNote) {
                     self.ui.overlay = OverlayKind::None;
                 }
                 let now = Instant::now();
@@ -1284,7 +1351,7 @@ impl WindowState {
                 self.request_redraw();
             }
             other => {
-                self.handle_vault_click(other);
+                self.handle_vault_click(other, x, y);
             }
         }
     }
@@ -1322,8 +1389,9 @@ impl WindowState {
                 self.request_redraw();
                 return true;
             }
-            if self.ui.vault.search_focused {
+            if self.ui.vault.search_focused || self.ui.vault.task_input_focused {
                 self.ui.vault.search_focused = false;
+                self.ui.vault.task_input_focused = false;
                 self.request_redraw();
                 return true;
             }
@@ -1387,6 +1455,7 @@ impl WindowState {
         if ctrl && !alt {
             match vk.0 {
                 0x42 /* B */ => { self.toggle_vault(); return true; }
+                0x46 /* F */ if shift => { self.run_command("ai_format"); return true; }
                 0x4E /* N */ => { self.new_tab(shift); return true; }
                 0x4F /* O */ => { self.dialog_open(); return true; }
                 0x53 /* S */ => {
@@ -1538,9 +1607,13 @@ impl WindowState {
                     _ => return false,
                 }
             }
-            OverlayKind::QuickCapture => match vk {
+            OverlayKind::QuickCapture | OverlayKind::LockNote | OverlayKind::UnlockNote => match vk {
                 VK_RETURN => {
-                    self.submit_quick_capture();
+                    match self.ui.overlay {
+                        OverlayKind::LockNote => self.submit_lock_note(),
+                        OverlayKind::UnlockNote => self.submit_unlock_note(),
+                        _ => self.submit_quick_capture(),
+                    }
                     return true;
                 }
                 VK_BACK => {
@@ -1552,6 +1625,21 @@ impl WindowState {
             },
             OverlayKind::Shortcuts => return true,
             OverlayKind::None => {}
+        }
+
+        if self.ui.vault.task_input_focused {
+            match vk {
+                VK_BACK => {
+                    self.ui.vault.task_input.pop();
+                    self.request_redraw();
+                    return true;
+                }
+                VK_RETURN => {
+                    self.submit_inline_task();
+                    return true;
+                }
+                _ => {}
+            }
         }
 
         if self.ui.vault.search_focused {
@@ -1651,12 +1739,17 @@ impl WindowState {
                 self.ui.palette_selected = 0;
                 self.request_redraw();
             }
-            OverlayKind::QuickCapture => {
+            OverlayKind::QuickCapture | OverlayKind::LockNote | OverlayKind::UnlockNote => {
                 self.ui.overlay_input.push(ch);
                 self.request_redraw();
             }
             OverlayKind::Shortcuts => {}
             OverlayKind::None => {
+                if self.ui.vault.task_input_focused {
+                    self.ui.vault.task_input.push(ch);
+                    self.request_redraw();
+                    return;
+                }
                 if self.ui.vault.search_focused {
                     self.ui.vault.search_query.push(ch);
                     self.ui.vault.drawer_scroll = 0.0;
@@ -2869,6 +2962,7 @@ impl WindowState {
             "eol" => self.toggle_line_ending(),
             "theme_graphite" => self.set_theme(ThemeKind::Graphite),
             "theme_paper" => self.set_theme(ThemeKind::Paper),
+            "theme_sepia" => self.set_theme(ThemeKind::Sepia),
             "theme_oled" => self.set_theme(ThemeKind::Oled),
             "theme_cycle" => self.set_theme(self.theme_kind.next()),
             "readonly" => {
@@ -2895,6 +2989,14 @@ impl WindowState {
             "vault_boards" => self.open_vault_view(VaultView::Boards),
             "vault_calendar" => self.open_vault_view(VaultView::Calendar),
             "vault_graph" => self.open_vault_view(VaultView::Graph),
+            "vault_mindmap" => self.open_vault_view(VaultView::MindMap),
+            "vault_sketch" => self.open_vault_view(VaultView::Sketch),
+            "vault_media" => self.open_vault_view(VaultView::Media),
+            "vault_locked" => self.open_vault_view(VaultView::Locked),
+            "ai_format" => self.format_active_note(),
+            "export_png" => self.export_active_note_png(),
+            "lock_note" => self.open_lock_modal(),
+            "voice_toggle" => self.toggle_voice_memo(),
             _ => {}
         }
     }
@@ -3570,6 +3672,7 @@ impl WindowState {
                 .collect();
         }
         self.ui.vault.tags = self.vault.list_all_tags();
+        self.ui.vault.locked_notes = self.vault.list_locked_notes();
         self.ui.vault.tasks = self.vault.list_tasks(true, 200);
         self.ui.vault.boards = self.vault.list_boards();
         let (days, mnotes) = self
@@ -3578,13 +3681,30 @@ impl WindowState {
         self.ui.vault.cal_days = days;
         self.ui.vault.cal_notes = mnotes;
         self.ui.vault.graph = self.vault.build_graph_data(120);
+        self.ui.vault.media = scan_vault_media(&self.vault.vault_root);
         self.ui.popup.links = self.vault.list_note_titles();
         self.refresh_related_notes();
         Ok(())
     }
 
     fn refresh_related_notes(&mut self) {
-        if !self.vault.vault_root.exists() || self.tabs.is_empty() {
+        if self.tabs.is_empty() {
+            self.ui.vault.related.clear();
+            self.ui.vault.active_note_meta = None;
+            return;
+        }
+        let tab = self.active_tab();
+        if tab.is_markdown && !tab.ephemeral {
+            let full_len = tab.engine.len_bytes().min(64 * 1024);
+            let txt = tab.engine.slice_to_string(0, full_len);
+            let parsed = parse_note_metadata(&txt, &tab.title);
+            self.ui.vault.mindmap = parse_outline_tree(&txt, &tab.title);
+            self.ui.vault.active_note_meta = Some(parsed);
+        } else {
+            self.ui.vault.active_note_meta = None;
+            self.ui.vault.mindmap = Default::default();
+        }
+        if !self.vault.vault_root.exists() {
             self.ui.vault.related.clear();
             return;
         }
@@ -3683,21 +3803,147 @@ impl WindowState {
         }
     }
 
-    fn handle_vault_click(&mut self, hit: HitRegion) {
+    fn handle_vault_click(&mut self, hit: HitRegion, click_x: f32, click_y: f32) {
         match hit {
+            HitRegion::TitleCommandPill => self.open_overlay(OverlayKind::Palette),
+            HitRegion::TitleCaptureBtn => self.open_quick_capture_from_hotkey(),
+            HitRegion::TitleThemeBtn => self.set_theme(self.theme_kind.next()),
             HitRegion::VaultNewNote => self.create_new_vault_note(),
             HitRegion::VaultViewTab(v) => {
                 self.ui.vault.view = v;
                 self.ui.vault.workspace_scroll = 0.0;
                 self.ui.vault.search_focused = false;
+                self.ui.vault.task_input_focused = false;
                 let _ = self.refresh_vault(true);
                 self.painter.invalidate_cache();
                 self.request_redraw();
             }
             HitRegion::VaultSearchBox => {
                 self.ui.vault.search_focused = true;
+                self.ui.vault.task_input_focused = false;
                 self.request_redraw();
             }
+            HitRegion::VaultTaskInput => {
+                self.ui.vault.task_input_focused = true;
+                self.ui.vault.search_focused = false;
+                self.request_redraw();
+            }
+            HitRegion::VaultBoardAdd(ci) => {
+                let bname = self.ui.vault.boards.get(ci).map(|c| c.name.clone()).unwrap_or_else(|| "Inbox".to_owned());
+                if let Ok(p) = self.vault.create_note("", "", Some(&bname), CardColor::None, &[]) {
+                    let _ = self.refresh_vault(true);
+                    self.open_vault_note(&p);
+                    self.show_toast(format!("New card in {bname}"));
+                }
+            }
+            HitRegion::VaultCalNewEntry => {
+                let (y, m, d) = (self.ui.vault.cal_year, self.ui.vault.cal_month, self.ui.vault.cal_selected_day.unwrap_or_else(|| local_now_parts().2));
+                let daily_dir = self.vault.vault_root.join("Daily");
+                let _ = std::fs::create_dir_all(&daily_dir);
+                let path = daily_dir.join(format!("{y:04}-{m:02}-{d:02}.md"));
+                if !path.exists() {
+                    let content = format!("---\ncreated: {y:04}-{m:02}-{d:02}\nboard: Inbox\ntags: [daily]\n---\n\n# Daily {y:04}-{m:02}-{d:02}\n\n");
+                    let _ = std::fs::write(&path, content);
+                }
+                let _ = self.refresh_vault(true);
+                self.open_vault_note(&path);
+            }
+            HitRegion::VaultMindMapNode(idx) => {
+                if let Some(node) = self.ui.vault.mindmap.nodes.get(idx) {
+                    let line1 = node.line_num + 1;
+                    self.ui.vault.view = VaultView::Notes;
+                    self.goto_line(line1, 1);
+                    self.painter.invalidate_cache();
+                    self.request_redraw();
+                }
+            }
+            HitRegion::VaultInkCanvas => {
+                let m = self.painter.last_metrics;
+                unsafe { SetCapture(self.hwnd); }
+                self.ui.vault.ink.begin_stroke(click_x - (m.vault_w + 20.0), click_y - (m.editor_top + 62.0));
+                self.request_redraw();
+            }
+            HitRegion::VaultInkTool(t) => {
+                self.ui.vault.ink.tool = match t { 1 => InkTool::Highlighter, 2 => InkTool::Eraser, _ => InkTool::Pen };
+                self.request_redraw();
+            }
+            HitRegion::VaultInkColor(ci) => {
+                if let Some(&rgb) = INK_PALETTE.get(ci) {
+                    self.ui.vault.ink.color_rgb = rgb;
+                    if self.ui.vault.ink.tool == InkTool::Eraser {
+                        self.ui.vault.ink.tool = InkTool::Pen;
+                    }
+                    self.request_redraw();
+                }
+            }
+            HitRegion::VaultInkPaper => {
+                self.ui.vault.ink.paper = match self.ui.vault.ink.paper {
+                    PaperStyle::DotGrid => PaperStyle::Ruled,
+                    PaperStyle::Ruled => PaperStyle::Blank,
+                    PaperStyle::Blank => PaperStyle::DotGrid,
+                };
+                self.request_redraw();
+            }
+            HitRegion::VaultInkUndo => { self.ui.vault.ink.undo(); self.request_redraw(); }
+            HitRegion::VaultInkClear => { self.ui.vault.ink.clear(); self.request_redraw(); }
+            HitRegion::VaultInkEmbed => {
+                if !self.ui.vault.ink.strokes.is_empty() {
+                    if let Ok((_p, rel)) = self.ui.vault.ink.save_to_vault_assets(&self.vault.vault_root) {
+                        self.ui.vault.ink.clear();
+                        self.ui.vault.view = VaultView::Notes;
+                        self.insert_user_text(&format!("\n![sketch]({rel})\n"));
+                        let _ = self.refresh_vault(true);
+                        self.show_toast("Sketch embedded");
+                    }
+                }
+            }
+            HitRegion::VaultMediaItem(idx) => {
+                if let Some(item) = self.ui.vault.media.get(idx).cloned() {
+                    match item.kind {
+                        MediaKind::Audio => {
+                            if self.voice.playing_file.as_deref() == Some(item.abs_path.as_path()) {
+                                self.voice.stop_playback();
+                                self.show_toast("Playback stopped");
+                            } else {
+                                let _ = self.voice.play_file(&item.abs_path);
+                                self.show_toast("Playing voice memo");
+                            }
+                        }
+                        _ => {
+                            self.ui.vault.view = VaultView::Notes;
+                            self.insert_user_text(&format!("\n![{}]({})\n", item.name, item.rel_path));
+                            self.show_toast("Embedded in note");
+                        }
+                    }
+                }
+            }
+            HitRegion::VaultLockedCard(idx) => {
+                if let Some(n) = self.ui.vault.locked_notes.get(idx).cloned() {
+                    self.ui.vault.pending_unlock_path = Some(n.abs_path);
+                    self.ui.overlay = OverlayKind::UnlockNote;
+                    self.ui.overlay_input.clear();
+                    self.request_redraw();
+                }
+            }
+            HitRegion::VaultVoiceToggle | HitRegion::PropVoiceBtn => self.toggle_voice_memo(),
+            HitRegion::PropBoardCycle => {
+                let cur = self.ui.vault.active_note_meta.as_ref().and_then(|m| m.board.as_deref()).unwrap_or("Inbox");
+                let next = match cur { "Inbox" => "Active", "Active" => "Done", _ => "Inbox" };
+                self.set_active_note_frontmatter("board", Some(next));
+            }
+            HitRegion::PropColorDot(i) => {
+                let col = match i { 1 => Some("sky"), 2 => Some("amber"), 3 => Some("rose"), 4 => Some("mint"), 5 => Some("violet"), _ => None };
+                self.set_active_note_frontmatter("color", col);
+            }
+            HitRegion::PropPinToggle => {
+                let pinned = self.ui.vault.active_note_meta.as_ref().map(|m| m.pinned).unwrap_or(false);
+                self.set_active_note_frontmatter("pinned", if pinned { None } else { Some("true") });
+            }
+            HitRegion::PropLockToggle => self.open_lock_modal(),
+            HitRegion::PropFormatBtn => self.format_active_note(),
+            HitRegion::PropMindMapBtn => self.open_vault_view(VaultView::MindMap),
+            HitRegion::PropExportBtn => self.export_active_note_png(),
+            HitRegion::PropRawToggle => self.run_command("clean_md"),
             HitRegion::VaultSearchClear => {
                 self.ui.vault.search_query.clear();
                 let _ = self.refresh_vault(false);
@@ -3851,7 +4097,11 @@ impl WindowState {
                 self.ui.vault.quick_capture_todo = !self.ui.vault.quick_capture_todo;
                 self.request_redraw();
             }
-            HitRegion::QuickCaptureSubmit => self.submit_quick_capture(),
+            HitRegion::QuickCaptureSubmit => match self.ui.overlay {
+                OverlayKind::LockNote => self.submit_lock_note(),
+                OverlayKind::UnlockNote => self.submit_unlock_note(),
+                _ => self.submit_quick_capture(),
+            },
             HitRegion::RelatedPopoverItem(idx) => {
                 if let Some(hit) = self.ui.vault.related.get(idx).cloned() {
                     self.open_vault_note(&hit.note.abs_path);
@@ -4072,6 +4322,181 @@ impl WindowState {
         self.ensure_caret_visible();
         self.arm_wal_timer();
         self.sync_window_title();
+        self.request_redraw();
+    }
+
+    fn submit_inline_task(&mut self) {
+        let txt = self.ui.vault.task_input.trim().to_owned();
+        if txt.is_empty() {
+            return;
+        }
+        let payload = if txt.starts_with("- [") || txt.to_ascii_lowercase().starts_with("todo:") {
+            txt
+        } else {
+            format!("todo: {txt}")
+        };
+        if self.vault.quick_capture(&payload).is_ok() {
+            self.ui.vault.task_input.clear();
+            let _ = self.refresh_vault(true);
+            self.show_toast("Task added to Daily");
+        }
+        self.request_redraw();
+    }
+
+    fn set_active_note_frontmatter(&mut self, key: &str, value: Option<&str>) {
+        let idx = self.editing_tab_idx();
+        let len = self.tabs[idx].engine.len_bytes();
+        let raw = self.tabs[idx].engine.slice_to_string(0, len);
+        let updated = set_frontmatter_field(&raw, key, value);
+        if updated != raw {
+            let tab = &mut self.tabs[idx];
+            tab.engine = TextEngine::from_text(&updated);
+            tab.cursor = tab.cursor.min(tab.engine.len_bytes());
+            tab.anchor = tab.cursor;
+            tab.revision += 1;
+            let snap = tab.engine.clone();
+            tab.history.record(snap, tab.cursor, tab.anchor, "Update Properties", CoalesceKind::None);
+            if let Some(p) = tab.path.clone() {
+                if p.starts_with(&self.vault.vault_root) {
+                    let _ = self.save_tab_to_path(idx, &p);
+                }
+            }
+            self.painter.invalidate_cache();
+            self.refresh_related_notes();
+            if self.ui.vault.open {
+                let _ = self.refresh_vault(false);
+            }
+            self.request_redraw();
+        }
+    }
+
+    fn format_active_note(&mut self) {
+        let idx = self.editing_tab_idx();
+        if !self.tabs[idx].is_markdown || self.tabs[idx].read_only {
+            return;
+        }
+        let len = self.tabs[idx].engine.len_bytes();
+        let raw = self.tabs[idx].engine.slice_to_string(0, len);
+        let formatted = smart_format_note(&raw);
+        if formatted != raw {
+            let tab = &mut self.tabs[idx];
+            tab.engine = TextEngine::from_text(&formatted);
+            tab.cursor = tab.cursor.min(tab.engine.len_bytes());
+            tab.anchor = tab.cursor;
+            tab.revision += 1;
+            let snap = tab.engine.clone();
+            tab.history.record(snap, tab.cursor, tab.anchor, "Smart Format", CoalesceKind::None);
+            self.painter.invalidate_cache();
+            self.refresh_related_notes();
+            self.show_toast("Formatted Markdown");
+        } else {
+            self.show_toast("Already clean");
+        }
+    }
+
+    fn export_active_note_png(&mut self) {
+        let tab = self.active_tab();
+        let len = tab.engine.len_bytes().min(128 * 1024);
+        let md = tab.engine.slice_to_string(0, len);
+        let stem = tab.title.trim_end_matches(".md").trim_end_matches(".txt");
+        let exports_dir = self.vault.vault_root.join("exports");
+        let out_path = exports_dir.join(format!("{stem}.png"));
+        match export_note_to_png_card(&self.painter.d2d_factory, &self.painter.dwrite, &md, stem, self.theme_kind, &out_path) {
+            Ok(p) => self.show_toast(format!("Exported {}", p.file_name().and_then(|s| s.to_str()).unwrap_or("card.png"))),
+            Err(e) => self.show_toast(format!("Export failed: {e}")),
+        }
+    }
+
+    fn open_lock_modal(&mut self) {
+        let idx = self.editing_tab_idx();
+        let len = self.tabs[idx].engine.len_bytes().min(2048);
+        let head = self.tabs[idx].engine.slice_to_string(0, len);
+        let is_enc = head.contains("SLATE-ENC-V1:");
+        self.ui.vault.pending_unlock_path = self.tabs[idx].path.clone();
+        self.ui.overlay = if is_enc { OverlayKind::UnlockNote } else { OverlayKind::LockNote };
+        self.ui.overlay_input.clear();
+        self.request_redraw();
+    }
+
+    fn submit_lock_note(&mut self) {
+        let pw = self.ui.overlay_input.clone();
+        self.ui.overlay = OverlayKind::None;
+        self.ui.overlay_input.clear();
+        if pw.is_empty() {
+            return;
+        }
+        let idx = self.editing_tab_idx();
+        let len = self.tabs[idx].engine.len_bytes();
+        let plain = self.tabs[idx].engine.slice_to_string(0, len);
+        let title = self.tabs[idx].title.clone();
+        match encrypt_note_markdown(&title, &plain, &pw) {
+            Ok(env) => {
+                let tab = &mut self.tabs[idx];
+                tab.engine = TextEngine::from_text(&env);
+                tab.cursor = 0;
+                tab.anchor = 0;
+                tab.revision += 1;
+                if let Some(p) = tab.path.clone() {
+                    let _ = self.save_tab_to_path(idx, &p);
+                }
+                let _ = self.refresh_vault(false);
+                self.painter.invalidate_cache();
+                self.show_toast("Note encrypted (AES-256-GCM)");
+            }
+            Err(e) => self.show_toast(e),
+        }
+    }
+
+    fn submit_unlock_note(&mut self) {
+        let pw = self.ui.overlay_input.clone();
+        self.ui.overlay = OverlayKind::None;
+        self.ui.overlay_input.clear();
+        let Some(path) = self.ui.vault.pending_unlock_path.take() else {
+            return;
+        };
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            self.show_toast("Could not read locked note");
+            return;
+        };
+        match decrypt_note_markdown(&raw, &pw) {
+            Ok(plain) => {
+                let eng = TextEngine::from_text(&plain);
+                if save_atomic(&path, &eng, false).is_ok() {
+                    self.open_vault_note(&path);
+                    self.sync_open_tab_from_disk(&path);
+                    let _ = self.refresh_vault(false);
+                    self.show_toast("Note unlocked");
+                }
+            }
+            Err(e) => self.show_toast(e),
+        }
+    }
+
+    fn toggle_voice_memo(&mut self) {
+        if self.voice.recording {
+            match self.voice.stop_and_save() {
+                Ok((_p, rel)) => {
+                    self.ui.vault.voice_recording = false;
+                    self.ui.vault.voice_secs = 0;
+                    self.insert_user_text(&format!("\n![voice]({rel})\n"));
+                    let _ = self.refresh_vault(true);
+                    self.show_toast("Voice memo saved");
+                }
+                Err(e) => {
+                    self.ui.vault.voice_recording = false;
+                    self.show_toast(e);
+                }
+            }
+        } else {
+            match self.voice.start_recording(&self.vault.vault_root) {
+                Ok(_) => {
+                    self.ui.vault.voice_recording = true;
+                    self.ui.vault.voice_secs = 0;
+                    self.show_toast("Recording voice memo…");
+                }
+                Err(e) => self.show_toast(e),
+            }
+        }
         self.request_redraw();
     }
 }

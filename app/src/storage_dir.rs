@@ -114,7 +114,7 @@ impl Default for AppSettings {
             word_wrap: true,
             line_numbers: true,
             markdown_tint: true,
-            clean_markdown: false,
+            clean_markdown: true,
             tab_size: 4,
             use_spaces: true,
             win_width: 1120,

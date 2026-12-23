@@ -4,9 +4,12 @@ use slate_core::{
     highlight_markdown_line, DisplayMap, HistoryTree, LineEnding, MatchRange, StyleSpan, TextEngine,
 };
 
+use crate::ink_store::InkCanvasState;
+use crate::media_store::MediaGalleryItem;
 use crate::vault_store::{
     BoardColumn, CalendarDayInfo, VaultGraph, VaultNoteSummary, VaultSearchHit, VaultTaskEntry,
 };
+use slate_core::MindMapLayout;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OverlayKind {
@@ -18,6 +21,8 @@ pub enum OverlayKind {
     Shortcuts,
     TabSwitcher,
     QuickCapture,
+    LockNote,
+    UnlockNote,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +32,10 @@ pub enum VaultView {
     Boards,
     Calendar,
     Graph,
+    MindMap,
+    Sketch,
+    Media,
+    Locked,
     Trash,
 }
 
@@ -75,11 +84,15 @@ pub struct VaultUiState {
     pub view: VaultView,
     pub search_query: String,
     pub search_focused: bool,
+    pub task_input: String,
+    pub task_input_focused: bool,
     pub tag_filter: Option<String>,
     pub drawer_scroll: f32,
     pub workspace_scroll: f32,
     pub hover_card: Option<usize>,
+    pub hover_rail: Option<VaultView>,
     pub notes: Vec<VaultNoteSummary>,
+    pub locked_notes: Vec<VaultNoteSummary>,
     pub tags: Vec<(String, usize)>,
     pub tasks: Vec<VaultTaskEntry>,
     pub boards: Vec<BoardColumn>,
@@ -92,9 +105,19 @@ pub struct VaultUiState {
     pub graph_hover: Option<usize>,
     pub graph_pan_x: f32,
     pub graph_pan_y: f32,
+    pub mindmap: MindMapLayout,
+    pub mindmap_hover: Option<usize>,
+    pub ink: InkCanvasState,
+    pub media: Vec<MediaGalleryItem>,
     pub quick_capture_todo: bool,
     pub related_open: bool,
     pub related: Vec<VaultSearchHit>,
+    pub pending_unlock_path: Option<PathBuf>,
+    pub pqc_mlkem: bool,
+    pub pqc_mldsa: bool,
+    pub voice_recording: bool,
+    pub voice_secs: u64,
+    pub active_note_meta: Option<slate_core::ParsedNote>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -123,13 +146,21 @@ pub struct PaletteItem {
 }
 
 pub const PALETTE_COMMANDS: &[PaletteItem] = &[
-    PaletteItem { id: "vault_toggle", label: "Toggle Vault Notes Drawer", shortcut: "Ctrl+B" },
+    PaletteItem { id: "vault_toggle", label: "Toggle Vault Studio Sidebar", shortcut: "Ctrl+B" },
     PaletteItem { id: "vault_new", label: "New Vault Note", shortcut: "Ctrl+Alt+N" },
     PaletteItem { id: "quick_capture", label: "Quick Capture to Daily", shortcut: "Ctrl+Alt+Space" },
-    PaletteItem { id: "vault_tasks", label: "Vault: Tasks View", shortcut: "" },
-    PaletteItem { id: "vault_boards", label: "Vault: Boards (Kanban)", shortcut: "" },
-    PaletteItem { id: "vault_calendar", label: "Vault: Calendar View", shortcut: "" },
-    PaletteItem { id: "vault_graph", label: "Vault: Knowledge Graph", shortcut: "" },
+    PaletteItem { id: "ai_format", label: "Smart Format Markdown", shortcut: "Ctrl+Shift+F" },
+    PaletteItem { id: "export_png", label: "Export Note as PNG Card", shortcut: "" },
+    PaletteItem { id: "lock_note", label: "Encrypt / Lock Active Note (AES-256-GCM)", shortcut: "" },
+    PaletteItem { id: "voice_toggle", label: "Start / Stop Voice Memo", shortcut: "" },
+    PaletteItem { id: "vault_tasks", label: "Studio: Tasks Checklist", shortcut: "" },
+    PaletteItem { id: "vault_boards", label: "Studio: Boards (Kanban)", shortcut: "" },
+    PaletteItem { id: "vault_calendar", label: "Studio: Calendar & Journal", shortcut: "" },
+    PaletteItem { id: "vault_graph", label: "Studio: Knowledge Graph", shortcut: "" },
+    PaletteItem { id: "vault_mindmap", label: "Studio: Mind Map from Outline", shortcut: "" },
+    PaletteItem { id: "vault_sketch", label: "Studio: Vector Ink Sketchpad", shortcut: "" },
+    PaletteItem { id: "vault_media", label: "Studio: Media & Sketches Gallery", shortcut: "" },
+    PaletteItem { id: "vault_locked", label: "Studio: Locked Notes Vault", shortcut: "" },
     PaletteItem { id: "new_tab", label: "New Tab", shortcut: "Ctrl+N" },
     PaletteItem { id: "new_ghost", label: "New Ephemeral Ghost Tab", shortcut: "Ctrl+Shift+N" },
     PaletteItem { id: "keep_ghost", label: "Save / Keep Ephemeral Tab", shortcut: "Ctrl+S" },
@@ -158,6 +189,7 @@ pub const PALETTE_COMMANDS: &[PaletteItem] = &[
     PaletteItem { id: "eol", label: "Switch LF / CRLF", shortcut: "" },
     PaletteItem { id: "theme_graphite", label: "Theme: Graphite", shortcut: "" },
     PaletteItem { id: "theme_paper", label: "Theme: Paper", shortcut: "" },
+    PaletteItem { id: "theme_sepia", label: "Theme: Sepia", shortcut: "" },
     PaletteItem { id: "theme_oled", label: "Theme: OLED", shortcut: "" },
     PaletteItem { id: "theme_cycle", label: "Next Theme", shortcut: "Ctrl+Shift+T" },
     PaletteItem { id: "readonly", label: "Toggle Read-Only", shortcut: "" },
@@ -391,6 +423,9 @@ pub enum HitRegion {
     DragBar,
     Caption(CaptionBtn),
     VaultToggleBtn,
+    TitleCommandPill,
+    TitleCaptureBtn,
+    TitleThemeBtn,
     TabScrollLeft,
     TabScrollRight,
     Tab(usize),
@@ -426,17 +461,40 @@ pub enum HitRegion {
     VaultCardPin(usize),
     VaultCardColor(usize),
     VaultCardTrash(usize),
+    VaultTaskInput,
     VaultTaskToggle(usize),
     VaultTaskOpen(usize),
     VaultBoardCard(usize, usize),
     VaultBoardMove(usize, usize, i8),
+    VaultBoardAdd(usize),
     VaultCalPrev,
     VaultCalNext,
     VaultCalToday,
     VaultCalDay(u32),
     VaultCalNote(usize),
+    VaultCalNewEntry,
     VaultGraphNode(usize),
     VaultGraphBg,
+    VaultMindMapNode(usize),
+    VaultInkCanvas,
+    VaultInkTool(u8),
+    VaultInkColor(usize),
+    VaultInkPaper,
+    VaultInkUndo,
+    VaultInkClear,
+    VaultInkEmbed,
+    VaultMediaItem(usize),
+    VaultLockedCard(usize),
+    VaultVoiceToggle,
+    PropBoardCycle,
+    PropColorDot(usize),
+    PropPinToggle,
+    PropLockToggle,
+    PropFormatBtn,
+    PropMindMapBtn,
+    PropVoiceBtn,
+    PropExportBtn,
+    PropRawToggle,
     PopupRow(usize),
     QuickCaptureTodoToggle,
     QuickCaptureSubmit,
@@ -491,7 +549,11 @@ pub struct LayoutMetrics {
     pub new_ghost_x: f32,
     pub history_x: f32,
     pub history_w: f32,
+    #[allow(dead_code)]
+    pub rail_w: f32,
     pub vault_w: f32,
+    pub prop_bar_h: f32,
+    pub cmd_pill: [f32; 4],
     pub find_rect: [f32; 4],
 }
 
@@ -499,18 +561,18 @@ impl Default for LayoutMetrics {
     fn default() -> Self {
         Self {
             line_h: 21.0,
-            editor_top: 36.0,
+            editor_top: 40.0,
             editor_bottom: 700.0,
-            editor_h: 664.0,
+            editor_h: 660.0,
             visible_lines: 30,
             primary: PaneRect::default(),
             secondary: None,
             splitter_x: 0.0,
             scrollbar_x: 1000.0,
-            scroll_thumb_y: 36.0,
+            scroll_thumb_y: 40.0,
             scroll_thumb_h: 60.0,
             has_scrollbar: false,
-            tab_left_start: 40.0,
+            tab_left_start: 42.0,
             tab_overflow: false,
             tab_widths: [0.0; 64],
             tab_indices: [0; 64],
@@ -519,7 +581,10 @@ impl Default for LayoutMetrics {
             new_ghost_x: 230.0,
             history_x: 800.0,
             history_w: 0.0,
+            rail_w: 0.0,
             vault_w: 0.0,
+            prop_bar_h: 0.0,
+            cmd_pill: [0.0; 4],
             find_rect: [0.0; 4],
         }
     }

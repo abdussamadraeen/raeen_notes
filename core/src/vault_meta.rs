@@ -69,7 +69,13 @@ pub struct ParsedNote {
     pub board: Option<String>,
     pub due: Option<String>,
     pub trashed: bool,
+    pub encrypted: bool,
     pub created: Option<String>,
+    pub images: Vec<String>,
+    pub ink_refs: Vec<String>,
+    pub audio_refs: Vec<String>,
+    pub word_count: usize,
+    pub reading_mins: usize,
 }
 
 /// Parses clean YAML frontmatter, inline `#tags`, `[[WikiLinks]]`, `- [ ]` tasks,
@@ -110,6 +116,7 @@ pub fn parse_note_metadata(text: &str, fallback_title: &str) -> ParsedNote {
                         "title" if !val.is_empty() => explicit_title = Some(val.to_owned()),
                         "pinned" | "pin" => out.pinned = matches!(val.to_ascii_lowercase().as_str(), "true" | "yes" | "1"),
                         "trashed" | "trash" => out.trashed = matches!(val.to_ascii_lowercase().as_str(), "true" | "yes" | "1"),
+                        "encrypted" | "locked" => out.encrypted = matches!(val.to_ascii_lowercase().as_str(), "true" | "yes" | "1"),
                         "color" => out.color = CardColor::from_str(val),
                         "board" if !val.is_empty() => out.board = Some(val.to_owned()),
                         "due" if !val.is_empty() => out.due = Some(val.to_owned()),
@@ -202,7 +209,23 @@ pub fn parse_note_metadata(text: &str, fallback_title: &str) -> ParsedNote {
         extract_inline_tags(line, &mut tag_set);
         // Inline `[[WikiLinks]]`
         extract_wiki_links(line, &mut link_set);
+        // Inline media embeds `![alt](target)`
+        if let Some((_alt, target)) = parse_media_embed(trimmed) {
+            let low = target.to_ascii_lowercase();
+            if low.ends_with(".ink.json") {
+                out.ink_refs.push(target.to_owned());
+            } else if low.ends_with(".wav") || low.ends_with(".mp3") || low.ends_with(".m4a") {
+                out.audio_refs.push(target.to_owned());
+            } else {
+                out.images.push(target.to_owned());
+            }
+        }
+        out.word_count += trimmed.split_whitespace().count();
     }
+    if out.encrypted {
+        out.excerpt = "Encrypted note — unlock with passphrase".to_owned();
+    }
+    out.reading_mins = ((out.word_count + 199) / 200).max(if out.word_count > 0 { 1 } else { 0 });
 
     out.title = explicit_title
         .or(heading_title)
@@ -221,6 +244,36 @@ pub fn parse_note_metadata(text: &str, fallback_title: &str) -> ParsedNote {
     out.tags = tag_set.into_iter().collect();
     out.links = link_set.into_iter().collect();
     out
+}
+
+/// Returns `(alt, path)` if a trimmed Markdown line is a standalone `![alt](path)` embed.
+pub fn parse_media_embed(trimmed: &str) -> Option<(&str, &str)> {
+    let rest = trimmed.strip_prefix("![")?;
+    let mid = rest.find("](")?;
+    let alt = &rest[..mid];
+    let after = &rest[mid + 2..];
+    let end = after.find(')')?;
+    let target = after[..end].trim();
+    if target.is_empty() {
+        None
+    } else {
+        Some((alt, target))
+    }
+}
+
+/// Returns the first 0-based line index AFTER YAML frontmatter (or `0` if none).
+pub fn frontmatter_body_start_line(text: &str) -> usize {
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    let lines: Vec<&str> = text
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    if lines.first().map(|l| l.trim() == "---").unwrap_or(false) {
+        if let Some(end_rel) = lines.iter().skip(1).position(|l| l.trim() == "---") {
+            return end_rel + 2;
+        }
+    }
+    0
 }
 
 /// Inserts, updates, or removes a top-level YAML frontmatter key cleanly.

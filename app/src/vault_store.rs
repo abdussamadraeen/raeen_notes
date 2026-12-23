@@ -415,6 +415,7 @@ pub struct VaultNoteSummary {
     pub board: String,
     pub due: String,
     pub trashed: bool,
+    pub encrypted: bool,
     pub created: String,
     pub mtime_ms: i64,
     pub open_tasks: usize,
@@ -591,6 +592,7 @@ impl VaultStore {
                         board: parsed.board.unwrap_or_default(),
                         due: parsed.due.unwrap_or_default(),
                         trashed: is_trashed,
+                        encrypted: parsed.encrypted,
                         created: parsed.created.unwrap_or_default(),
                         mtime_ms,
                         open_tasks,
@@ -737,11 +739,13 @@ impl VaultStore {
                     ins_task.exec_reset()?;
                 }
 
-                ins_fts.bind_text(1, &rel_path)?;
-                ins_fts.bind_text(2, &parsed.title)?;
-                ins_fts.bind_text(3, &tags_csv)?;
-                ins_fts.bind_text(4, &parsed.body)?;
-                ins_fts.exec_reset()?;
+                if !parsed.encrypted {
+                    ins_fts.bind_text(1, &rel_path)?;
+                    ins_fts.bind_text(2, &parsed.title)?;
+                    ins_fts.bind_text(3, &tags_csv)?;
+                    ins_fts.bind_text(4, &parsed.body)?;
+                    ins_fts.exec_reset()?;
+                }
 
                 stats.updated += 1;
             }
@@ -775,7 +779,11 @@ impl VaultStore {
         let is_trashed = trashed || parsed.trashed;
         let tags_csv = parsed.tags.join(",");
         let links_csv = parsed.links.join(",");
-        let vec = embed_text_128(&parsed.title, &tags_csv, &parsed.body);
+        let vec = if parsed.encrypted {
+            [0i8; VEC_DIM]
+        } else {
+            embed_text_128(&parsed.title, &tags_csv, &parsed.body)
+        };
         let vec_bytes: Vec<u8> = vec.iter().map(|&x| x as u8).collect();
         let abs_str = path.to_string_lossy().into_owned();
         let due_str = parsed.due.clone().unwrap_or_default();
@@ -1378,6 +1386,13 @@ impl VaultStore {
             .collect()
     }
 
+    pub fn list_locked_notes(&self) -> Vec<VaultNoteSummary> {
+        self.list_notes(false, None, 500)
+            .into_iter()
+            .filter(|n| n.encrypted)
+            .collect()
+    }
+
     pub fn resolve_wikilink(&self, target: &str) -> Option<PathBuf> {
         let norm = target.trim().trim_matches(|c| c == '[' || c == ']').to_lowercase();
         if norm.is_empty() {
@@ -1596,11 +1611,13 @@ fn unique_dest_path(mut dst: PathBuf, label: &str) -> PathBuf {
 fn read_summary_row(stmt: &Stmt<'_>) -> VaultNoteSummary {
     let tags_csv = stmt.col_str(4);
     let links_csv = stmt.col_str(5);
+    let excerpt = stmt.col_str(3);
+    let encrypted = excerpt.starts_with("Encrypted note");
     VaultNoteSummary {
         rel_path: stmt.col_str(0),
         abs_path: PathBuf::from(stmt.col_str(1)),
         title: stmt.col_str(2),
-        excerpt: stmt.col_str(3),
+        excerpt,
         tags: split_csv(&tags_csv),
         links: split_csv(&links_csv),
         pinned: stmt.col_i64(6) != 0,
@@ -1608,6 +1625,7 @@ fn read_summary_row(stmt: &Stmt<'_>) -> VaultNoteSummary {
         board: stmt.col_str(8),
         due: stmt.col_str(9),
         trashed: stmt.col_i64(10) != 0,
+        encrypted,
         created: stmt.col_str(11),
         mtime_ms: stmt.col_i64(12),
         open_tasks: stmt.col_i64(13).max(0) as usize,

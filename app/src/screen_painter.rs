@@ -1,7 +1,10 @@
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 
-use slate_core::{diff_engines, detect_fold_region, DiffKind, SpanKind};
+use slate_core::{
+    detect_fold_region, diff_engines, frontmatter_body_start_line, parse_media_embed, DiffKind,
+    SpanKind,
+};
 use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -11,10 +14,11 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1,
     ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_ALIASED,
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
-    D2D1_BITMAP_PROPERTIES1, D2D1_DASH_STYLE_DASH, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
+    D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_DASH, D2D1_DASH_STYLE_SOLID,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::Direct3D::{
@@ -52,16 +56,18 @@ use crate::editor_state::{
     filter_palette, format_bytes, is_line_in_fence, md_spans_for_line, CaptionBtn, HitRegion,
     LayoutMetrics, OverlayKind, PaneRect, SplitMode, StatusAction, TabDoc, UiSnapshot, VaultView,
 };
-use crate::theme::{get_theme, Theme, ThemeKind};
-use crate::vault_painter::{VAULT_DRAWER_W, VAULT_TOGGLE_W};
+use crate::icons::{draw_icon, IconKind};
+use crate::studio_views::PROP_BAR_H;
+use crate::theme::{get_theme, hex, Theme, ThemeKind};
+use crate::vault_painter::{vault_total_w, VAULT_TOGGLE_W};
 
 pub const MAX_RENDER_LINE_BYTES: usize = 32 * 1024;
 const CAPTION_BTN_W: f32 = 46.0;
-const NEW_TAB_W: f32 = 30.0;
-const NEW_GHOST_W: f32 = 30.0;
+const NEW_TAB_W: f32 = 28.0;
+const NEW_GHOST_W: f32 = 28.0;
 const NAV_ARROW_W: f32 = 22.0;
-const TITLEBAR_H: f32 = 36.0;
-const STATUSBAR_H: f32 = 24.0;
+const TITLEBAR_H: f32 = 40.0;
+const STATUSBAR_H: f32 = 26.0;
 const HISTORY_W: f32 = 264.0;
 
 #[inline]
@@ -79,6 +85,96 @@ struct LayoutKey {
     theme_id: u8,
     md_tint: bool,
     hide_markers: bool,
+    editorial_kind: u8,
+    hide_u16: u32,
+    task_done: u8,
+}
+
+#[derive(Clone, Copy, Default)]
+struct EditorialLineInfo {
+    x_shift: f32,
+    marker_x: f32,
+    hide_u16: u32,
+    task_done: Option<bool>,
+    is_bullet: bool,
+    quote_kind: u8, // 0 = none, 1 = quote, 2 = note/tip callout, 3 = warn/caution callout
+}
+
+fn editorial_line_info(raw: &str, editorial: bool, in_fence: bool, is_caret_line: bool) -> EditorialLineInfo {
+    if !editorial || in_fence || is_caret_line {
+        return EditorialLineInfo::default();
+    }
+    let leading = raw.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+    let after = &raw[leading..];
+    let extra_indent = (leading / 2).min(4) as f32 * 14.0;
+    let lead_u16 = raw[..leading].encode_utf16().count() as u32;
+
+    if let Some(rest) = after
+        .strip_prefix("- [ ] ")
+        .or_else(|| after.strip_prefix("* [ ] "))
+    {
+        let prefix_len = after.len() - rest.len();
+        return EditorialLineInfo {
+            x_shift: extra_indent + 26.0,
+            marker_x: extra_indent,
+            hide_u16: lead_u16 + after[..prefix_len].encode_utf16().count() as u32,
+            task_done: Some(false),
+            ..Default::default()
+        };
+    }
+    if let Some(rest) = after
+        .strip_prefix("- [x] ")
+        .or_else(|| after.strip_prefix("- [X] "))
+        .or_else(|| after.strip_prefix("* [x] "))
+        .or_else(|| after.strip_prefix("* [X] "))
+    {
+        let prefix_len = after.len() - rest.len();
+        return EditorialLineInfo {
+            x_shift: extra_indent + 26.0,
+            marker_x: extra_indent,
+            hide_u16: lead_u16 + after[..prefix_len].encode_utf16().count() as u32,
+            task_done: Some(true),
+            ..Default::default()
+        };
+    }
+    if let Some(rest) = after.strip_prefix("- ").or_else(|| after.strip_prefix("* ")) {
+        let prefix_len = after.len() - rest.len();
+        return EditorialLineInfo {
+            x_shift: extra_indent + 18.0,
+            marker_x: extra_indent,
+            hide_u16: lead_u16 + after[..prefix_len].encode_utf16().count() as u32,
+            is_bullet: true,
+            ..Default::default()
+        };
+    }
+    if let Some(after_q) = after.strip_prefix("> ") {
+        for (tag, qk) in [
+            ("[!WARNING] ", 3u8),
+            ("[!CAUTION] ", 3u8),
+            ("[!NOTE] ", 2u8),
+            ("[!TIP] ", 2u8),
+        ] {
+            if let Some(rest) = after_q.strip_prefix(tag) {
+                let prefix_len = after.len() - rest.len();
+                return EditorialLineInfo {
+                    x_shift: 28.0,
+                    marker_x: 0.0,
+                    hide_u16: lead_u16 + after[..prefix_len].encode_utf16().count() as u32,
+                    quote_kind: qk,
+                    ..Default::default()
+                };
+            }
+        }
+        let prefix_len = after.len() - after_q.len();
+        return EditorialLineInfo {
+            x_shift: 16.0,
+            marker_x: 0.0,
+            hide_u16: lead_u16 + after[..prefix_len].encode_utf16().count() as u32,
+            quote_kind: 1,
+            ..Default::default()
+        };
+    }
+    EditorialLineInfo::default()
 }
 
 struct GpuPipeline {
@@ -92,11 +188,12 @@ struct GpuPipeline {
     target_bmp: Option<ID2D1Bitmap1>,
     brush: ID2D1SolidColorBrush,
     dashed_stroke: Option<ID2D1StrokeStyle>,
+    round_stroke: Option<ID2D1StrokeStyle>,
 }
 
 pub struct ScreenPainter {
-    d2d_factory: ID2D1Factory1,
-    dwrite: IDWriteFactory,
+    pub(crate) d2d_factory: ID2D1Factory1,
+    pub(crate) dwrite: IDWriteFactory,
     gpu: Option<GpuPipeline>,
     hwnd: HWND,
     dpi: f32,
@@ -109,6 +206,14 @@ pub struct ScreenPainter {
     ui_fmt: Option<IDWriteTextFormat>,
     pub(crate) ui_bold_fmt: Option<IDWriteTextFormat>,
     pub(crate) ui_small_fmt: Option<IDWriteTextFormat>,
+    pub(crate) ui_title_fmt: Option<IDWriteTextFormat>,
+    pub(crate) ui_h2_fmt: Option<IDWriteTextFormat>,
+    pub(crate) ui_card_title_fmt: Option<IDWriteTextFormat>,
+    pub(crate) ui_micro_fmt: Option<IDWriteTextFormat>,
+    md_prose_fmt: Option<IDWriteTextFormat>,
+    md_h1_fmt: Option<IDWriteTextFormat>,
+    md_h2_fmt: Option<IDWriteTextFormat>,
+    md_h3_fmt: Option<IDWriteTextFormat>,
     layout_cache: HashMap<LayoutKey, (IDWriteTextLayout, Vec<u16>, bool)>,
     pub last_metrics: LayoutMetrics,
     pub is_maximized: bool,
@@ -152,6 +257,14 @@ impl ScreenPainter {
             ui_fmt: None,
             ui_bold_fmt: None,
             ui_small_fmt: None,
+            ui_title_fmt: None,
+            ui_h2_fmt: None,
+            ui_card_title_fmt: None,
+            ui_micro_fmt: None,
+            md_prose_fmt: None,
+            md_h1_fmt: None,
+            md_h2_fmt: None,
+            md_h3_fmt: None,
             layout_cache: HashMap::new(),
             last_metrics: LayoutMetrics::default(),
             is_maximized: false,
@@ -244,6 +357,19 @@ impl ScreenPainter {
                 None,
             )
             .ok();
+            let round_stroke = ID2D1Factory::CreateStrokeStyle(
+                &self.d2d_factory,
+                &D2D1_STROKE_STYLE_PROPERTIES {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    dashCap: D2D1_CAP_STYLE_ROUND,
+                    lineJoin: D2D1_LINE_JOIN_ROUND,
+                    dashStyle: D2D1_DASH_STYLE_SOLID,
+                    ..Default::default()
+                },
+                None,
+            )
+            .ok();
 
             Ok(GpuPipeline {
                 _d3d: d3d,
@@ -256,6 +382,7 @@ impl ScreenPainter {
                 target_bmp: Some(bmp),
                 brush,
                 dashed_stroke,
+                round_stroke,
             })
         }
     }
@@ -380,6 +507,40 @@ impl ScreenPainter {
         self.ui_fmt = create_ui_fmt(&self.dwrite, &ui_w, 12.0, DWRITE_FONT_WEIGHT_NORMAL);
         self.ui_bold_fmt = create_ui_fmt(&self.dwrite, &ui_w, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD);
         self.ui_small_fmt = create_ui_fmt(&self.dwrite, &ui_w, 11.0, DWRITE_FONT_WEIGHT_NORMAL);
+        self.ui_title_fmt = create_ui_fmt(&self.dwrite, &ui_w, 21.0, DWRITE_FONT_WEIGHT_BOLD);
+        self.ui_h2_fmt = create_ui_fmt(&self.dwrite, &ui_w, 15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+        self.ui_card_title_fmt = create_ui_fmt(&self.dwrite, &ui_w, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+        self.ui_micro_fmt = create_ui_fmt(&self.dwrite, &ui_w, 9.8, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+
+        let make_md = |sz: f32, weight, lh_mult: f32| -> Option<IDWriteTextFormat> {
+            unsafe {
+                self.dwrite
+                    .CreateTextFormat(
+                        PCWSTR(ui_w.as_ptr()),
+                        None,
+                        weight,
+                        DWRITE_FONT_STYLE_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        sz,
+                        w!("en-us"),
+                    )
+                    .ok()
+                    .map(|f| {
+                        let lh = (sz * lh_mult).round();
+                        let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                        let _ = f.SetLineSpacing(
+                            DWRITE_LINE_SPACING_METHOD_UNIFORM,
+                            lh,
+                            (lh * 0.78).round(),
+                        );
+                        f
+                    })
+            }
+        };
+        self.md_prose_fmt = make_md((self.font_size * 1.05).max(12.0), DWRITE_FONT_WEIGHT_NORMAL, 1.56);
+        self.md_h1_fmt = make_md((self.font_size * 1.72).max(18.0), DWRITE_FONT_WEIGHT_BOLD, 1.28);
+        self.md_h2_fmt = make_md((self.font_size * 1.32).max(15.0), DWRITE_FONT_WEIGHT_SEMI_BOLD, 1.34);
+        self.md_h3_fmt = make_md((self.font_size * 1.12).max(13.0), DWRITE_FONT_WEIGHT_SEMI_BOLD, 1.40);
     }
 
     pub fn line_height(&self) -> f32 {
@@ -402,11 +563,8 @@ impl ScreenPainter {
         let editor_top = TITLEBAR_H;
         let editor_bottom = (height - STATUSBAR_H).max(editor_top + 1.0);
         let editor_h = editor_bottom - editor_top;
-        let vault_w = if ui.vault.open {
-            VAULT_DRAWER_W.min(width * 0.34)
-        } else {
-            0.0
-        };
+        let vault_w = vault_total_w(ui, width);
+        let rail_w = if ui.vault.open { 50.0 } else { 0.0 };
         let history_w = if ui.history_open {
             HISTORY_W.min(width * 0.42)
         } else {
@@ -414,25 +572,39 @@ impl ScreenPainter {
         };
         let history_x = width - history_w;
         let canvas_w = (history_x - vault_w).max(160.0);
-        let visible_lines = ((editor_h - 10.0) / line_h).ceil().max(1.0) as usize;
+        let show_spatial = ui.vault.open && !matches!(ui.vault.view, VaultView::Notes | VaultView::Trash);
+        let is_editorial_md = ui.clean_markdown && active.is_markdown && !show_spatial && ui.split_mode == SplitMode::None;
+        let prop_bar_h = if active.is_markdown && !show_spatial && !active.ephemeral {
+            PROP_BAR_H
+        } else {
+            0.0
+        };
+        let visible_lines = ((editor_h - prop_bar_h - 14.0) / line_h).ceil().max(1.0) as usize;
 
-        let make_pane = |px: f32, pw: f32, tab: &TabDoc, has_bar: bool| -> PaneRect {
+        let make_pane = |px: f32, pw: f32, tab: &TabDoc, has_bar: bool, editorial: bool| -> PaneRect {
             let line_count = tab.engine.line_count().max(1);
             let digits = line_count.to_string().len().max(2);
             let char_w = self.font_size * 0.60;
-            let gutter_w = if ui.line_numbers {
+            let show_gutter = ui.line_numbers && !editorial;
+            let gutter_w = if show_gutter {
                 (digits as f32 * char_w + 32.0).max(54.0).round()
             } else {
                 0.0
             };
-            let text_x = px + if ui.line_numbers { gutter_w + 16.0 } else { 28.0 };
             let scrollbar_w = if has_bar { 14.0 } else { 4.0 };
-            let text_area_w = (px + pw - text_x - scrollbar_w - 6.0).max(60.0);
+            let (text_x, text_area_w) = if editorial {
+                let measure = (pw - 96.0).clamp(240.0, 760.0);
+                let tx = px + ((pw - measure) * 0.5).max(32.0);
+                (tx, measure)
+            } else {
+                let tx = px + if show_gutter { gutter_w + 16.0 } else { 28.0 };
+                (tx, (px + pw - tx - scrollbar_w - 6.0).max(60.0))
+            };
             PaneRect {
                 x: px,
-                y: editor_top,
+                y: editor_top + prop_bar_h,
                 w: pw,
-                h: editor_h,
+                h: (editor_h - prop_bar_h).max(1.0),
                 gutter_w,
                 text_x,
                 text_area_w,
@@ -440,7 +612,7 @@ impl ScreenPainter {
         };
 
         let (primary, secondary, splitter_x) = if ui.split_mode == SplitMode::None {
-            (make_pane(vault_w, canvas_w, active, true), None, 0.0)
+            (make_pane(vault_w, canvas_w, active, true, is_editorial_md), None, 0.0)
         } else {
             let ratio = ui.split_ratio.clamp(0.25, 0.75);
             let sx = vault_w + (canvas_w * ratio).round();
@@ -450,8 +622,8 @@ impl ScreenPainter {
                 .min(tabs.len().saturating_sub(1));
             let sec_tab = &tabs[sec_tab_idx];
             (
-                make_pane(vault_w, (sx - vault_w).max(120.0), active, false),
-                Some(make_pane(sx + 1.0, (history_x - sx - 1.0).max(120.0), sec_tab, true)),
+                make_pane(vault_w, (sx - vault_w).max(120.0), active, false, false),
+                Some(make_pane(sx + 1.0, (history_x - sx - 1.0).max(120.0), sec_tab, true, false)),
                 sx,
             )
         };
@@ -477,10 +649,21 @@ impl ScreenPainter {
         };
         let scroll_thumb_y = editor_top + 4.0 + scroll_frac * (track_h - thumb_h).max(0.0);
 
-        // Scrollable tab strip math (leaving top-left room for Vault toggle icon)
-        let base_left = 8.0 + VAULT_TOGGLE_W;
-        let caption_total_w = CAPTION_BTN_W * 3.0;
-        let controls_right_w = caption_total_w + NEW_TAB_W + NEW_GHOST_W + 18.0;
+        let base_left = 10.0 + VAULT_TOGGLE_W;
+        let caption_total_w = CAPTION_BTN_W * 3.0 + 68.0;
+        let cmd_pill = if width >= 760.0 {
+            let pw = if width >= 1100.0 {
+                232.0
+            } else if width >= 900.0 {
+                196.0
+            } else {
+                152.0
+            };
+            [width - caption_total_w - pw - 14.0, 7.0, pw, 26.0]
+        } else {
+            [0.0; 4]
+        };
+        let controls_right_w = caption_total_w + NEW_TAB_W + NEW_GHOST_W + 18.0 + if cmd_pill[2] > 0.0 { cmd_pill[2] + 18.0 } else { 0.0 };
         let raw_avail = (width - base_left - controls_right_w - 6.0).max(80.0);
         let min_tab_w = 104.0f32;
         let need_overflow = tabs.len() as f32 * min_tab_w > raw_avail;
@@ -556,7 +739,10 @@ impl ScreenPainter {
             new_ghost_x: buttons_x + NEW_TAB_W + 2.0,
             history_x,
             history_w,
+            rail_w,
             vault_w,
+            prop_bar_h,
+            cmd_pill,
             find_rect,
         }
     }
@@ -577,8 +763,7 @@ impl ScreenPainter {
         let width = width_px as f32 / scale;
         let height = height_px as f32 / scale;
 
-        // Sync DisplayMap for active (and split) tabs before computing metrics.
-        let vault_reserve = if ui.vault.open { VAULT_DRAWER_W } else { 0.0 };
+        let vault_reserve = vault_total_w(ui, width);
         let hist_reserve = if ui.history_open { HISTORY_W } else { 0.0 };
         let approx_primary_w = if ui.split_mode == SplitMode::None {
             width - vault_reserve - hist_reserve - 90.0
@@ -636,7 +821,8 @@ impl ScreenPainter {
             };
             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             self.fill_rect(dc, brush, 0.0, 0.0, width, TITLEBAR_H, chrome_color);
-            self.draw_tab_strip(dc, brush, gpu.dashed_stroke.as_ref(), width, tabs, ui, &metrics);
+            let rs = gpu.round_stroke.as_ref();
+            self.draw_tab_strip(dc, brush, gpu.dashed_stroke.as_ref(), rs, width, tabs, ui, &metrics);
 
             // 2. Opaque canvas & hairline separator
             self.fill_rect(
@@ -661,13 +847,18 @@ impl ScreenPainter {
                 }
             }
 
-            // 3. Vault Spatial Workspace OR Primary & Split Editor Panes
+            // 3. Vault Spatial Workspace OR Editorial Markdown / Code Panes
+            let rs = gpu.round_stroke.as_ref();
             let show_vault_workspace = ui.vault.open
                 && !matches!(ui.vault.view, VaultView::Notes | VaultView::Trash);
             if show_vault_workspace {
                 dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-                self.draw_vault_workspace(dc, brush, ui, &metrics);
+                self.draw_vault_workspace(dc, brush, rs, ui, &metrics);
             } else {
+                if metrics.prop_bar_h > 1.0 {
+                    dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                    self.draw_properties_bar(dc, brush, rs, active, ui, &metrics);
+                }
                 dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
                 self.draw_pane(
                     dc,
@@ -712,7 +903,7 @@ impl ScreenPainter {
                 // 5. Scrollbar
                 if metrics.has_scrollbar {
                     let bar_w = if ui.hover_scroll || ui.dragging_scroll {
-                        8.0
+                        7.0
                     } else {
                         4.0
                     };
@@ -735,10 +926,10 @@ impl ScreenPainter {
                 }
             }
 
-            // 5b. Collapsible Left Vault Drawer
+            // 5b. Sleek Activity Rail + Collapsible Note List
             if ui.vault.open {
                 dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-                self.draw_vault_drawer(dc, brush, tabs, ui, &metrics);
+                self.draw_vault_drawer(dc, brush, rs, tabs, ui, &metrics);
             }
 
             // 6. Optional History Tree drawer
@@ -765,10 +956,12 @@ impl ScreenPainter {
                 OverlayKind::Palette => self.draw_palette(dc, brush, width, ui, false, tabs),
                 OverlayKind::TabSwitcher => self.draw_palette(dc, brush, width, ui, true, tabs),
                 OverlayKind::Shortcuts => self.draw_shortcuts_card(dc, brush, width, height),
-                OverlayKind::QuickCapture => self.draw_quick_capture(dc, brush, width, ui),
+                OverlayKind::QuickCapture | OverlayKind::LockNote | OverlayKind::UnlockNote => {
+                    self.draw_quick_capture(dc, brush, rs, width, ui)
+                }
             }
-            self.draw_inline_popup(dc, brush, width, height, ui);
-            self.draw_related_popover(dc, brush, width, height, ui);
+            self.draw_inline_popup(dc, brush, rs, width, height, ui);
+            self.draw_related_popover(dc, brush, rs, width, height, ui);
 
             if let Some((ref msg, alpha)) = ui.toast {
                 self.draw_toast(dc, brush, width, height, msg, alpha);
@@ -808,13 +1001,14 @@ impl ScreenPainter {
         dc: &ID2D1DeviceContext,
         brush: &ID2D1SolidColorBrush,
         dashed: Option<&ID2D1StrokeStyle>,
+        rs: Option<&ID2D1StrokeStyle>,
         width: f32,
         tabs: &[TabDoc],
         ui: &UiSnapshot,
         metrics: &LayoutMetrics,
     ) {
         let theme = self.theme;
-        self.draw_vault_toggle_button(dc, brush, ui);
+        self.draw_vault_toggle_button(dc, brush, rs, ui);
 
         // `<` scroll arrow
         if metrics.tab_overflow {
@@ -1018,7 +1212,21 @@ impl ScreenPainter {
         dc.DrawLine(pt(gx + 10.5, ny + 12.0), pt(gx + 15.5, ny + 12.0), brush, 1.1, None);
         dc.DrawLine(pt(gx + 13.0, ny + 9.5), pt(gx + 13.0, ny + 14.5), brush, 1.1, None);
 
-        // Caption buttons
+        // Center/Right frosted Command Pill + Capture + Theme + crisp vector caption controls
+        let [cx_p, cy_p, cw_p, ch_p] = metrics.cmd_pill;
+        if cw_p > 0.0 {
+            self.fill_rounded(dc, brush, cx_p, cy_p, cw_p, ch_p, 8.0, theme.input_bg);
+            self.stroke_rounded(dc, brush, cx_p, cy_p, cw_p, ch_p, 8.0, theme.border_subtle, 1.0);
+            draw_icon(dc, brush, rs, IconKind::Search, cx_p + 14.0, cy_p + ch_p * 0.5, 12.5, theme.text_muted, 1.3);
+            if let Some(ref sfmt) = self.ui_small_fmt {
+                self.draw_ui_text(dc, brush, sfmt, "Search or command…", cx_p + 27.0, cy_p, cx_p + cw_p - 46.0, cy_p + ch_p, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
+                self.draw_ui_text(dc, brush, sfmt, "Ctrl+P", cx_p + cw_p - 46.0, cy_p, cx_p + cw_p - 9.0, cy_p + ch_p, theme.gutter_text, DWRITE_TEXT_ALIGNMENT_TRAILING);
+            }
+        }
+        let cap_left = width - CAPTION_BTN_W * 3.0;
+        draw_icon(dc, brush, rs, IconKind::Capture, cap_left - 51.0, TITLEBAR_H * 0.5, 14.5, theme.text_secondary, 1.35);
+        draw_icon(dc, brush, rs, if theme.kind.is_dark() { IconKind::Sun } else { IconKind::Moon }, cap_left - 19.0, TITLEBAR_H * 0.5, 14.5, theme.text_secondary, 1.35);
+
         let buttons = [
             (CaptionBtn::Minimize, width - CAPTION_BTN_W * 3.0),
             (CaptionBtn::Maximize, width - CAPTION_BTN_W * 2.0),
@@ -1043,38 +1251,12 @@ impl ScreenPainter {
             };
             let cx = bx + CAPTION_BTN_W * 0.5;
             let cy = TITLEBAR_H * 0.5;
-            brush.SetColor(&col);
-            match btn {
-                CaptionBtn::Minimize => {
-                    dc.DrawLine(pt(cx - 5.0, cy + 0.5), pt(cx + 5.0, cy + 0.5), brush, 1.0, None);
-                }
-                CaptionBtn::Maximize => {
-                    if self.is_maximized {
-                        dc.DrawRectangle(
-                            &D2D_RECT_F { left: cx - 3.0, top: cy - 5.5, right: cx + 5.0, bottom: cy + 2.5 },
-                            brush,
-                            1.0,
-                            None,
-                        );
-                        self.fill_rect(dc, brush, cx - 5.0, cy - 3.5, 8.0, 8.0, if hovered { theme.tab_hover_bg } else { theme.chrome_bg_opaque });
-                        brush.SetColor(&col);
-                        dc.DrawRectangle(
-                            &D2D_RECT_F { left: cx - 5.0, top: cy - 3.5, right: cx + 3.0, bottom: cy + 4.5 },
-                            brush,
-                            1.0,
-                            None,
-                        );
-                    } else {
-                        dc.DrawRectangle(
-                            &D2D_RECT_F { left: cx - 4.5, top: cy - 4.5, right: cx + 4.5, bottom: cy + 4.5 },
-                            brush,
-                            1.0,
-                            None,
-                        );
-                    }
-                }
-                CaptionBtn::Close => self.draw_x_icon(dc, brush, cx, cy, 4.5, col, 1.0),
-            }
+            let icon = match btn {
+                CaptionBtn::Minimize => IconKind::Minimize,
+                CaptionBtn::Maximize => if self.is_maximized { IconKind::RestoreWin } else { IconKind::Maximize },
+                CaptionBtn::Close => IconKind::Close,
+            };
+            draw_icon(dc, brush, rs, icon, cx, cy, 12.0, col, 1.15);
         }
     }
 
@@ -1092,9 +1274,20 @@ impl ScreenPainter {
         let theme = self.theme;
         let line_h = metrics.line_h;
         let total_lines = tab.engine.line_count().max(1);
+        let editorial_mode = ui.clean_markdown && tab.is_markdown && ui.split_mode == SplitMode::None;
+        let fm_skip = if editorial_mode {
+            let head_len = tab.engine.len_bytes().min(2048);
+            let head = tab.engine.slice_to_string(0, head_len);
+            frontmatter_body_start_line(&head)
+        } else {
+            0
+        };
         let total_vrows = tab.display.total_visual_rows(&tab.engine).max(1);
         let first_vrow = (tab.scroll_line.floor().max(0.0) as usize).min(total_vrows - 1);
         let (mut line_idx, skip_sub_rows) = tab.display.visual_row_to_logical(first_vrow);
+        if line_idx < fm_skip {
+            line_idx = fm_skip;
+        }
         line_idx = line_idx.min(total_lines - 1);
 
         let pane_clip = D2D_RECT_F {
@@ -1105,13 +1298,20 @@ impl ScreenPainter {
         };
         dc.PushAxisAlignedClip(&pane_clip, D2D1_ANTIALIAS_MODE_ALIASED);
 
-        // Active pane top accent in Split View
+        if editorial_mode && pane.w > pane.text_area_w + 80.0 {
+            let sx = pane.text_x - 36.0;
+            let sw = pane.text_area_w + 72.0;
+            self.fill_rect(dc, brush, sx, pane.y, sw, pane.h, theme.sheet_bg);
+            self.fill_rect(dc, brush, sx, pane.y, sw, 120.0, D2D1_COLOR_F { a: theme.ambient_glow.a.min(0.06), ..theme.ambient_glow });
+            self.fill_rect(dc, brush, sx, pane.y, 1.0, pane.h, theme.border_subtle);
+            self.fill_rect(dc, brush, sx + sw - 1.0, pane.y, 1.0, pane.h, theme.border_subtle);
+        }
+
         if ui.split_mode != SplitMode::None && pane_focused {
             self.fill_rect(dc, brush, pane.x, pane.y, pane.w, 1.5, theme.accent);
         }
 
-        // Gutter
-        if ui.line_numbers {
+        if ui.line_numbers && pane.gutter_w > 0.0 {
             self.fill_rect(dc, brush, pane.x, pane.y, pane.gutter_w, pane.h, theme.canvas_bg);
             self.fill_rect(
                 dc,
@@ -1138,7 +1338,7 @@ impl ScreenPainter {
             && !ui.find.matches.is_empty();
 
         let sub_offset = (tab.scroll_line.fract() as f32 + skip_sub_rows as f32) * line_h;
-        let mut y = pane.y + 10.0 - sub_offset;
+        let mut y = pane.y + if editorial_mode { 28.0 } else { 10.0 } - sub_offset;
 
         while line_idx < total_lines && y < pane.y + pane.h {
             if tab.display.is_line_hidden(line_idx) {
@@ -1150,22 +1350,40 @@ impl ScreenPainter {
             let line_end_b = tab.engine.line_end_byte(line_idx, false);
             let is_caret_line = line_idx == caret_line;
             let hide_markers = ui.clean_markdown && !is_caret_line;
+            let (raw_head, _) = if editorial_mode {
+                tab.engine.line_text_bounded(line_idx, 240)
+            } else {
+                (String::new(), false)
+            };
+            let trimmed_head = raw_head.trim();
 
-            // Highlight line if primary caret sits here with no selection.
-            if is_caret_line && !tab.has_selection() && pane_focused {
-                let hl_x = pane.x + if ui.line_numbers { pane.gutter_w + 1.0 } else { 0.0 };
-                self.fill_rect(
-                    dc,
-                    brush,
-                    hl_x,
-                    y,
-                    (pane.x + pane.w - hl_x).max(0.0),
-                    line_h,
-                    theme.current_line_bg,
-                );
-            }
+            let is_divider = editorial_mode && !in_fence && (trimmed_head == "---" || trimmed_head == "***") && !is_caret_line;
+            let editorial_kind: u8 = if !editorial_mode || in_fence || trimmed_head.starts_with("```") {
+                0
+            } else if trimmed_head.starts_with("### ") {
+                4
+            } else if trimmed_head.starts_with("## ") {
+                3
+            } else if trimmed_head.starts_with("# ") {
+                2
+            } else {
+                1
+            };
+            let min_line_h = match editorial_kind {
+                2 => (self.font_size * 2.25).round(),
+                3 => (self.font_size * 1.80).round(),
+                4 => (self.font_size * 1.56).round(),
+                1 => (self.font_size * 1.62).round(),
+                _ => line_h,
+            };
 
-            let wrap_w = if ui.word_wrap { pane.text_area_w } else { 0.0 };
+            let el_info = editorial_line_info(&raw_head, editorial_mode, in_fence, is_caret_line);
+            let is_quote_visual = editorial_mode && !in_fence && trimmed_head.starts_with('>');
+            let wrap_w = if ui.word_wrap {
+                (pane.text_area_w - el_info.x_shift).max(60.0)
+            } else {
+                0.0
+            };
             let layout_res = self.get_or_build_layout(
                 dc,
                 tab,
@@ -1174,6 +1392,9 @@ impl ScreenPainter {
                 do_md,
                 in_fence,
                 hide_markers,
+                editorial_kind,
+                el_info.hide_u16,
+                el_info.task_done,
                 line_start_b,
                 line_end_b,
             );
@@ -1181,15 +1402,47 @@ impl ScreenPainter {
                 Some(v) => v,
                 None => {
                     line_idx += 1;
-                    y += line_h;
+                    y += min_line_h;
                     continue;
                 }
             };
             let row_h = if ui.word_wrap {
-                measure_layout_height(&layout, line_h)
+                measure_layout_height(&layout, min_line_h)
             } else {
-                line_h
+                min_line_h
             };
+
+            if is_caret_line && !tab.has_selection() && pane_focused {
+                let hl_x = if editorial_mode {
+                    pane.text_x - 10.0
+                } else {
+                    pane.x + if ui.line_numbers && pane.gutter_w > 0.0 { pane.gutter_w + 1.0 } else { 0.0 }
+                };
+                let hl_w = if editorial_mode { pane.text_area_w + 20.0 } else { (pane.x + pane.w - hl_x).max(0.0) };
+                self.fill_rounded(dc, brush, hl_x, y, hl_w, row_h, if editorial_mode { 6.0 } else { 0.0 }, theme.current_line_bg);
+            }
+
+            if editorial_mode && (in_fence || trimmed_head.starts_with("```")) {
+                self.fill_rect(dc, brush, pane.text_x - 12.0, y, pane.text_area_w + 24.0, row_h, theme.md_code_bg);
+            }
+
+            if is_quote_visual {
+                let is_warn = el_info.quote_kind == 3 || trimmed_head.contains("[!WARNING]") || trimmed_head.contains("[!CAUTION]");
+                let is_note = el_info.quote_kind == 2 || trimmed_head.contains("[!NOTE]") || trimmed_head.contains("[!TIP]");
+                let bar_col = if is_warn { theme.warn } else { theme.accent };
+                let wash = if is_warn {
+                    D2D1_COLOR_F { a: 0.10, ..theme.warn }
+                } else if is_note {
+                    theme.accent_soft
+                } else {
+                    theme.md_quote_bg
+                };
+                self.fill_rounded(dc, brush, pane.text_x - 10.0, y + 1.0, pane.text_area_w + 20.0, row_h - 2.0, 6.0, wash);
+                self.fill_rounded(dc, brush, pane.text_x - 10.0, y + 4.0, 3.0, row_h - 8.0, 1.5, bar_col);
+                if (is_note || is_warn) && !is_caret_line {
+                    draw_icon(dc, brush, None, if is_warn { IconKind::Warn } else { IconKind::Info }, pane.text_x + 9.0, y + min_line_h * 0.5, 13.0, bar_col, 1.3);
+                }
+            }
 
             if do_md {
                 let (head, _) = tab.engine.line_text_bounded(line_idx, 32);
@@ -1199,8 +1452,39 @@ impl ScreenPainter {
                 }
             }
 
-            // Gutter: Bookmark dot + Line Number + Fold chevron
-            if ui.line_numbers {
+            if is_divider {
+                self.fill_rect(dc, brush, pane.text_x, y + row_h * 0.5, pane.text_area_w, 1.0, theme.border);
+                line_idx += 1;
+                y += row_h;
+                continue;
+            }
+
+            if editorial_mode && !in_fence && !is_caret_line {
+                if let Some((alt, target)) = parse_media_embed(trimmed_head) {
+                    let low = target.to_ascii_lowercase();
+                    let is_audio = low.ends_with(".wav") || low.ends_with(".mp3") || low.ends_with(".m4a");
+                    let is_ink = low.ends_with(".ink.json");
+                    let card_h = if is_ink { 92.0 } else { 44.0 };
+                    self.fill_rounded(dc, brush, pane.text_x, y + 2.0, pane.text_area_w.min(460.0), card_h, 9.0, theme.surface_bg);
+                    self.stroke_rounded(dc, brush, pane.text_x, y + 2.0, pane.text_area_w.min(460.0), card_h, 9.0, theme.surface_rim, 1.0);
+                    let (icon, col, kind_lbl) = if is_audio {
+                        (IconKind::Play, theme.success, "Voice Memo")
+                    } else if is_ink {
+                        (IconKind::Sketch, theme.accent_2, "Vector Sketch")
+                    } else {
+                        (IconKind::Image, theme.accent, "Image Asset")
+                    };
+                    draw_icon(dc, brush, None, icon, pane.text_x + 22.0, y + 24.0, 16.0, col, 1.4);
+                    if let Some(ref sfmt) = self.ui_small_fmt {
+                        self.draw_ui_text(dc, brush, sfmt, &format!("{kind_lbl}  ·  {alt}  ({target})"), pane.text_x + 38.0, y + 4.0, pane.text_x + pane.text_area_w.min(450.0) - 10.0, y + 44.0, theme.text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING);
+                    }
+                    line_idx += 1;
+                    y += card_h + 10.0;
+                    continue;
+                }
+            }
+
+            if ui.line_numbers && pane.gutter_w > 0.0 {
                 if tab.display.is_bookmarked(line_idx) {
                     brush.SetColor(&theme.bookmark);
                     dc.FillEllipse(
@@ -1261,15 +1545,31 @@ impl ScreenPainter {
                 }
             }
 
-            // Text area clip
-            let text_origin_x = pane.text_x - if ui.word_wrap { 0.0 } else { tab.scroll_x };
+            let base_origin_x = pane.text_x - if ui.word_wrap { 0.0 } else { tab.scroll_x };
+            let text_origin_x = base_origin_x + el_info.x_shift;
             let text_clip = D2D_RECT_F {
-                left: pane.x + if ui.line_numbers { pane.gutter_w + 1.0 } else { 0.0 },
+                left: if editorial_mode { pane.text_x - 16.0 } else { pane.x + if ui.line_numbers && pane.gutter_w > 0.0 { pane.gutter_w + 1.0 } else { 0.0 } },
                 top: pane.y,
                 right: pane.x + pane.w,
                 bottom: pane.y + pane.h,
             };
             dc.PushAxisAlignedClip(&text_clip, D2D1_ANTIALIAS_MODE_ALIASED);
+
+            if let Some(done) = el_info.task_done {
+                let bx = base_origin_x + el_info.marker_x;
+                let by = y + (min_line_h - 16.0) * 0.5;
+                if done {
+                    self.fill_rounded(dc, brush, bx, by, 16.0, 16.0, 4.5, theme.success);
+                    draw_icon(dc, brush, None, IconKind::Check, bx + 8.0, by + 8.0, 10.5, hex(0xFFFFFF, 1.0), 1.8);
+                } else {
+                    self.stroke_rounded(dc, brush, bx, by, 16.0, 16.0, 4.5, theme.text_muted, 1.35);
+                }
+            } else if el_info.is_bullet {
+                dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                brush.SetColor(&theme.accent);
+                dc.FillEllipse(&D2D1_ELLIPSE { point: pt(base_origin_x + el_info.marker_x + 5.0, y + min_line_h * 0.5), radiusX: 2.8, radiusY: 2.8 }, brush);
+                dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+            }
 
             // Multi-caret selections overlapping this line
             let line_full_end = tab.engine.line_end_byte(line_idx, true);
@@ -1456,7 +1756,8 @@ impl ScreenPainter {
                         .is_ok()
                     {
                         let px = (text_origin_x + cx).round();
-                        self.fill_rect(dc, brush, px, y + cy + 2.0, 1.5, line_h - 4.0, theme.caret);
+                        let ch = hm.height.max(14.0).min(row_h);
+                        self.fill_rect(dc, brush, px, y + cy + 2.0, 1.5, (ch - 4.0).max(12.0), theme.caret);
                         if ci == 0 && !ui.ime_composition.is_empty() {
                             if let Some(ref fmt) = self.mono_fmt {
                                 let wcomp = to_wide_str(&ui.ime_composition);
@@ -1607,9 +1908,17 @@ impl ScreenPainter {
         do_md: bool,
         in_fence: bool,
         hide_markers: bool,
+        editorial_kind: u8,
+        hide_u16: u32,
+        task_done: Option<bool>,
         line_start_b: usize,
         line_end_b: usize,
     ) -> Option<(IDWriteTextLayout, Vec<u16>, bool)> {
+        let task_done_k = match task_done {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        };
         let key = LayoutKey {
             tab_id_hash: u64::from_str_radix(&slate_core::path_hash_hex(&tab.doc_id), 16)
                 .unwrap_or(0)
@@ -1621,11 +1930,20 @@ impl ScreenPainter {
             theme_id: self.theme.kind as u8,
             md_tint: do_md && !in_fence,
             hide_markers,
+            editorial_kind,
+            hide_u16,
+            task_done: task_done_k,
         };
         if let Some(hit) = self.layout_cache.get(&key) {
             return Some(hit.clone());
         }
-        let fmt = self.mono_fmt.as_ref()?;
+        let fmt = match editorial_kind {
+            2 => self.md_h1_fmt.as_ref().or(self.mono_fmt.as_ref())?,
+            3 => self.md_h2_fmt.as_ref().or(self.mono_fmt.as_ref())?,
+            4 => self.md_h3_fmt.as_ref().or(self.mono_fmt.as_ref())?,
+            1 => self.md_prose_fmt.as_ref().or(self.mono_fmt.as_ref())?,
+            _ => self.mono_fmt.as_ref()?,
+        };
         let line_len = line_end_b.saturating_sub(line_start_b);
         let truncated = line_len > MAX_RENDER_LINE_BYTES;
         let (text, _) = if truncated {
@@ -1730,6 +2048,41 @@ impl ScreenPainter {
             }
         }
 
+        if editorial_kind == 1 && hide_markers {
+            if hide_u16 > 0 {
+                let len = hide_u16.min(utf16.len() as u32);
+                let r = DWRITE_TEXT_RANGE { startPosition: 0, length: len };
+                unsafe { let _ = layout.SetFontSize(0.01, r); }
+                if let Ok(b) = unsafe { dc.CreateSolidColorBrush(&D2D1_COLOR_F { a: 0.0, ..self.theme.text }, None) } {
+                    unsafe { let _ = layout.SetDrawingEffect(&b, r); }
+                }
+                if task_done == Some(true) && (utf16.len() as u32) > len {
+                    let rest = DWRITE_TEXT_RANGE { startPosition: len, length: utf16.len() as u32 - len };
+                    unsafe { let _ = layout.SetStrikethrough(true, rest); }
+                    if let Ok(b) = unsafe { dc.CreateSolidColorBrush(&self.theme.text_muted, None) } {
+                        unsafe { let _ = layout.SetDrawingEffect(&b, rest); }
+                    }
+                }
+            }
+            // Highlight [[WikiLinks]] smoothly in accent color
+            let mut search_from = 0usize;
+            while let Some(rel_o) = text[search_from..].find("[[") {
+                let o = search_from + rel_o;
+                if let Some(rel_c) = text[o + 2..].find("]]") {
+                    let c = o + 2 + rel_c + 2;
+                    let u_s = text[..o].encode_utf16().count() as u32;
+                    let u_e = text[..c].encode_utf16().count() as u32;
+                    let wr = DWRITE_TEXT_RANGE { startPosition: u_s, length: u_e.saturating_sub(u_s) };
+                    unsafe { let _ = layout.SetUnderline(true, wr); }
+                    if let Ok(b) = unsafe { dc.CreateSolidColorBrush(&self.theme.md_link, None) } {
+                        unsafe { let _ = layout.SetDrawingEffect(&b, wr); }
+                    }
+                    search_from = c;
+                } else {
+                    break;
+                }
+            }
+        }
         self.layout_cache
             .insert(key, (layout.clone(), utf16.clone(), truncated));
         Some((layout, utf16, truncated))
@@ -1795,6 +2148,14 @@ impl ScreenPainter {
         }
         if tab.ephemeral {
             left_parts.push_str("  ·  Ghost");
+        }
+        if ui.vault.voice_recording {
+            left_parts.push_str(&format!("  ·  REC {:02}:{:02}", ui.vault.voice_secs / 60, ui.vault.voice_secs % 60));
+        }
+        if let Some(ref m) = ui.vault.active_note_meta {
+            if tab.is_markdown && m.word_count > 0 {
+                left_parts.push_str(&format!("  ·  {} words · {} min", m.word_count, m.reading_mins));
+            }
         }
         if ui.macro_recording {
             left_parts.push_str("  ·  REC");
@@ -2358,13 +2719,24 @@ impl ScreenPainter {
         };
         let line_h = metrics.line_h;
         let total_lines = tab.engine.line_count().max(1);
+        let editorial_mode = pane_idx == 0 && ui.clean_markdown && tab.is_markdown && ui.split_mode == SplitMode::None;
+        let fm_skip = if editorial_mode {
+            let head_len = tab.engine.len_bytes().min(2048);
+            let head = tab.engine.slice_to_string(0, head_len);
+            frontmatter_body_start_line(&head)
+        } else {
+            0
+        };
         let total_vrows = tab.display.total_visual_rows(&tab.engine).max(1);
         let first_vrow = (tab.scroll_line.floor().max(0.0) as usize).min(total_vrows - 1);
         let (mut line_idx, skip_sub) = tab.display.visual_row_to_logical(first_vrow);
+        if line_idx < fm_skip {
+            line_idx = fm_skip;
+        }
         line_idx = line_idx.min(total_lines - 1);
         let sub_offset = (tab.scroll_line.fract() as f32 + skip_sub as f32) * line_h;
 
-        let mut cur_y = pane.y + 10.0 - sub_offset;
+        let mut cur_y = pane.y + if editorial_mode { 28.0 } else { 10.0 } - sub_offset;
         let mut clicked_line = line_idx;
         let mut clicked_y = cur_y;
 
@@ -2388,6 +2760,9 @@ impl ScreenPainter {
                     false,
                     false,
                     hide,
+                    0,
+                    0,
+                    None,
                     ls,
                     le,
                 ) {
@@ -2423,7 +2798,7 @@ impl ScreenPainter {
             let wrap_w = if ui.word_wrap { pane.text_area_w } else { 0.0 };
             let (caret_l, _) = tab.engine.byte_to_line_col(tab.cursor);
             let hide = ui.clean_markdown && clicked_line != caret_l;
-            let res = self.get_or_build_layout(&gpu.dc, tab, clicked_line, wrap_w, false, false, hide, ls, le);
+            let res = self.get_or_build_layout(&gpu.dc, tab, clicked_line, wrap_w, false, false, hide, 0, 0, None, ls, le);
             self.gpu = Some(gpu);
             if let Some((layout, utf16, _)) = res {
                 let mut trailing = windows::core::BOOL(0);
@@ -2452,7 +2827,7 @@ impl ScreenPainter {
             } else {
                 0.0
             };
-            let res = self.get_or_build_layout(&gpu.dc, tab, line_idx, wrap_w, false, false, false, ls, le);
+            let res = self.get_or_build_layout(&gpu.dc, tab, line_idx, wrap_w, false, false, false, 0, 0, None, ls, le);
             self.gpu = Some(gpu);
             if let Some((layout, utf16, _)) = res {
                 let mut cx = 0.0f32;
@@ -2675,7 +3050,7 @@ impl ScreenPainter {
             }
         }
 
-        if ui.line_numbers && x >= m.primary.x && x <= m.primary.x + m.primary.gutter_w {
+        if ui.line_numbers && m.primary.gutter_w > 0.0 && x >= m.primary.x && x <= m.primary.x + m.primary.gutter_w {
             // Check fold chevron hit on primary pane.
             if x >= m.primary.x + m.primary.gutter_w - 15.0 {
                 let line_h = m.line_h;
