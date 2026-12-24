@@ -8,9 +8,9 @@ mod ink_store;
 mod live_bridge;
 mod mcp_server;
 mod media_store;
+mod note_chrome;
 mod screen_painter;
 mod storage_dir;
-mod studio_views;
 mod theme;
 mod vault_painter;
 mod vault_store;
@@ -802,7 +802,19 @@ fn cmd_export(args: &[String]) -> Result<(), String> {
         )
     }
     .map_err(|e| format!("{e}"))?;
-    let saved = media_store::export_note_to_png_card(&d2d, &dwrite, &md, stem, t, &out)?;
+    let np = Path::new(path);
+    let mut vault_root = np.parent().unwrap_or_else(|| Path::new("."));
+    let mut probe = Some(vault_root);
+    for _ in 0..4 {
+        if let Some(dir) = probe {
+            if dir.join("assets").is_dir() {
+                vault_root = dir;
+                break;
+            }
+            probe = dir.parent();
+        }
+    }
+    let saved = media_store::export_note_to_png_card(&d2d, &dwrite, &md, stem, Some(np), vault_root, t, &out)?;
     println!("{}", saved.display());
     Ok(())
 }

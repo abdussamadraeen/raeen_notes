@@ -1,0 +1,969 @@
+use std::path::Path;
+
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1DeviceContext, ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_ALIASED,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ELLIPSE, D2D1_INTERPOLATION_MODE_LINEAR,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+};
+
+use crate::editor_state::{
+    EditorPopupKind, HitRegion, LayoutMetrics, OverlayKind, PopoverKind, SlashOption, TabDoc,
+    UiSnapshot, SLASH_OPTIONS,
+};
+use crate::icons::{draw_icon, IconKind};
+use crate::ink_store::{PaperStyle, INK_PALETTE};
+use crate::screen_painter::{pt, ScreenPainter};
+use crate::theme::hex;
+
+pub(crate) const ACTION_BAR_H: f32 = 38.0;
+
+pub(crate) fn filter_slash_options(query: &str) -> Vec<(usize, &'static SlashOption)> {
+    let q = query.trim().to_ascii_lowercase();
+    SLASH_OPTIONS
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| {
+            q.is_empty()
+                || o.label.to_ascii_lowercase().contains(&q)
+                || o.id.contains(&q)
+                || o.hint.to_ascii_lowercase().contains(&q)
+        })
+        .collect()
+}
+
+pub(crate) fn filter_wikilinks(ui: &UiSnapshot) -> Vec<(String, String)> {
+    let q = ui.popup.query.trim().to_ascii_lowercase();
+    ui.popup
+        .links
+        .iter()
+        .filter(|(title, rel)| {
+            q.is_empty()
+                || title.to_ascii_lowercase().contains(&q)
+                || rel.to_ascii_lowercase().contains(&q)
+        })
+        .take(8)
+        .cloned()
+        .collect()
+}
+
+fn slash_icon(id: &str) -> IconKind {
+    match id {
+        "h1" | "h2" => IconKind::Heading,
+        "task" => IconKind::Tasks,
+        "bullet" => IconKind::Bullet,
+        "quote" => IconKind::Quote,
+        "code" => IconKind::Code,
+        "divider" => IconKind::Divider,
+        "image" => IconKind::Image,
+        "sketch" => IconKind::Sketch,
+        "wikilink" => IconKind::Link,
+        _ => IconKind::FileText,
+    }
+}
+
+pub(crate) fn active_folder_label(tab: &TabDoc, vault_root: &Path) -> String {
+    let Some(ref p) = tab.path else {
+        return "Notes".to_owned();
+    };
+    let Ok(rel) = p.strip_prefix(vault_root) else {
+        return "File".to_owned();
+    };
+    let s = rel.to_string_lossy().replace('\\', "/");
+    match s.rsplit_once('/') {
+        Some((dir, _)) if !dir.is_empty() => dir.rsplit('/').next().unwrap_or(dir).to_owned(),
+        _ => "All Notes".to_owned(),
+    }
+}
+
+struct ActionBtn {
+    rect: [f32; 4],
+    region: HitRegion,
+    label: &'static str,
+    icon: Option<IconKind>,
+}
+
+fn layout_action_buttons(
+    x0: f32,
+    x1: f32,
+    y: f32,
+    folder_lbl: &str,
+    voice_recording: bool,
+) -> (Vec<ActionBtn>, [f32; 4]) {
+    let mut btns = Vec::with_capacity(16);
+    let by = y + 6.0;
+    let bh = 26.0;
+
+    // 1. Lay out right-side note actions first (Folder ▾, Pin, Lock, Source) so Folder never disappears.
+    let mut right_btns = Vec::with_capacity(4);
+    let mut rx = x1 - 12.0;
+    let src_w = 62.0;
+    rx -= src_w;
+    right_btns.push(ActionBtn {
+        rect: [rx, by, src_w, bh],
+        region: HitRegion::FmtSourceBtn,
+        label: "Source",
+        icon: Some(IconKind::Code),
+    });
+    rx -= 5.0;
+
+    rx -= 25.0;
+    right_btns.push(ActionBtn {
+        rect: [rx, by, 25.0, bh],
+        region: HitRegion::FmtLockBtn,
+        label: "",
+        icon: Some(IconKind::Lock),
+    });
+    rx -= 3.0;
+
+    rx -= 25.0;
+    right_btns.push(ActionBtn {
+        rect: [rx, by, 25.0, bh],
+        region: HitRegion::FmtPinBtn,
+        label: "",
+        icon: Some(IconKind::Pin),
+    });
+    rx -= 5.0;
+
+    let fw = (folder_lbl.chars().count() as f32 * 7.2 + 44.0).clamp(76.0, 140.0);
+    let mut folder_rect = [0.0; 4];
+    if rx - fw > x0 + 180.0 {
+        rx -= fw;
+        folder_rect = [rx, by, fw, bh];
+        right_btns.push(ActionBtn {
+            rect: folder_rect,
+            region: HitRegion::FmtFolderBtn,
+            label: "",
+            icon: Some(IconKind::Folder),
+        });
+    }
+
+    // 2. Lay out formatting & insert tools on the left up to `rx - 8.0`.
+    let mut lx = x0 + 12.0;
+    let limit = rx - 8.0;
+    let fmt_items: [(&str, Option<IconKind>, f32, HitRegion); 8] = [
+        ("H1", None, 24.0, HitRegion::FmtH1),
+        ("H2", None, 24.0, HitRegion::FmtH2),
+        ("", Some(IconKind::Bold), 24.0, HitRegion::FmtBold),
+        ("", Some(IconKind::Italic), 24.0, HitRegion::FmtItalic),
+        ("", Some(IconKind::Bullet), 24.0, HitRegion::FmtBullet),
+        ("", Some(IconKind::Tasks), 24.0, HitRegion::FmtChecklist),
+        ("", Some(IconKind::Quote), 24.0, HitRegion::FmtQuote),
+        ("", Some(IconKind::Divider), 24.0, HitRegion::FmtDivider),
+    ];
+    for (lbl, ico, bw, reg) in fmt_items {
+        if lx + bw > limit {
+            break;
+        }
+        btns.push(ActionBtn {
+            rect: [lx, by, bw, bh],
+            region: reg,
+            label: lbl,
+            icon: ico,
+        });
+        lx += bw + 2.0;
+    }
+
+    lx += 6.0;
+    let vw = if voice_recording { 68.0 } else { 25.0 };
+    for (ico, bw, reg) in [
+        (IconKind::Image, 25.0, HitRegion::FmtPhoto),
+        (IconKind::Sketch, 25.0, HitRegion::FmtSketch),
+        (if voice_recording { IconKind::Stop } else { IconKind::Mic }, vw, HitRegion::FmtVoice),
+    ] {
+        if lx + bw > limit {
+            break;
+        }
+        btns.push(ActionBtn {
+            rect: [lx, by, bw, bh],
+            region: reg,
+            label: "",
+            icon: Some(ico),
+        });
+        lx += bw + 3.0;
+    }
+
+    btns.extend(right_btns);
+    (btns, folder_rect)
+}
+
+#[allow(unsafe_op_in_unsafe_fn)]
+impl ScreenPainter {
+    pub(crate) unsafe fn draw_action_bar(
+        &self,
+        dc: &ID2D1DeviceContext,
+        brush: &ID2D1SolidColorBrush,
+        rs: Option<&ID2D1StrokeStyle>,
+        tab: &TabDoc,
+        ui: &UiSnapshot,
+        vault_root: &Path,
+        metrics: &LayoutMetrics,
+    ) {
+        let theme = self.theme;
+        let x0 = metrics.vault_w;
+        let x1 = metrics.primary.x + metrics.primary.w;
+        let y = metrics.editor_top;
+        let h = metrics.action_bar_h;
+        if h <= 1.0 || x1 <= x0 + 160.0 {
+            return;
+        }
+
+        self.fill_rect(dc, brush, x0, y, x1 - x0, h, theme.sheet_bg);
+        self.fill_rect(
+            dc,
+            brush,
+            x0,
+            y + h - 1.0,
+            (x1 - x0).max(0.0),
+            1.0,
+            theme.border_subtle,
+        );
+
+        let Some(ref ui_small) = self.ui_small_fmt else { return };
+        let Some(ref ui_bold) = self.ui_bold_fmt else { return };
+        let folder_lbl = active_folder_label(tab, vault_root);
+        let meta = ui.vault.active_note_meta.as_ref();
+        let pinned = meta.map(|m| m.pinned).unwrap_or(false);
+        let encrypted = meta.map(|m| m.encrypted).unwrap_or(false);
+
+        let (btns, _frect) = layout_action_buttons(x0, x1, y, &folder_lbl, ui.vault.voice_recording);
+        for b in btns {
+            let [bx, by, bw, bh] = b.rect;
+            match b.region {
+                HitRegion::FmtPinBtn => {
+                    if pinned {
+                        self.fill_rounded(dc, brush, bx, by, bw, bh, 6.0, theme.accent_soft);
+                    }
+                    draw_icon(
+                        dc,
+                        brush,
+                        rs,
+                        if pinned { IconKind::PinFilled } else { IconKind::Pin },
+                        bx + bw * 0.5,
+                        by + bh * 0.5,
+                        13.5,
+                        if pinned { theme.warn } else { theme.text_secondary },
+                        1.3,
+                    );
+                }
+                HitRegion::FmtLockBtn => {
+                    if encrypted {
+                        self.fill_rounded(dc, brush, bx, by, bw, bh, 6.0, theme.accent_soft);
+                    }
+                    draw_icon(
+                        dc,
+                        brush,
+                        rs,
+                        if encrypted { IconKind::Lock } else { IconKind::Unlock },
+                        bx + bw * 0.5,
+                        by + bh * 0.5,
+                        13.5,
+                        if encrypted { theme.accent } else { theme.text_secondary },
+                        1.3,
+                    );
+                }
+                HitRegion::FmtSourceBtn => {
+                    let active = tab.view_source;
+                    self.fill_rounded(
+                        dc,
+                        brush,
+                        bx,
+                        by,
+                        bw,
+                        bh,
+                        6.0,
+                        if active { theme.accent_soft } else { theme.input_bg },
+                    );
+                    draw_icon(
+                        dc,
+                        brush,
+                        rs,
+                        IconKind::Code,
+                        bx + 12.0,
+                        by + bh * 0.5,
+                        12.5,
+                        if active { theme.accent } else { theme.text_secondary },
+                        1.3,
+                    );
+                    self.draw_ui_text(
+                        dc,
+                        brush,
+                        ui_small,
+                        if active { "Clean" } else { "Source" },
+                        bx + 21.0,
+                        by,
+                        bx + bw - 4.0,
+                        by + bh,
+                        if active { theme.accent } else { theme.text_secondary },
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                    );
+                }
+                HitRegion::FmtFolderBtn => {
+                    let open = ui.popover == PopoverKind::MoveFolder;
+                    self.fill_rounded(
+                        dc,
+                        brush,
+                        bx,
+                        by,
+                        bw,
+                        bh,
+                        6.0,
+                        if open { theme.accent_soft } else { theme.input_bg },
+                    );
+                    draw_icon(
+                        dc,
+                        brush,
+                        rs,
+                        IconKind::Folder,
+                        bx + 13.0,
+                        by + bh * 0.5,
+                        13.0,
+                        theme.text_secondary,
+                        1.25,
+                    );
+                    self.draw_ui_text(
+                        dc,
+                        brush,
+                        ui_small,
+                        &folder_lbl,
+                        bx + 23.0,
+                        by,
+                        bx + bw - 16.0,
+                        by + bh,
+                        theme.text_secondary,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                    );
+                    draw_icon(
+                        dc,
+                        brush,
+                        rs,
+                        IconKind::ChevronDown,
+                        bx + bw - 10.0,
+                        by + bh * 0.5 + 0.5,
+                        10.0,
+                        theme.text_muted,
+                        1.3,
+                    );
+                }
+                HitRegion::FmtVoice => {
+                    if ui.vault.voice_recording {
+                        self.fill_rounded(dc, brush, bx, by, bw, bh, 6.0, hex(0xEF4444, 0.16));
+                        draw_icon(dc, brush, rs, IconKind::Stop, bx + 12.0, by + bh * 0.5, 11.0, theme.danger, 1.3);
+                        let tstr = format!("{:02}:{:02}", ui.vault.voice_secs / 60, ui.vault.voice_secs % 60);
+                        self.draw_ui_text(dc, brush, ui_small, &tstr, bx + 20.0, by, bx + bw - 6.0, by + bh, theme.danger, DWRITE_TEXT_ALIGNMENT_CENTER);
+                    } else {
+                        draw_icon(dc, brush, rs, IconKind::Mic, bx + bw * 0.5, by + bh * 0.5, 14.0, theme.text_secondary, 1.3);
+                    }
+                }
+                _ => {
+                    if let Some(ico) = b.icon {
+                        draw_icon(dc, brush, rs, ico, bx + bw * 0.5, by + bh * 0.5, 13.5, theme.text_secondary, 1.3);
+                    } else if !b.label.is_empty() {
+                        self.draw_ui_text(dc, brush, ui_bold, b.label, bx, by, bx + bw, by + bh, theme.text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn hit_test_action_bar(
+        &self,
+        x: f32,
+        y: f32,
+        tab: &TabDoc,
+        ui: &UiSnapshot,
+        vault_root: &Path,
+    ) -> Option<HitRegion> {
+        let m = self.last_metrics;
+        if m.action_bar_h <= 1.0 || y < m.editor_top || y >= m.editor_top + m.action_bar_h {
+            return None;
+        }
+        let x0 = m.vault_w;
+        let x1 = m.primary.x + m.primary.w;
+        if x < x0 || x > x1 {
+            return None;
+        }
+        let folder_lbl = active_folder_label(tab, vault_root);
+        let (btns, _) = layout_action_buttons(x0, x1, m.editor_top, &folder_lbl, ui.vault.voice_recording);
+        for b in btns {
+            let [bx, by, bw, bh] = b.rect;
+            if x >= bx && x <= bx + bw && y >= by && y <= by + bh {
+                return Some(b.region);
+            }
+        }
+        Some(HitRegion::OverlayBody)
+    }
+
+    pub(crate) unsafe fn draw_locked_note_screen(
+        &self,
+        dc: &ID2D1DeviceContext,
+        brush: &ID2D1SolidColorBrush,
+        rs: Option<&ID2D1StrokeStyle>,
+        x0: f32,
+        y0: f32,
+        w: f32,
+        h: f32,
+    ) {
+        let theme = self.theme;
+        self.fill_rect(dc, brush, x0, y0, w, h, theme.sheet_bg);
+        let Some(ref ui_title) = self.ui_h2_fmt else { return };
+        let Some(ref ui_small) = self.ui_small_fmt else { return };
+        let Some(ref ui_bold) = self.ui_bold_fmt else { return };
+
+        let cx = x0 + w * 0.5;
+        let cy = y0 + h * 0.44;
+        self.fill_rounded(dc, brush, cx - 24.0, cy - 66.0, 48.0, 48.0, 24.0, theme.accent_soft);
+        draw_icon(dc, brush, rs, IconKind::Lock, cx, cy - 42.0, 22.0, theme.accent, 1.5);
+        self.draw_ui_text(dc, brush, ui_title, "Locked Note", x0 + 24.0, cy - 10.0, x0 + w - 24.0, cy + 20.0, theme.text, DWRITE_TEXT_ALIGNMENT_CENTER);
+        self.draw_ui_text(dc, brush, ui_small, "Enter your password to view and edit this note.", x0 + 24.0, cy + 22.0, x0 + w - 24.0, cy + 44.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_CENTER);
+        self.fill_rounded(dc, brush, cx - 68.0, cy + 56.0, 136.0, 34.0, 17.0, theme.accent);
+        self.draw_ui_text(dc, brush, ui_bold, "Unlock Note", cx - 68.0, cy + 56.0, cx + 68.0, cy + 90.0, hex(0xFFFFFF, 1.0), DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+
+    pub(crate) unsafe fn draw_popover(
+        &self,
+        dc: &ID2D1DeviceContext,
+        brush: &ID2D1SolidColorBrush,
+        rs: Option<&ID2D1StrokeStyle>,
+        ui: &UiSnapshot,
+        metrics: &LayoutMetrics,
+    ) {
+        let theme = self.theme;
+        let Some(ref ui_small) = self.ui_small_fmt else { return };
+        let Some(ref ui_bold) = self.ui_bold_fmt else { return };
+
+        match ui.popover {
+            PopoverKind::None => {}
+            PopoverKind::ShareMenu => {
+                let pw = 216.0;
+                let row_h = 34.0;
+                let ph = 4.0 * row_h + 12.0;
+                let sx = metrics.share_btn[0] + metrics.share_btn[2] - pw;
+                let px = sx.clamp(12.0, (ui.width - pw - 12.0).max(12.0));
+                let py = metrics.share_btn[1] + metrics.share_btn[3] + 6.0;
+
+                self.fill_rounded(dc, brush, px + 2.0, py + 6.0, pw, ph, 10.0, theme.shadow);
+                self.fill_rounded(dc, brush, px, py, pw, ph, 10.0, theme.overlay_bg);
+                self.stroke_rounded(dc, brush, px, py, pw, ph, 10.0, theme.overlay_border, 1.0);
+
+                let rows = [
+                    (IconKind::Copy, "Copy Note as Image"),
+                    (IconKind::Image, "Save Image As…"),
+                    (IconKind::SaveAs, "Save Note As…"),
+                    (IconKind::FileText, "Copy Plain Text"),
+                ];
+                for (i, (ico, lbl)) in rows.iter().enumerate() {
+                    let ry = py + 6.0 + i as f32 * row_h;
+                    draw_icon(dc, brush, rs, *ico, px + 20.0, ry + row_h * 0.5, 14.0, theme.accent, 1.3);
+                    self.draw_ui_text(dc, brush, ui_small, lbl, px + 36.0, ry, px + pw - 12.0, ry + row_h, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
+                }
+            }
+            PopoverKind::MoveFolder => {
+                let count = 1 + ui.vault.folders.len().min(9);
+                let pw = 210.0;
+                let row_h = 30.0;
+                let ph = 28.0 + count as f32 * row_h + 8.0;
+                let px = (metrics.folder_btn[0] + metrics.folder_btn[2] - pw)
+                    .clamp(12.0, (ui.width - pw - 12.0).max(12.0));
+                let py = metrics.folder_btn[1] + metrics.folder_btn[3] + 6.0;
+
+                self.fill_rounded(dc, brush, px + 2.0, py + 6.0, pw, ph, 10.0, theme.shadow);
+                self.fill_rounded(dc, brush, px, py, pw, ph, 10.0, theme.overlay_bg);
+                self.stroke_rounded(dc, brush, px, py, pw, ph, 10.0, theme.overlay_border, 1.0);
+                self.draw_ui_text(dc, brush, ui_bold, "Move to Folder", px + 14.0, py + 6.0, px + pw - 12.0, py + 28.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
+
+                let ry0 = py + 30.0;
+                draw_icon(dc, brush, rs, IconKind::Notes, px + 20.0, ry0 + row_h * 0.5, 13.0, theme.accent, 1.3);
+                self.draw_ui_text(dc, brush, ui_small, "All Notes (Root)", px + 34.0, ry0, px + pw - 12.0, ry0 + row_h, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
+
+                for (i, f) in ui.vault.folders.iter().take(9).enumerate() {
+                    let ry = ry0 + (i + 1) as f32 * row_h;
+                    let ind = (f.depth.min(3) as f32) * 10.0;
+                    draw_icon(dc, brush, rs, IconKind::Folder, px + 20.0 + ind, ry + row_h * 0.5, 13.0, theme.text_secondary, 1.3);
+                    self.draw_ui_text(dc, brush, ui_small, &f.name, px + 34.0 + ind, ry, px + pw - 12.0, ry + row_h, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
+                }
+            }
+        }
+    }
+
+    pub(crate) unsafe fn draw_sketch_modal(
+        &self,
+        dc: &ID2D1DeviceContext,
+        brush: &ID2D1SolidColorBrush,
+        rs: Option<&ID2D1StrokeStyle>,
+        width: f32,
+        height: f32,
+        ui: &UiSnapshot,
+    ) {
+        let theme = self.theme;
+        self.fill_rect(dc, brush, 0.0, 0.0, width, height, hex(0x000000, 0.42));
+
+        let mw = (width - 80.0).clamp(440.0, 820.0);
+        let mh = (height - 80.0).clamp(360.0, 580.0);
+        let mx = (width - mw) * 0.5;
+        let my = (height - mh) * 0.5;
+
+        self.fill_rounded(dc, brush, mx + 2.0, my + 8.0, mw, mh, 14.0, theme.shadow);
+        self.fill_rounded(dc, brush, mx, my, mw, mh, 14.0, theme.overlay_bg);
+        self.stroke_rounded(dc, brush, mx, my, mw, mh, 14.0, theme.overlay_border, 1.0);
+
+        let Some(ref ui_card) = self.ui_card_title_fmt else { return };
+        let Some(ref ui_small) = self.ui_small_fmt else { return };
+        self.draw_ui_text(dc, brush, ui_card, "Sketch", mx + 20.0, my + 12.0, mx + 200.0, my + 38.0, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
+
+        // Paper area
+        let cx = mx + 18.0;
+        let cy = my + 48.0;
+        let cw = mw - 36.0;
+        let ch = mh - 114.0;
+        self.fill_rounded(dc, brush, cx, cy, cw, ch, 10.0, theme.sheet_bg);
+        self.stroke_rounded(dc, brush, cx, cy, cw, ch, 10.0, theme.border, 1.0);
+
+        match ui.vault.ink.paper {
+            PaperStyle::DotGrid => {
+                brush.SetColor(&theme.dot_grid);
+                let mut yy = cy + 16.0;
+                while yy < cy + ch - 8.0 {
+                    let mut xx = cx + 16.0;
+                    while xx < cx + cw - 8.0 {
+                        dc.FillRectangle(&D2D_RECT_F { left: xx, top: yy, right: xx + 1.5, bottom: yy + 1.5 }, brush);
+                        xx += 22.0;
+                    }
+                    yy += 22.0;
+                }
+            }
+            PaperStyle::Ruled => {
+                let mut ry = cy + 30.0;
+                while ry < cy + ch - 12.0 {
+                    self.fill_rect(dc, brush, cx + 18.0, ry, cw - 36.0, 1.0, theme.border_subtle);
+                    ry += 28.0;
+                }
+            }
+            PaperStyle::Blank => {}
+        }
+
+        dc.PushAxisAlignedClip(&D2D_RECT_F { left: cx + 2.0, top: cy + 2.0, right: cx + cw - 2.0, bottom: cy + ch - 2.0 }, D2D1_ANTIALIAS_MODE_ALIASED);
+        dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        for s in ui.vault.ink.strokes.iter().chain(ui.vault.ink.active_stroke.iter()) {
+            brush.SetColor(&hex(s.color_rgb, s.alpha));
+            if s.points.len() == 1 {
+                let (px, py) = s.points[0];
+                dc.FillEllipse(&D2D1_ELLIPSE { point: pt(cx + px, cy + py), radiusX: s.width * 0.5, radiusY: s.width * 0.5 }, brush);
+            } else {
+                for pair in s.points.windows(2) {
+                    dc.DrawLine(pt(cx + pair[0].0, cy + pair[0].1), pt(cx + pair[1].0, cy + pair[1].1), brush, s.width, rs);
+                }
+            }
+        }
+        dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+        dc.PopAxisAlignedClip();
+
+        // Bottom dock inside modal
+        let dy = my + mh - 54.0;
+        let mut tx = mx + 20.0;
+        for (idx, icon) in [(0u8, IconKind::Sketch), (1, IconKind::Bold), (2, IconKind::Eraser)] {
+            let active = ui.vault.ink.tool as u8 == idx;
+            self.fill_rounded(dc, brush, tx, dy + 6.0, 30.0, 30.0, 7.0, if active { theme.accent_soft } else { theme.input_bg });
+            draw_icon(dc, brush, rs, icon, tx + 15.0, dy + 21.0, 14.0, if active { theme.accent } else { theme.text_secondary }, 1.3);
+            tx += 34.0;
+        }
+        tx += 8.0;
+        for &rgb in INK_PALETTE {
+            let active = ui.vault.ink.color_rgb == rgb;
+            let cxd = tx + 10.0;
+            let cyd = dy + 21.0;
+            dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            if active {
+                brush.SetColor(&theme.text);
+                dc.DrawEllipse(&D2D1_ELLIPSE { point: pt(cxd, cyd), radiusX: 9.0, radiusY: 9.0 }, brush, 1.3, None);
+            }
+            brush.SetColor(&hex(rgb, 1.0));
+            dc.FillEllipse(&D2D1_ELLIPSE { point: pt(cxd, cyd), radiusX: 6.0, radiusY: 6.0 }, brush);
+            dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+            tx += 23.0;
+        }
+        tx += 10.0;
+        for (bw, lbl, ico) in [(48.0, "Paper", None), (30.0, "", Some(IconKind::Undo)), (44.0, "Clear", None)] {
+            self.fill_rounded(dc, brush, tx, dy + 7.0, bw, 28.0, 7.0, theme.input_bg);
+            if let Some(ic) = ico {
+                draw_icon(dc, brush, rs, ic, tx + 15.0, dy + 21.0, 13.0, theme.text_secondary, 1.3);
+            } else {
+                self.draw_ui_text(dc, brush, ui_small, lbl, tx, dy + 7.0, tx + bw, dy + 35.0, theme.text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
+            tx += bw + 6.0;
+        }
+
+        // Right-aligned Cancel + Insert Sketch
+        let ins_x = mx + mw - 108.0;
+        let can_x = ins_x - 66.0;
+        self.fill_rounded(dc, brush, can_x, dy + 7.0, 58.0, 28.0, 7.0, theme.input_bg);
+        self.draw_ui_text(dc, brush, ui_small, "Cancel", can_x, dy + 7.0, can_x + 58.0, dy + 35.0, theme.text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER);
+        self.fill_rounded(dc, brush, ins_x, dy + 7.0, 90.0, 28.0, 14.0, theme.accent);
+        self.draw_ui_text(dc, brush, ui_small, "Insert", ins_x, dy + 7.0, ins_x + 90.0, dy + 35.0, hex(0xFFFFFF, 1.0), DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+
+    pub(crate) unsafe fn draw_image_lightbox_bitmap(
+        &self,
+        dc: &ID2D1DeviceContext,
+        brush: &ID2D1SolidColorBrush,
+        width: f32,
+        height: f32,
+        lightbox: Option<&(windows::Win32::Graphics::Direct2D::ID2D1Bitmap1, u32, u32)>,
+    ) {
+        self.fill_rect(dc, brush, 0.0, 0.0, width, height, hex(0x000000, 0.78));
+        if let Some((bmp, iw, ih)) = lightbox {
+            let max_w = (width - 96.0).max(160.0);
+            let max_h = (height - 136.0).max(160.0);
+            let scale = (max_w / *iw as f32).min(max_h / *ih as f32).min(2.0);
+            let dw = *iw as f32 * scale;
+            let dh = *ih as f32 * scale;
+            let dx = (width - dw) * 0.5;
+            let dy = (height - 48.0 - dh) * 0.5;
+            dc.DrawBitmap(
+                bmp,
+                Some(&D2D_RECT_F { left: dx, top: dy, right: dx + dw, bottom: dy + dh }),
+                1.0,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                None,
+                None,
+            );
+        }
+        let bar_w = 248.0;
+        let bx = (width - bar_w) * 0.5;
+        let by = height - 62.0;
+        self.fill_rounded(dc, brush, bx, by, bar_w, 36.0, 18.0, self.theme.overlay_bg);
+        if let Some(ref ui_small) = self.ui_small_fmt {
+            self.draw_ui_text(dc, brush, ui_small, "Copy Image", bx + 8.0, by, bx + 92.0, by + 36.0, self.theme.text, DWRITE_TEXT_ALIGNMENT_CENTER);
+            self.draw_ui_text(dc, brush, ui_small, "Save As…", bx + 94.0, by, bx + 174.0, by + 36.0, self.theme.text, DWRITE_TEXT_ALIGNMENT_CENTER);
+            self.draw_ui_text(dc, brush, ui_small, "Close", bx + 176.0, by, bx + 240.0, by + 36.0, self.theme.accent, DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+    }
+
+    pub(crate) unsafe fn draw_modal_input_card(
+        &self,
+        dc: &ID2D1DeviceContext,
+        brush: &ID2D1SolidColorBrush,
+        rs: Option<&ID2D1StrokeStyle>,
+        width: f32,
+        ui: &UiSnapshot,
+    ) {
+        let theme = self.theme;
+        let pw = 480.0f32.min(width - 40.0);
+        let ph = 132.0;
+        let px = (width - pw) * 0.5;
+        let py = 74.0;
+
+        self.fill_rounded(dc, brush, px + 3.0, py + 10.0, pw, ph, 13.0, theme.shadow);
+        self.fill_rounded(dc, brush, px, py, pw, ph, 13.0, theme.overlay_bg);
+        self.stroke_rounded(dc, brush, px, py, pw, ph, 13.0, theme.overlay_border, 1.0);
+
+        let Some(ref ui_card) = self.ui_card_title_fmt else { return };
+        let Some(ref ui_small) = self.ui_small_fmt else { return };
+
+        let (ico, title, placeholder, hint, btn_label, is_pw) = match ui.overlay {
+            OverlayKind::LockNote => (
+                IconKind::Lock,
+                "Lock Note",
+                "Enter password…",
+                "Enter a password to protect this note",
+                "Lock",
+                true,
+            ),
+            OverlayKind::UnlockNote => (
+                IconKind::Lock,
+                "Unlock Note",
+                "Enter password…",
+                "Enter your password to open",
+                "Unlock",
+                true,
+            ),
+            OverlayKind::NewFolder => (
+                IconKind::FolderPlus,
+                "New Folder",
+                "Folder name…",
+                "Creates a folder in your Notes library",
+                "Create",
+                false,
+            ),
+            OverlayKind::RenameFolder => (
+                IconKind::Folder,
+                "Rename Folder",
+                "New folder name…",
+                "Press Enter to rename folder",
+                "Rename",
+                false,
+            ),
+            _ => (
+                IconKind::FileText,
+                "Quick Note",
+                "Write a quick note or reminder…",
+                "Saves directly to your Notes",
+                "Save",
+                false,
+            ),
+        };
+
+        draw_icon(dc, brush, rs, ico, px + 24.0, py + 24.0, 15.0, theme.accent, 1.4);
+        self.draw_ui_text(dc, brush, ui_card, title, px + 38.0, py + 12.0, px + pw - 110.0, py + 36.0, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
+
+        if ui.overlay == OverlayKind::QuickCapture {
+            let todo_on = ui.vault.quick_capture_todo;
+            self.fill_rounded(dc, brush, px + pw - 96.0, py + 12.0, 80.0, 24.0, 12.0, if todo_on { theme.accent_soft } else { theme.input_bg });
+            draw_icon(dc, brush, rs, IconKind::Tasks, px + pw - 82.0, py + 24.0, 12.0, if todo_on { theme.accent } else { theme.text_muted }, 1.25);
+            self.draw_ui_text(dc, brush, ui_small, "Task", px + pw - 72.0, py + 12.0, px + pw - 22.0, py + 36.0, if todo_on { theme.accent } else { theme.text_secondary }, DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+
+        self.fill_rounded(dc, brush, px + 16.0, py + 46.0, pw - 32.0, 40.0, 8.0, theme.input_bg);
+        self.stroke_rounded(dc, brush, px + 16.0, py + 46.0, pw - 32.0, 40.0, 8.0, D2D1_COLOR_F { a: 0.75, ..theme.accent }, 1.2);
+        let masked: String;
+        let disp = if ui.overlay_input.is_empty() {
+            placeholder
+        } else if is_pw {
+            masked = "•".repeat(ui.overlay_input.chars().count());
+            &masked
+        } else {
+            &ui.overlay_input
+        };
+        let col = if ui.overlay_input.is_empty() { theme.text_muted } else { theme.text };
+        self.draw_ui_text(dc, brush, ui_card, disp, px + 28.0, py + 46.0, px + pw - 28.0, py + 86.0, col, DWRITE_TEXT_ALIGNMENT_LEADING);
+
+        self.draw_ui_text(dc, brush, ui_small, hint, px + 18.0, py + 94.0, px + pw - 110.0, py + 118.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
+        self.fill_rounded(dc, brush, px + pw - 96.0, py + 94.0, 80.0, 26.0, 13.0, theme.accent);
+        self.draw_ui_text(dc, brush, ui_small, btn_label, px + pw - 96.0, py + 94.0, px + pw - 16.0, py + 120.0, hex(0xFFFFFF, 1.0), DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+
+    pub(crate) unsafe fn draw_inline_popup(
+        &self,
+        dc: &ID2D1DeviceContext,
+        brush: &ID2D1SolidColorBrush,
+        rs: Option<&ID2D1StrokeStyle>,
+        width: f32,
+        height: f32,
+        ui: &UiSnapshot,
+    ) {
+        if ui.popup.kind == EditorPopupKind::None {
+            return;
+        }
+        let theme = self.theme;
+        let Some(ref ui_small) = self.ui_small_fmt else { return };
+
+        let rows: Vec<(IconKind, String, String)> = match ui.popup.kind {
+            EditorPopupKind::Slash => filter_slash_options(&ui.popup.query)
+                .into_iter()
+                .take(8)
+                .map(|(_, o)| (slash_icon(o.id), o.label.to_owned(), o.hint.to_owned()))
+                .collect(),
+            EditorPopupKind::WikiLink => filter_wikilinks(ui)
+                .into_iter()
+                .map(|(t, rel)| (IconKind::Notes, t, rel))
+                .collect(),
+            EditorPopupKind::None => Vec::new(),
+        };
+        if rows.is_empty() {
+            return;
+        }
+
+        let pw = 286.0f32.min(width - 24.0);
+        let row_h = 30.0;
+        let ph = rows.len() as f32 * row_h + 14.0;
+        let px = ui.popup.anchor_x.clamp(12.0, (width - pw - 12.0).max(12.0));
+        let py = if ui.popup.anchor_y + ph + 10.0 < height - 24.0 {
+            ui.popup.anchor_y + 6.0
+        } else {
+            (ui.popup.anchor_y - ph - 24.0).max(44.0)
+        };
+
+        self.fill_rounded(dc, brush, px + 2.0, py + 8.0, pw, ph, 10.0, theme.shadow);
+        self.fill_rounded(dc, brush, px, py, pw, ph, 10.0, theme.overlay_bg);
+        self.stroke_rounded(dc, brush, px, py, pw, ph, 10.0, theme.overlay_border, 1.0);
+
+        let sel = ui.popup.selected.min(rows.len() - 1);
+        for (i, (icon, label, hint)) in rows.iter().enumerate() {
+            let ry = py + 7.0 + i as f32 * row_h;
+            if i == sel {
+                self.fill_rounded(dc, brush, px + 6.0, ry, pw - 12.0, row_h - 2.0, 6.0, theme.accent_soft);
+            }
+            draw_icon(dc, brush, rs, *icon, px + 20.0, ry + (row_h - 2.0) * 0.5, 13.5, if i == sel { theme.accent } else { theme.text_secondary }, 1.25);
+            self.draw_ui_text(dc, brush, ui_small, label, px + 34.0, ry, px + pw - 86.0, ry + row_h - 2.0, if i == sel { theme.text } else { theme.text_secondary }, DWRITE_TEXT_ALIGNMENT_LEADING);
+            self.draw_ui_text(dc, brush, ui_small, hint, px + pw - 84.0, ry, px + pw - 14.0, ry + row_h - 2.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
+        }
+    }
+
+    pub(crate) fn hit_test_modal_or_popover(
+        &self,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        ui: &UiSnapshot,
+    ) -> Option<HitRegion> {
+        let m = self.last_metrics;
+
+        if ui.overlay == OverlayKind::ImageLightbox {
+            let bar_w = 248.0;
+            let bx = (width - bar_w) * 0.5;
+            let by = height - 62.0;
+            if y >= by && y <= by + 36.0 && x >= bx && x <= bx + bar_w {
+                if x <= bx + 92.0 {
+                    return Some(HitRegion::LightboxCopy);
+                }
+                if x <= bx + 174.0 {
+                    return Some(HitRegion::LightboxSave);
+                }
+                return Some(HitRegion::LightboxClose);
+            }
+            return Some(HitRegion::LightboxClose);
+        }
+
+        if ui.overlay == OverlayKind::SketchModal {
+            let mw = (width - 80.0).clamp(440.0, 820.0);
+            let mh = (height - 80.0).clamp(360.0, 580.0);
+            let mx = (width - mw) * 0.5;
+            let my = (height - mh) * 0.5;
+            if x >= mx && x <= mx + mw && y >= my && y <= my + mh {
+                let dy = my + mh - 54.0;
+                if y >= dy && y <= dy + 42.0 {
+                    let ins_x = mx + mw - 108.0;
+                    let can_x = ins_x - 66.0;
+                    if x >= ins_x && x <= ins_x + 90.0 {
+                        return Some(HitRegion::VaultInkEmbed);
+                    }
+                    if x >= can_x && x <= can_x + 58.0 {
+                        return Some(HitRegion::VaultInkCancel);
+                    }
+                    let mut tx = mx + 20.0;
+                    for t in 0u8..3 {
+                        if x >= tx && x <= tx + 30.0 {
+                            return Some(HitRegion::VaultInkTool(t));
+                        }
+                        tx += 34.0;
+                    }
+                    tx += 8.0;
+                    for ci in 0..INK_PALETTE.len() {
+                        if x >= tx && x <= tx + 22.0 {
+                            return Some(HitRegion::VaultInkColor(ci));
+                        }
+                        tx += 23.0;
+                    }
+                    tx += 10.0;
+                    if x >= tx && x <= tx + 48.0 {
+                        return Some(HitRegion::VaultInkPaper);
+                    }
+                    tx += 54.0;
+                    if x >= tx && x <= tx + 30.0 {
+                        return Some(HitRegion::VaultInkUndo);
+                    }
+                    tx += 36.0;
+                    if x >= tx && x <= tx + 44.0 {
+                        return Some(HitRegion::VaultInkClear);
+                    }
+                }
+                let cx = mx + 18.0;
+                let cy = my + 48.0;
+                let cw = mw - 36.0;
+                let ch = mh - 114.0;
+                if x >= cx && x <= cx + cw && y >= cy && y <= cy + ch {
+                    return Some(HitRegion::VaultInkCanvas);
+                }
+                return Some(HitRegion::OverlayBody);
+            }
+            return Some(HitRegion::VaultInkCancel);
+        }
+
+        if matches!(
+            ui.overlay,
+            OverlayKind::QuickCapture
+                | OverlayKind::LockNote
+                | OverlayKind::UnlockNote
+                | OverlayKind::NewFolder
+                | OverlayKind::RenameFolder
+        ) {
+            let pw = 480.0f32.min(width - 40.0);
+            let ph = 132.0;
+            let px = (width - pw) * 0.5;
+            let py = 74.0;
+            if x >= px && x <= px + pw && y >= py && y <= py + ph {
+                if x >= px + pw - 96.0 && x <= px + pw - 16.0 {
+                    if ui.overlay == OverlayKind::QuickCapture && y >= py + 12.0 && y <= py + 36.0 {
+                        return Some(HitRegion::QuickCaptureTodoToggle);
+                    }
+                    if y >= py + 94.0 && y <= py + 120.0 {
+                        return Some(HitRegion::QuickCaptureSubmit);
+                    }
+                }
+                return Some(HitRegion::OverlayBody);
+            }
+        }
+
+        match ui.popover {
+            PopoverKind::ShareMenu => {
+                let pw = 216.0;
+                let row_h = 34.0;
+                let ph = 4.0 * row_h + 12.0;
+                let px = (m.share_btn[0] + m.share_btn[2] - pw).clamp(12.0, (width - pw - 12.0).max(12.0));
+                let py = m.share_btn[1] + m.share_btn[3] + 6.0;
+                if x >= px && x <= px + pw && y >= py && y <= py + ph {
+                    let slot = ((y - (py + 6.0)) / row_h).floor() as usize;
+                    return Some(match slot {
+                        0 => HitRegion::ShareCopyImage,
+                        1 => HitRegion::ShareSaveImage,
+                        2 => HitRegion::ShareSaveDoc,
+                        _ => HitRegion::ShareCopyText,
+                    });
+                }
+            }
+            PopoverKind::MoveFolder => {
+                let count = 1 + ui.vault.folders.len().min(9);
+                let pw = 210.0;
+                let row_h = 30.0;
+                let ph = 28.0 + count as f32 * row_h + 8.0;
+                let px = (m.folder_btn[0] + m.folder_btn[2] - pw).clamp(12.0, (width - pw - 12.0).max(12.0));
+                let py = m.folder_btn[1] + m.folder_btn[3] + 6.0;
+                if x >= px && x <= px + pw && y >= py && y <= py + ph {
+                    if y >= py + 30.0 {
+                        let slot = ((y - (py + 30.0)) / row_h).floor() as usize;
+                        if slot == 0 {
+                            return Some(HitRegion::MoveFolderItem(usize::MAX));
+                        }
+                        if slot - 1 < ui.vault.folders.len().min(9) {
+                            return Some(HitRegion::MoveFolderItem(slot - 1));
+                        }
+                    }
+                    return Some(HitRegion::OverlayBody);
+                }
+            }
+            PopoverKind::None => {}
+        }
+
+        if ui.popup.kind != EditorPopupKind::None {
+            let count = match ui.popup.kind {
+                EditorPopupKind::Slash => filter_slash_options(&ui.popup.query).len().min(8),
+                EditorPopupKind::WikiLink => filter_wikilinks(ui).len().min(8),
+                EditorPopupKind::None => 0,
+            };
+            if count > 0 {
+                let pw = 286.0f32.min(width - 24.0);
+                let row_h = 30.0;
+                let ph = count as f32 * row_h + 14.0;
+                let px = ui.popup.anchor_x.clamp(12.0, (width - pw - 12.0).max(12.0));
+                let py = if ui.popup.anchor_y + ph + 10.0 < height - 24.0 {
+                    ui.popup.anchor_y + 6.0
+                } else {
+                    (ui.popup.anchor_y - ph - 24.0).max(44.0)
+                };
+                if x >= px && x <= px + pw && y >= py && y <= py + ph {
+                    if y >= py + 7.0 {
+                        let slot = ((y - (py + 7.0)) / row_h) as usize;
+                        if slot < count {
+                            return Some(HitRegion::PopupRow(slot));
+                        }
+                    }
+                    return Some(HitRegion::OverlayBody);
+                }
+            }
+        }
+        None
+    }
+}

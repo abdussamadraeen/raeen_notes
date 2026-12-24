@@ -109,21 +109,21 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            theme: "graphite".to_owned(),
-            font_size: 14.0,
+            theme: "paper".to_owned(),
+            font_size: 14.5,
             word_wrap: true,
-            line_numbers: true,
+            line_numbers: false,
             markdown_tint: true,
             clean_markdown: true,
             tab_size: 4,
             use_spaces: true,
-            win_width: 1120,
-            win_height: 740,
+            win_width: 1320,
+            win_height: 820,
             win_x: None,
             win_y: None,
             maximized: false,
             vault_dir: None,
-            vault_open: false,
+            vault_open: true,
         }
     }
 }

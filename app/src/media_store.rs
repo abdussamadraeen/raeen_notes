@@ -1,16 +1,17 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use slate_core::parse_note_metadata;
+use slate_core::{parse_media_embed, parse_note_metadata};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::GENERIC_WRITE;
+use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Factory1, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_ITALIC,
@@ -18,110 +19,440 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_TEXT_METRICS,
     DWRITE_WORD_WRAPPING_WRAP,
 };
+use windows::Win32::Graphics::Gdi::{BITMAPFILEHEADER, BITMAPINFOHEADER, BI_BITFIELDS, BI_RGB};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppPBGRA,
-    IWICImagingFactory, WICBitmapCacheOnLoad, WICBitmapEncoderNoCache,
+    IWICBitmapSource, IWICImagingFactory, WICBitmapCacheOnLoad, WICBitmapEncoderNoCache,
+    WICDecodeMetadataCacheOnDemand,
 };
+use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, GetHGlobalFromStream};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
+    SetClipboardData,
+};
+use windows::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
+use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 
 use crate::crypto_lock::sha256_hex;
-use crate::theme::{get_theme, ThemeKind};
+use crate::editor_state::clean_markdown_text;
+use crate::theme::{get_theme, hex, ThemeKind};
 
-#[derive(Clone, Debug)]
-pub struct MediaGalleryItem {
-    pub kind: MediaKind,
-    pub rel_path: String,
-    pub abs_path: PathBuf,
-    pub name: String,
-    pub size_bytes: u64,
+#[inline]
+pub fn is_supported_image_ext(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif"
+    )
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MediaKind {
-    Image,
-    Sketch,
-    Audio,
-}
-
-/// Scans `<vault>/assets/` for images, vector sketches, and voice memos.
-pub fn scan_vault_media(vault_root: &Path) -> Vec<MediaGalleryItem> {
-    let assets = vault_root.join("assets");
-    let Ok(rd) = fs::read_dir(&assets) else {
-        return Vec::new();
-    };
-    let mut items = Vec::new();
-    for entry in rd.flatten() {
-        let p = entry.path();
-        let Ok(meta) = entry.metadata() else { continue };
-        if !meta.is_file() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let low = name.to_ascii_lowercase();
-        let kind = if low.ends_with(".ink.json") {
-            MediaKind::Sketch
-        } else if low.ends_with(".wav") || low.ends_with(".mp3") || low.ends_with(".m4a") {
-            MediaKind::Audio
-        } else if low.ends_with(".png")
-            || low.ends_with(".jpg")
-            || low.ends_with(".jpeg")
-            || low.ends_with(".webp")
-            || low.ends_with(".bmp")
-        {
-            MediaKind::Image
-        } else {
-            continue;
-        };
-        items.push(MediaGalleryItem {
-            kind,
-            rel_path: format!("assets/{name}"),
-            abs_path: p,
-            name,
-            size_bytes: meta.len(),
-        });
+pub fn resolve_note_asset(note_path: Option<&Path>, vault_root: &Path, target: &str) -> PathBuf {
+    let p = Path::new(target);
+    if p.is_absolute() {
+        return p.to_path_buf();
     }
-    items.sort_by(|a, b| b.name.cmp(&a.name));
-    items
+    if let Some(parent) = note_path.and_then(|np| np.parent()) {
+        let rel = parent.join(target);
+        if rel.exists() {
+            return rel;
+        }
+    }
+    vault_root.join(target)
 }
 
 /// Content-addressed copy of an image file into `<vault>/assets/<sha256_16>.<ext>`.
 pub fn import_image_dedup(vault_root: &Path, src: &Path) -> Result<(PathBuf, String), String> {
     let data = fs::read(src).map_err(|e| format!("read image failed: {e}"))?;
-    let hash = &sha256_hex(&data)[..16];
     let ext = src
         .extension()
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase())
-        .filter(|s| matches!(s.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp"))
+        .filter(|s| is_supported_image_ext(s))
         .unwrap_or_else(|| "png".to_owned());
+    import_image_bytes_dedup(vault_root, &data, &ext)
+}
+
+/// Content-addressed store of raw encoded image bytes into `<vault>/assets/<sha256_16>.<ext>`.
+pub fn import_image_bytes_dedup(
+    vault_root: &Path,
+    data: &[u8],
+    ext: &str,
+) -> Result<(PathBuf, String), String> {
+    if data.is_empty() {
+        return Err("empty image data".to_owned());
+    }
+    let hash = &sha256_hex(data)[..16];
+    let clean_ext = if is_supported_image_ext(ext) {
+        ext.to_ascii_lowercase()
+    } else {
+        "png".to_owned()
+    };
     let assets = vault_root.join("assets");
     fs::create_dir_all(&assets).map_err(|e| format!("create assets dir failed: {e}"))?;
-    let fname = format!("{hash}.{ext}");
+    let fname = format!("{hash}.{clean_ext}");
     let dst = assets.join(&fname);
     if !dst.exists() {
-        fs::write(&dst, &data).map_err(|e| format!("save asset failed: {e}"))?;
+        fs::write(&dst, data).map_err(|e| format!("save asset failed: {e}"))?;
     }
     Ok((dst, format!("assets/{fname}")))
 }
 
-#[derive(Clone)]
-enum CardBlock<'a> {
-    Gap(f32),
-    Divider,
-    Heading { text: &'a str, level: usize },
-    Bullet(&'a str),
-    Task { done: bool, text: &'a str },
-    Callout { is_warn: bool, text: &'a str },
-    Code(Vec<&'a str>),
-    Paragraph(&'a str),
+unsafe fn wic_factory() -> Result<IWICImagingFactory, String> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+            .map_err(|e| format!("WIC init failed: {e}"))
+    }
 }
 
-fn parse_card_blocks<'a>(body: &'a str, title: &str) -> Vec<CardBlock<'a>> {
+unsafe fn global_alloc_copy(bytes: &[u8]) -> Result<HGLOBAL, String> {
+    unsafe {
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes.len()).map_err(|e| format!("{e}"))?;
+        let ptr = GlobalLock(hmem) as *mut u8;
+        if ptr.is_null() {
+            return Err("GlobalLock failed".to_owned());
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+        let _ = GlobalUnlock(hmem);
+        Ok(hmem)
+    }
+}
+
+unsafe fn encode_wic_source_to_png(wic: &IWICImagingFactory, src: &IWICBitmapSource) -> Result<Vec<u8>, String> {
+    unsafe {
+        let mut w = 0u32;
+        let mut h = 0u32;
+        src.GetSize(&mut w, &mut h).map_err(|e| format!("{e}"))?;
+        let stream = CreateStreamOnHGlobal(HGLOBAL::default(), true).map_err(|e| format!("{e}"))?;
+        let encoder = wic
+            .CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())
+            .map_err(|e| format!("{e}"))?;
+        encoder
+            .Initialize(&stream, WICBitmapEncoderNoCache)
+            .map_err(|e| format!("{e}"))?;
+        let mut frame = None;
+        encoder
+            .CreateNewFrame(&mut frame, std::ptr::null_mut())
+            .map_err(|e| format!("{e}"))?;
+        let frame = frame.ok_or("null PNG frame")?;
+        frame.Initialize(None).map_err(|e| format!("{e}"))?;
+        frame.SetSize(w, h).map_err(|e| format!("{e}"))?;
+        let mut fmt = GUID_WICPixelFormat32bppPBGRA;
+        frame.SetPixelFormat(&mut fmt).map_err(|e| format!("{e}"))?;
+        frame.WriteSource(src, std::ptr::null()).map_err(|e| format!("{e}"))?;
+        frame.Commit().map_err(|e| format!("{e}"))?;
+        encoder.Commit().map_err(|e| format!("{e}"))?;
+        let hmem = GetHGlobalFromStream(&stream).map_err(|e| format!("{e}"))?;
+        let sz = GlobalSize(hmem);
+        let ptr = GlobalLock(hmem) as *const u8;
+        if ptr.is_null() || sz == 0 {
+            return Err("empty PNG output".to_owned());
+        }
+        let vec = std::slice::from_raw_parts(ptr, sz).to_vec();
+        let _ = GlobalUnlock(hmem);
+        Ok(vec)
+    }
+}
+
+unsafe fn wic_decode_source_pbgra(
+    _wic: &IWICImagingFactory,
+    src: &IWICBitmapSource,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    unsafe {
+        let converter = windows::Win32::Graphics::Imaging::WICConvertBitmapSource(
+            &GUID_WICPixelFormat32bppPBGRA,
+            src,
+        )
+        .map_err(|e| format!("WICConvertBitmapSource failed: {e}"))?;
+        let mut w = 0u32;
+        let mut h = 0u32;
+        converter.GetSize(&mut w, &mut h).map_err(|e| format!("{e}"))?;
+        if w == 0 || h == 0 || w > 16384 || h > 16384 {
+            return Err("invalid image dimensions".to_owned());
+        }
+        let stride = w * 4;
+        let mut buf = vec![0u8; (stride * h) as usize];
+        converter
+            .CopyPixels(std::ptr::null(), stride, &mut buf)
+            .map_err(|e| format!("CopyPixels failed: {e}"))?;
+        Ok((buf, w, h))
+    }
+}
+
+/// Decodes any WIC-supported image file (`.png`, `.jpg`, `.webp`, `.bmp`, `.gif`) into premultiplied 32bpp BGRA.
+pub fn decode_image_pbgra(path: &Path) -> Result<(Vec<u8>, u32, u32), String> {
+    unsafe {
+        let wic = wic_factory()?;
+        let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+        let decoder = wic
+            .CreateDecoderFromFilename(
+                PCWSTR(wide.as_ptr()),
+                None,
+                windows::Win32::Foundation::GENERIC_READ,
+                WICDecodeMetadataCacheOnDemand,
+            )
+            .map_err(|e| format!("decode image failed: {e}"))?;
+        let frame = decoder.GetFrame(0).map_err(|e| format!("{e}"))?;
+        let src: IWICBitmapSource = windows::core::Interface::cast(&frame).map_err(|e| format!("{e}"))?;
+        wic_decode_source_pbgra(&wic, &src)
+    }
+}
+
+/// Saves any WIC-decoded image asset (`src`) cleanly as a real PNG file at `dst`.
+pub fn save_image_as_png(src: &Path, dst: &Path) -> Result<(), String> {
+    let src_ext = src.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    let dst_ext = dst.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    if src_ext == "png" && (dst_ext.is_empty() || dst_ext == "png") {
+        fs::copy(src, dst).map_err(|e| format!("copy PNG failed: {e}"))?;
+        return Ok(());
+    }
+    let (pbgra, w, h) = decode_image_pbgra(src)?;
+    unsafe {
+        let wic = wic_factory()?;
+        let mem_bmp = wic
+            .CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat32bppPBGRA, w * 4, &pbgra)
+            .map_err(|e| format!("{e}"))?;
+        let mem_src: IWICBitmapSource =
+            windows::core::Interface::cast(&mem_bmp).map_err(|e| format!("{e}"))?;
+        let png = encode_wic_source_to_png(&wic, &mem_src)?;
+        fs::write(dst, &png).map_err(|e| format!("write PNG failed: {e}"))
+    }
+}
+
+unsafe fn read_dib_to_png_bytes(dib: &[u8]) -> Result<Vec<u8>, String> {
+    if dib.len() < std::mem::size_of::<BITMAPINFOHEADER>() {
+        return Err("invalid DIB size".to_owned());
+    }
+    let bih = unsafe { std::ptr::read_unaligned(dib.as_ptr() as *const BITMAPINFOHEADER) };
+    let mut header_bytes = bih.biSize as usize;
+    if header_bytes < 40 || header_bytes > dib.len() {
+        header_bytes = 40;
+    }
+    let colors_used = if bih.biClrUsed != 0 {
+        bih.biClrUsed as usize
+    } else if bih.biBitCount <= 8 {
+        1usize << bih.biBitCount
+    } else {
+        0
+    };
+    let bitfields_bytes = if bih.biSize == 40 && bih.biCompression == BI_BITFIELDS.0 {
+        12
+    } else {
+        0
+    };
+    let offset = 14 + header_bytes + colors_used * 4 + bitfields_bytes;
+    let total_sz = 14 + dib.len();
+    let bfh = BITMAPFILEHEADER {
+        bfType: 0x4D42, // 'BM'
+        bfSize: total_sz as u32,
+        bfReserved1: 0,
+        bfReserved2: 0,
+        bfOffBits: offset.min(total_sz) as u32,
+    };
+    let mut bmp_bytes = Vec::with_capacity(total_sz);
+    let bfh_slice = unsafe {
+        std::slice::from_raw_parts(
+            (&bfh as *const BITMAPFILEHEADER) as *const u8,
+            std::mem::size_of::<BITMAPFILEHEADER>(),
+        )
+    };
+    bmp_bytes.extend_from_slice(bfh_slice);
+    bmp_bytes.extend_from_slice(dib);
+
+    unsafe {
+        let wic = wic_factory()?;
+        let hmem = global_alloc_copy(&bmp_bytes)?;
+        let stream = CreateStreamOnHGlobal(hmem, true).map_err(|e| format!("{e}"))?;
+        let decoder = wic
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+            .map_err(|e| format!("{e}"))?;
+        let frame = decoder.GetFrame(0).map_err(|e| format!("{e}"))?;
+        let src: IWICBitmapSource = windows::core::Interface::cast(&frame).map_err(|e| format!("{e}"))?;
+        let (pbgra, w, h) = wic_decode_source_pbgra(&wic, &src)?;
+        let mem_bmp = wic
+            .CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat32bppPBGRA, w * 4, &pbgra)
+            .map_err(|e| format!("{e}"))?;
+        let mem_src: IWICBitmapSource = windows::core::Interface::cast(&mem_bmp).map_err(|e| format!("{e}"))?;
+        encode_wic_source_to_png(&wic, &mem_src)
+    }
+}
+
+/// Pastes an image from Windows Clipboard (`PNG`, `CF_DIBV5`/`CF_DIB`, or `CF_HDROP` image file)
+/// directly into `<vault_root>/assets/<sha256_16>.<ext>` just like Word / Apple Notes.
+pub fn clipboard_paste_image_to_vault(hwnd: HWND, vault_root: &Path) -> Option<(PathBuf, String)> {
+    const CF_DIB: u32 = 8;
+    const CF_HDROP: u32 = 15;
+    const CF_DIBV5: u32 = 17;
+
+    unsafe {
+        if OpenClipboard(Some(hwnd)).is_err() {
+            return None;
+        }
+        let mut result: Option<(PathBuf, String)> = None;
+
+        // 1. Registered "PNG" format (browsers, Snipping Tool Win+Shift+S, etc.)
+        let cf_png = RegisterClipboardFormatW(w!("PNG"));
+        if cf_png != 0 {
+            if let Ok(h) = GetClipboardData(cf_png) {
+                let hmem = HGLOBAL(h.0);
+                let sz = GlobalSize(hmem);
+                let ptr = GlobalLock(hmem) as *const u8;
+                if !ptr.is_null() && sz >= 8 {
+                    let bytes = std::slice::from_raw_parts(ptr, sz).to_vec();
+                    let _ = GlobalUnlock(hmem);
+                    if let Ok(saved) = import_image_bytes_dedup(vault_root, &bytes, "png") {
+                        result = Some(saved);
+                    }
+                } else if !ptr.is_null() {
+                    let _ = GlobalUnlock(hmem);
+                }
+            }
+        }
+
+        // 2. CF_DIBV5 / CF_DIB bitmap
+        if result.is_none() {
+            for fmt in [CF_DIBV5, CF_DIB] {
+                if let Ok(h) = GetClipboardData(fmt) {
+                    let hmem = HGLOBAL(h.0);
+                    let sz = GlobalSize(hmem);
+                    let ptr = GlobalLock(hmem) as *const u8;
+                    if !ptr.is_null() && sz >= 40 {
+                        let dib = std::slice::from_raw_parts(ptr, sz).to_vec();
+                        let _ = GlobalUnlock(hmem);
+                        if let Ok(png) = read_dib_to_png_bytes(&dib) {
+                            if let Ok(saved) = import_image_bytes_dedup(vault_root, &png, "png") {
+                                result = Some(saved);
+                                break;
+                            }
+                        }
+                    } else if !ptr.is_null() {
+                        let _ = GlobalUnlock(hmem);
+                    }
+                }
+            }
+        }
+
+        // 3. Copied image file(s) from Windows Explorer (`CF_HDROP`)
+        if result.is_none() {
+            if let Ok(h) = GetClipboardData(CF_HDROP) {
+                let hdrop = HDROP(h.0);
+                let count = DragQueryFileW(hdrop, u32::MAX, None);
+                if count > 0 {
+                    let mut buf = vec![0u16; 1024];
+                    let len = DragQueryFileW(hdrop, 0, Some(&mut buf));
+                    if len > 0 {
+                        let p = PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
+                        let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+                        if is_supported_image_ext(ext) {
+                            if let Ok(saved) = import_image_dedup(vault_root, &p) {
+                                result = Some(saved);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+/// Writes BOTH `PNG` and `CF_DIB` formats onto the Windows Clipboard so any app
+/// (Word, WhatsApp, Paint, Discord, Slack, Chrome) pastes cleanly.
+pub fn clipboard_write_pbgra_and_png(
+    hwnd: HWND,
+    pbgra: &[u8],
+    w: u32,
+    h: u32,
+    png_bytes: &[u8],
+) -> Result<(), String> {
+    const CF_DIB: u32 = 8;
+    if w == 0 || h == 0 || pbgra.len() < (w * h * 4) as usize {
+        return Err("invalid pixel buffer".to_owned());
+    }
+    let bih = BITMAPINFOHEADER {
+        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: w as i32,
+        biHeight: h as i32, // bottom-up positive height
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB.0,
+        biSizeImage: w * h * 4,
+        ..Default::default()
+    };
+    let mut dib = Vec::with_capacity(40 + (w * h * 4) as usize);
+    let bih_slice = unsafe {
+        std::slice::from_raw_parts((&bih as *const BITMAPINFOHEADER) as *const u8, 40)
+    };
+    dib.extend_from_slice(bih_slice);
+    let row_bytes = (w * 4) as usize;
+    for y in (0..h as usize).rev() {
+        let row = &pbgra[y * row_bytes..(y + 1) * row_bytes];
+        for px in row.chunks_exact(4) {
+            dib.push(px[0]);
+            dib.push(px[1]);
+            dib.push(px[2]);
+            dib.push(255);
+        }
+    }
+
+    unsafe {
+        OpenClipboard(Some(hwnd)).map_err(|_| "Could not open clipboard".to_owned())?;
+        let _ = EmptyClipboard();
+        let cf_png = RegisterClipboardFormatW(w!("PNG"));
+        if cf_png != 0 && !png_bytes.is_empty() {
+            if let Ok(hmem) = global_alloc_copy(png_bytes) {
+                let _ = SetClipboardData(cf_png, Some(HANDLE(hmem.0)));
+            }
+        }
+        if let Ok(hdib) = global_alloc_copy(&dib) {
+            let _ = SetClipboardData(CF_DIB, Some(HANDLE(hdib.0)));
+        }
+        let _ = CloseClipboard();
+    }
+    Ok(())
+}
+
+pub fn clipboard_copy_image_file(hwnd: HWND, path: &Path) -> Result<(), String> {
+    let (pbgra, w, h) = decode_image_pbgra(path)?;
+    let png = unsafe {
+        let wic = wic_factory()?;
+        let mem = wic
+            .CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat32bppPBGRA, w * 4, &pbgra)
+            .map_err(|e| format!("{e}"))?;
+        let src: IWICBitmapSource = windows::core::Interface::cast(&mem).map_err(|e| format!("{e}"))?;
+        encode_wic_source_to_png(&wic, &src)?
+    };
+    clipboard_write_pbgra_and_png(hwnd, &pbgra, w, h, &png)
+}
+
+#[derive(Clone)]
+enum CardBlock {
+    Gap(f32),
+    Divider,
+    Heading { text: String, level: usize },
+    Bullet(String),
+    Task { done: bool, text: String },
+    Callout { is_warn: bool, text: String },
+    Code(Vec<String>),
+    Image { path: PathBuf },
+    Paragraph(String),
+}
+
+fn parse_card_blocks(
+    body: &str,
+    title: &str,
+    note_path: Option<&Path>,
+    vault_root: &Path,
+) -> Vec<CardBlock> {
     let mut blocks = Vec::new();
     let mut in_fence = false;
-    let mut code_lines: Vec<&'a str> = Vec::new();
+    let mut code_lines: Vec<String> = Vec::new();
     let mut skipped_title = false;
     for raw in body.lines() {
         let t = raw.trim();
@@ -137,7 +468,7 @@ fn parse_card_blocks<'a>(body: &'a str, title: &str) -> Vec<CardBlock<'a>> {
             continue;
         }
         if in_fence {
-            code_lines.push(raw);
+            code_lines.push(raw.to_owned());
             continue;
         }
         if t.is_empty() {
@@ -150,9 +481,17 @@ fn parse_card_blocks<'a>(body: &'a str, title: &str) -> Vec<CardBlock<'a>> {
             blocks.push(CardBlock::Divider);
             continue;
         }
+        if let Some((_alt, target)) = parse_media_embed(t) {
+            let low = target.to_ascii_lowercase();
+            let resolved = resolve_note_asset(note_path, vault_root, &target);
+            if !low.ends_with(".wav") && !low.ends_with(".ink.json") && resolved.exists() {
+                blocks.push(CardBlock::Image { path: resolved });
+                continue;
+            }
+        }
         if t.starts_with('#') {
             let lvl = t.bytes().take_while(|&b| b == b'#').count().min(4);
-            let txt = t[lvl..].trim();
+            let txt = clean_markdown_text(t[lvl..].trim(), false);
             if !txt.is_empty() {
                 if !skipped_title && lvl == 1 && txt.eq_ignore_ascii_case(title.trim()) {
                     skipped_title = true;
@@ -171,22 +510,22 @@ fn parse_card_blocks<'a>(body: &'a str, title: &str) -> Vec<CardBlock<'a>> {
                 .or_else(|| after.strip_prefix("[!WARNING] "))
                 .or_else(|| after.strip_prefix("[!CAUTION] "))
                 .unwrap_or(after);
-            blocks.push(CardBlock::Callout { is_warn, text: clean });
+            blocks.push(CardBlock::Callout { is_warn, text: clean_markdown_text(clean, false) });
             continue;
         }
         if let Some(rest) = t.strip_prefix("- [x] ").or_else(|| t.strip_prefix("- [X] ")) {
-            blocks.push(CardBlock::Task { done: true, text: rest });
+            blocks.push(CardBlock::Task { done: true, text: clean_markdown_text(rest, false) });
             continue;
         }
         if let Some(rest) = t.strip_prefix("- [ ] ") {
-            blocks.push(CardBlock::Task { done: false, text: rest });
+            blocks.push(CardBlock::Task { done: false, text: clean_markdown_text(rest, false) });
             continue;
         }
         if let Some(rest) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
-            blocks.push(CardBlock::Bullet(rest));
+            blocks.push(CardBlock::Bullet(clean_markdown_text(rest, false)));
             continue;
         }
-        blocks.push(CardBlock::Paragraph(t));
+        blocks.push(CardBlock::Paragraph(clean_markdown_text(t, false)));
     }
     if !code_lines.is_empty() {
         blocks.push(CardBlock::Code(code_lines));
@@ -194,7 +533,12 @@ fn parse_card_blocks<'a>(body: &'a str, title: &str) -> Vec<CardBlock<'a>> {
     blocks
 }
 
-unsafe fn measure_wrapped_h(dwrite: &IDWriteFactory, fmt: &IDWriteTextFormat, text: &str, max_w: f32) -> f32 {
+unsafe fn measure_wrapped_h(
+    dwrite: &IDWriteFactory,
+    fmt: &IDWriteTextFormat,
+    text: &str,
+    max_w: f32,
+) -> f32 {
     let u16s: Vec<u16> = text.encode_utf16().collect();
     if u16s.is_empty() {
         return 26.0;
@@ -210,100 +554,58 @@ unsafe fn measure_wrapped_h(dwrite: &IDWriteFactory, fmt: &IDWriteTextFormat, te
     }
 }
 
-/// Smartisan / Xiaomi style **Long Shareable PNG Card Export** rendered cleanly
-/// offscreen with Direct2D + DirectWrite + WIC (`0 KB` third-party image libraries!).
-pub fn export_note_to_png_card(
+/// Renders a clean shareable long image of a note (including inline photos) returning
+/// `(pbgra_pixels, png_bytes, width, height)` for Clipboard copy OR File Save.
+pub fn render_note_to_card_buffers(
     d2d: &ID2D1Factory1,
     dwrite: &IDWriteFactory,
     markdown: &str,
     fallback_title: &str,
+    note_path: Option<&Path>,
+    vault_root: &Path,
     theme_kind: ThemeKind,
-    out_path: &Path,
-) -> Result<PathBuf, String> {
+) -> Result<(Vec<u8>, Vec<u8>, u32, u32), String> {
     let parsed = parse_note_metadata(markdown, fallback_title);
     let theme = get_theme(theme_kind);
     let width = 1080u32;
     let content_x = 96.0f32;
     let content_w = width as f32 - content_x * 2.0;
 
-    let blocks = parse_card_blocks(&parsed.body, &parsed.title);
+    let blocks = parse_card_blocks(&parsed.body, &parsed.title, note_path, vault_root);
+    let mut decoded_imgs: Vec<Option<(Vec<u8>, u32, u32)>> = vec![None; blocks.len()];
+    for (i, blk) in blocks.iter().enumerate() {
+        if let CardBlock::Image { path } = blk {
+            decoded_imgs[i] = decode_image_pbgra(path).ok();
+        }
+    }
 
     unsafe {
         let title_fmt = dwrite
-            .CreateTextFormat(
-                w!("Segoe UI"),
-                None,
-                DWRITE_FONT_WEIGHT_BOLD,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                44.0,
-                w!("en-us"),
-            )
+            .CreateTextFormat(w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 44.0, w!("en-us"))
             .map_err(|e| format!("{e}"))?;
         let h2_fmt = dwrite
-            .CreateTextFormat(
-                w!("Segoe UI"),
-                None,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                29.0,
-                w!("en-us"),
-            )
+            .CreateTextFormat(w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 29.0, w!("en-us"))
             .map_err(|e| format!("{e}"))?;
         let body_fmt = dwrite
-            .CreateTextFormat(
-                w!("Segoe UI"),
-                None,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                23.5,
-                w!("en-us"),
-            )
+            .CreateTextFormat(w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 23.5, w!("en-us"))
             .map_err(|e| format!("{e}"))?;
         let italic_fmt = dwrite
-            .CreateTextFormat(
-                w!("Segoe UI"),
-                None,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_FONT_STYLE_ITALIC,
-                DWRITE_FONT_STRETCH_NORMAL,
-                22.5,
-                w!("en-us"),
-            )
+            .CreateTextFormat(w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STRETCH_NORMAL, 22.5, w!("en-us"))
             .map_err(|e| format!("{e}"))?;
         let code_fmt = dwrite
-            .CreateTextFormat(
-                w!("Cascadia Mono"),
-                None,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                20.5,
-                w!("en-us"),
-            )
+            .CreateTextFormat(w!("Cascadia Mono"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 20.5, w!("en-us"))
             .map_err(|e| format!("{e}"))?;
         let meta_fmt = dwrite
-            .CreateTextFormat(
-                w!("Segoe UI"),
-                None,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                17.5,
-                w!("en-us"),
-            )
+            .CreateTextFormat(w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 17.5, w!("en-us"))
             .map_err(|e| format!("{e}"))?;
         for f in [&title_fmt, &h2_fmt, &body_fmt, &italic_fmt, &code_fmt] {
             let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
         }
 
-        // Pass 1: measure true dynamic height so zero lines clip or overflow!
         let title_h = measure_wrapped_h(dwrite, &title_fmt, &parsed.title, content_w);
         let mut cursor_y = 98.0 + title_h + 10.0 + 36.0 + 28.0;
         let mut block_heights: Vec<f32> = Vec::with_capacity(blocks.len());
-        for blk in &blocks {
+        for (i, blk) in blocks.iter().enumerate() {
             let bh = match blk {
                 CardBlock::Gap(g) => *g,
                 CardBlock::Divider => 30.0,
@@ -312,29 +614,29 @@ pub fn export_note_to_png_card(
                     measure_wrapped_h(dwrite, f, text, content_w) + 12.0
                 }
                 CardBlock::Bullet(t) => measure_wrapped_h(dwrite, &body_fmt, t, content_w - 28.0) + 10.0,
-                CardBlock::Task { text, .. } => {
-                    measure_wrapped_h(dwrite, &body_fmt, text, content_w - 40.0) + 12.0
-                }
-                CardBlock::Callout { text, .. } => {
-                    measure_wrapped_h(dwrite, &italic_fmt, text, content_w - 48.0) + 32.0
-                }
+                CardBlock::Task { text, .. } => measure_wrapped_h(dwrite, &body_fmt, text, content_w - 40.0) + 12.0,
+                CardBlock::Callout { text, .. } => measure_wrapped_h(dwrite, &italic_fmt, text, content_w - 48.0) + 32.0,
                 CardBlock::Code(lines) => {
                     let joined = lines.join("\n");
                     measure_wrapped_h(dwrite, &code_fmt, &joined, content_w - 44.0) + 38.0
                 }
-                CardBlock::Paragraph(t) => {
-                    measure_wrapped_h(dwrite, &body_fmt, t, content_w) + 10.0
+                CardBlock::Image { .. } => {
+                    if let Some((_, iw, ih)) = &decoded_imgs[i] {
+                        let scale = (content_w / *iw as f32).min(1.0);
+                        let dh = (*ih as f32 * scale).clamp(80.0, 680.0);
+                        dh + 24.0
+                    } else {
+                        0.0
+                    }
                 }
+                CardBlock::Paragraph(t) => measure_wrapped_h(dwrite, &body_fmt, t, content_w) + 10.0,
             };
             block_heights.push(bh);
             cursor_y += bh;
         }
-        let est_h = (cursor_y + 124.0).ceil().clamp(520.0, 6400.0) as u32;
+        let est_h = (cursor_y + 120.0).ceil().clamp(480.0, 7200.0) as u32;
 
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let wic: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
-                .map_err(|e| format!("WIC init failed: {e}"))?;
+        let wic = wic_factory()?;
         let bmp = wic
             .CreateBitmap(width, est_h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)
             .map_err(|e| format!("CreateBitmap failed: {e}"))?;
@@ -352,160 +654,86 @@ pub fn export_note_to_png_card(
         let rt = d2d
             .CreateWicBitmapRenderTarget(&bmp, &rt_props)
             .map_err(|e| format!("CreateWicBitmapRenderTarget failed: {e}"))?;
-        let brush = rt
-            .CreateSolidColorBrush(&theme.text, None)
-            .map_err(|e| format!("brush failed: {e}"))?;
+        let brush = rt.CreateSolidColorBrush(&theme.text, None).map_err(|e| format!("{e}"))?;
 
         rt.BeginDraw();
         rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         rt.Clear(Some(&theme.rail_bg));
 
-        // Editorial card frame with inset rounded top accent bar (zero corner bleed)
         let card_rect = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: 48.0,
-                top: 48.0,
-                right: width as f32 - 48.0,
-                bottom: est_h as f32 - 48.0,
-            },
-            radiusX: 24.0,
-            radiusY: 24.0,
+            rect: D2D_RECT_F { left: 44.0, top: 44.0, right: width as f32 - 44.0, bottom: est_h as f32 - 44.0 },
+            radiusX: 22.0,
+            radiusY: 22.0,
         };
         brush.SetColor(&theme.sheet_bg);
         rt.FillRoundedRectangle(&card_rect, &brush);
         brush.SetColor(&theme.border);
         rt.DrawRoundedRectangle(&card_rect, &brush, 1.5, None);
-        brush.SetColor(&theme.card_accent(parsed.color));
-        rt.FillRoundedRectangle(
-            &D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: 88.0,
-                    top: 48.0,
-                    right: width as f32 - 88.0,
-                    bottom: 53.0,
-                },
-                radiusX: 2.5,
-                radiusY: 2.5,
-            },
-            &brush,
-        );
 
-        // Title
         let tw: Vec<u16> = parsed.title.encode_utf16().collect();
         brush.SetColor(&theme.md_heading);
         rt.DrawText(
             &tw,
             &title_fmt,
-            &D2D_RECT_F {
-                left: content_x,
-                top: 98.0,
-                right: content_x + content_w,
-                bottom: 98.0 + title_h + 12.0,
-            },
+            &D2D_RECT_F { left: content_x, top: 94.0, right: content_x + content_w, bottom: 94.0 + title_h + 12.0 },
             &brush,
             D2D1_DRAW_TEXT_OPTIONS_CLIP,
             DWRITE_MEASURING_MODE_NATURAL,
         );
 
-        // Tags & reading metadata
-        let meta_y = 98.0 + title_h + 10.0;
-        let tag_str = if parsed.tags.is_empty() {
-            format!("{} words  ·  {} min read", parsed.word_count, parsed.reading_mins)
+        let meta_y = 94.0 + title_h + 10.0;
+        let words_str = if parsed.tags.is_empty() {
+            format!("{} words", parsed.word_count)
         } else {
-            let tg = parsed
-                .tags
-                .iter()
-                .take(5)
-                .map(|t| format!("#{t}"))
-                .collect::<Vec<_>>()
-                .join("  ");
+            let tg = parsed.tags.iter().take(5).map(|t| format!("#{t}")).collect::<Vec<_>>().join("  ");
             format!("{tg}   ·   {} words", parsed.word_count)
         };
-        let mw: Vec<u16> = tag_str.encode_utf16().collect();
-        brush.SetColor(&theme.card_accent(parsed.color));
+        let mw: Vec<u16> = words_str.encode_utf16().collect();
+        brush.SetColor(&theme.text_muted);
         rt.DrawText(
             &mw,
             &meta_fmt,
-            &D2D_RECT_F {
-                left: content_x,
-                top: meta_y,
-                right: content_x + content_w,
-                bottom: meta_y + 32.0,
-            },
+            &D2D_RECT_F { left: content_x, top: meta_y, right: content_x + content_w, bottom: meta_y + 30.0 },
             &brush,
             D2D1_DRAW_TEXT_OPTIONS_CLIP,
             DWRITE_MEASURING_MODE_NATURAL,
         );
 
-        // Body blocks
-        let mut y = meta_y + 64.0;
-        for (blk, &bh) in blocks.iter().zip(block_heights.iter()) {
-            if y > est_h as f32 - 120.0 {
+        let mut y = meta_y + 56.0;
+        for (i, (blk, &bh)) in blocks.iter().zip(block_heights.iter()).enumerate() {
+            if y > est_h as f32 - 110.0 {
                 break;
             }
             match blk {
                 CardBlock::Gap(_) => {}
                 CardBlock::Divider => {
                     brush.SetColor(&theme.border);
-                    rt.FillRectangle(
-                        &D2D_RECT_F {
-                            left: content_x,
-                            top: y + bh * 0.5 - 0.75,
-                            right: content_x + content_w,
-                            bottom: y + bh * 0.5 + 0.75,
-                        },
-                        &brush,
-                    );
+                    rt.FillRectangle(&D2D_RECT_F { left: content_x, top: y + bh * 0.5, right: content_x + content_w, bottom: y + bh * 0.5 + 1.5 }, &brush);
                 }
                 CardBlock::Heading { text, level } => {
                     let f = if *level <= 2 { &h2_fmt } else { &body_fmt };
                     let lw: Vec<u16> = text.encode_utf16().collect();
                     brush.SetColor(&theme.md_heading);
-                    rt.DrawText(
-                        &lw,
-                        f,
-                        &D2D_RECT_F { left: content_x, top: y + 4.0, right: content_x + content_w, bottom: y + bh + 6.0 },
-                        &brush,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                        DWRITE_MEASURING_MODE_NATURAL,
-                    );
+                    rt.DrawText(&lw, f, &D2D_RECT_F { left: content_x, top: y + 4.0, right: content_x + content_w, bottom: y + bh + 6.0 }, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
                 }
                 CardBlock::Bullet(text) => {
                     rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                    brush.SetColor(&theme.card_accent(parsed.color));
-                    rt.FillEllipse(
-                        &D2D1_ELLIPSE {
-                            point: crate::screen_painter::pt(content_x + 8.0, y + 17.0),
-                            radiusX: 4.5,
-                            radiusY: 4.5,
-                        },
-                        &brush,
-                    );
+                    brush.SetColor(&theme.accent);
+                    rt.FillEllipse(&D2D1_ELLIPSE { point: crate::screen_painter::pt(content_x + 8.0, y + 17.0), radiusX: 4.5, radiusY: 4.5 }, &brush);
                     rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
                     let lw: Vec<u16> = text.encode_utf16().collect();
-                    brush.SetColor(&D2D1_COLOR_F { ..theme.text });
-                    rt.DrawText(
-                        &lw,
-                        &body_fmt,
-                        &D2D_RECT_F { left: content_x + 28.0, top: y, right: content_x + content_w, bottom: y + bh + 4.0 },
-                        &brush,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                        DWRITE_MEASURING_MODE_NATURAL,
-                    );
+                    brush.SetColor(&theme.text);
+                    rt.DrawText(&lw, &body_fmt, &D2D_RECT_F { left: content_x + 28.0, top: y, right: content_x + content_w, bottom: y + bh + 4.0 }, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
                 }
                 CardBlock::Task { done, text } => {
                     let bx = content_x;
                     let by = y + 4.0;
-                    let rr = D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F { left: bx, top: by, right: bx + 24.0, bottom: by + 24.0 },
-                        radiusX: 6.5,
-                        radiusY: 6.5,
-                    };
+                    let rr = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: bx, top: by, right: bx + 24.0, bottom: by + 24.0 }, radiusX: 6.5, radiusY: 6.5 };
                     rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                     if *done {
                         brush.SetColor(&theme.success);
                         rt.FillRoundedRectangle(&rr, &brush);
-                        brush.SetColor(&crate::theme::hex(0xFFFFFF, 1.0));
+                        brush.SetColor(&hex(0xFFFFFF, 1.0));
                         rt.DrawLine(crate::screen_painter::pt(bx + 6.0, by + 12.5), crate::screen_painter::pt(bx + 10.2, by + 16.8), &brush, 2.6, None);
                         rt.DrawLine(crate::screen_painter::pt(bx + 10.2, by + 16.8), crate::screen_painter::pt(bx + 18.2, by + 7.5), &brush, 2.6, None);
                     } else {
@@ -515,163 +743,98 @@ pub fn export_note_to_png_card(
                     rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
                     let lw: Vec<u16> = text.encode_utf16().collect();
                     brush.SetColor(&if *done { theme.text_muted } else { theme.text });
-                    rt.DrawText(
-                        &lw,
-                        &body_fmt,
-                        &D2D_RECT_F { left: content_x + 40.0, top: y, right: content_x + content_w, bottom: y + bh + 4.0 },
-                        &brush,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                        DWRITE_MEASURING_MODE_NATURAL,
-                    );
+                    rt.DrawText(&lw, &body_fmt, &D2D_RECT_F { left: content_x + 40.0, top: y, right: content_x + content_w, bottom: y + bh + 4.0 }, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
                 }
                 CardBlock::Callout { is_warn, text } => {
-                    let bar_col = if *is_warn { theme.warn } else { theme.card_accent(parsed.color) };
-                    let bg_col = if *is_warn {
-                        D2D1_COLOR_F { a: 0.12, ..theme.warn }
-                    } else {
-                        theme.accent_soft
-                    };
+                    let bar_col = if *is_warn { theme.warn } else { theme.accent };
+                    let bg_col = if *is_warn { D2D1_COLOR_F { a: 0.12, ..theme.warn } } else { theme.accent_soft };
                     brush.SetColor(&bg_col);
-                    rt.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F { left: content_x, top: y + 2.0, right: content_x + content_w, bottom: y + bh - 6.0 },
-                            radiusX: 12.0,
-                            radiusY: 12.0,
-                        },
-                        &brush,
-                    );
+                    rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: content_x, top: y + 2.0, right: content_x + content_w, bottom: y + bh - 6.0 }, radiusX: 10.0, radiusY: 10.0 }, &brush);
                     brush.SetColor(&bar_col);
-                    rt.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F { left: content_x, top: y + 8.0, right: content_x + 5.0, bottom: y + bh - 12.0 },
-                            radiusX: 2.5,
-                            radiusY: 2.5,
-                        },
-                        &brush,
-                    );
+                    rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: content_x, top: y + 8.0, right: content_x + 4.5, bottom: y + bh - 12.0 }, radiusX: 2.2, radiusY: 2.2 }, &brush);
                     let lw: Vec<u16> = text.encode_utf16().collect();
                     brush.SetColor(&theme.text);
-                    rt.DrawText(
-                        &lw,
-                        &italic_fmt,
-                        &D2D_RECT_F { left: content_x + 26.0, top: y + 14.0, right: content_x + content_w - 22.0, bottom: y + bh - 8.0 },
-                        &brush,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                        DWRITE_MEASURING_MODE_NATURAL,
-                    );
+                    rt.DrawText(&lw, &italic_fmt, &D2D_RECT_F { left: content_x + 24.0, top: y + 14.0, right: content_x + content_w - 20.0, bottom: y + bh - 8.0 }, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
                 }
                 CardBlock::Code(lines) => {
                     brush.SetColor(&theme.md_code_bg);
-                    rt.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F { left: content_x, top: y + 2.0, right: content_x + content_w, bottom: y + bh - 6.0 },
-                            radiusX: 12.0,
-                            radiusY: 12.0,
-                        },
-                        &brush,
-                    );
-                    brush.SetColor(&theme.border);
-                    rt.DrawRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: D2D_RECT_F { left: content_x, top: y + 2.0, right: content_x + content_w, bottom: y + bh - 6.0 },
-                            radiusX: 12.0,
-                            radiusY: 12.0,
-                        },
-                        &brush,
-                        1.0,
-                        None,
-                    );
+                    rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: content_x, top: y + 2.0, right: content_x + content_w, bottom: y + bh - 6.0 }, radiusX: 10.0, radiusY: 10.0 }, &brush);
                     let joined = lines.join("\n");
                     let lw: Vec<u16> = joined.encode_utf16().collect();
                     brush.SetColor(&theme.md_code);
-                    rt.DrawText(
-                        &lw,
-                        &code_fmt,
-                        &D2D_RECT_F { left: content_x + 22.0, top: y + 16.0, right: content_x + content_w - 22.0, bottom: y + bh - 8.0 },
-                        &brush,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                        DWRITE_MEASURING_MODE_NATURAL,
-                    );
+                    rt.DrawText(&lw, &code_fmt, &D2D_RECT_F { left: content_x + 20.0, top: y + 16.0, right: content_x + content_w - 20.0, bottom: y + bh - 8.0 }, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                }
+                CardBlock::Image { .. } => {
+                    if let Some((px, iw, ih)) = &decoded_imgs[i] {
+                        let scale = (content_w / *iw as f32).min(1.0);
+                        let dw = (*iw as f32 * scale).max(60.0);
+                        let dh = (*ih as f32 * scale).clamp(80.0, 680.0);
+                        let bprops = D2D1_BITMAP_PROPERTIES {
+                            pixelFormat: D2D1_PIXEL_FORMAT {
+                                format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                            },
+                            dpiX: 96.0,
+                            dpiY: 96.0,
+                        };
+                        if let Ok(d2d_bmp) = rt.CreateBitmap(
+                            windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U { width: *iw, height: *ih },
+                            Some(px.as_ptr() as *const _),
+                            *iw * 4,
+                            &bprops,
+                        ) {
+                            let dx = content_x + (content_w - dw) * 0.5;
+                            rt.DrawBitmap(
+                                &d2d_bmp,
+                                Some(&D2D_RECT_F { left: dx, top: y + 6.0, right: dx + dw, bottom: y + 6.0 + dh }),
+                                1.0,
+                                windows::Win32::Graphics::Direct2D::D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                None,
+                            );
+                        }
+                    }
                 }
                 CardBlock::Paragraph(text) => {
                     let lw: Vec<u16> = text.encode_utf16().collect();
-                    brush.SetColor(&D2D1_COLOR_F { ..theme.text });
-                    rt.DrawText(
-                        &lw,
-                        &body_fmt,
-                        &D2D_RECT_F { left: content_x, top: y, right: content_x + content_w, bottom: y + bh + 4.0 },
-                        &brush,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                        DWRITE_MEASURING_MODE_NATURAL,
-                    );
+                    brush.SetColor(&theme.text);
+                    rt.DrawText(&lw, &body_fmt, &D2D_RECT_F { left: content_x, top: y, right: content_x + content_w, bottom: y + bh + 4.0 }, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
                 }
             }
             y += bh;
         }
 
-        // Subtle footer stamp
-        let foot: Vec<u16> = "Created with Slate".encode_utf16().collect();
-        brush.SetColor(&theme.text_muted);
-        rt.DrawText(
-            &foot,
-            &meta_fmt,
-            &D2D_RECT_F {
-                left: content_x,
-                top: est_h as f32 - 96.0,
-                right: content_x + content_w,
-                bottom: est_h as f32 - 60.0,
-            },
-            &brush,
-            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-            DWRITE_MEASURING_MODE_NATURAL,
-        );
-
         rt.EndDraw(None, None)
             .map_err(|e| format!("PNG render EndDraw failed: {e}"))?;
 
-        if let Some(parent) = out_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let stream = wic
-            .CreateStream()
-            .map_err(|e| format!("CreateStream failed: {e}"))?;
-        let out_w: Vec<u16> = out_path
-            .to_string_lossy()
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        stream
-            .InitializeFromFilename(PCWSTR(out_w.as_ptr()), GENERIC_WRITE.0)
-            .map_err(|e| format!("stream file failed: {e}"))?;
-        let encoder = wic
-            .CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())
-            .map_err(|e| format!("CreateEncoder failed: {e}"))?;
-        encoder
-            .Initialize(&stream, WICBitmapEncoderNoCache)
-            .map_err(|e| format!("encoder init failed: {e}"))?;
-        let mut frame = None;
-        encoder
-            .CreateNewFrame(&mut frame, std::ptr::null_mut())
-            .map_err(|e| format!("CreateNewFrame failed: {e}"))?;
-        let frame = frame.ok_or("null PNG frame")?;
-        frame
-            .Initialize(None)
-            .map_err(|e| format!("frame init failed: {e}"))?;
-        frame
-            .SetSize(width, est_h)
-            .map_err(|e| format!("frame SetSize failed: {e}"))?;
-        let mut fmt = GUID_WICPixelFormat32bppPBGRA;
-        frame
-            .SetPixelFormat(&mut fmt)
-            .map_err(|e| format!("SetPixelFormat failed: {e}"))?;
-        frame
-            .WriteSource(&bmp, std::ptr::null())
-            .map_err(|e| format!("WriteSource failed: {e}"))?;
-        frame.Commit().map_err(|e| format!("frame Commit failed: {e}"))?;
-        encoder
-            .Commit()
-            .map_err(|e| format!("encoder Commit failed: {e}"))?;
+        let src: IWICBitmapSource = windows::core::Interface::cast(&bmp).map_err(|e| format!("{e}"))?;
+        let png_bytes = encode_wic_source_to_png(&wic, &src)?;
+        let (pbgra, out_w, out_h) = wic_decode_source_pbgra(&wic, &src)?;
+        Ok((pbgra, png_bytes, out_w, out_h))
     }
+}
 
+pub fn export_note_to_png_card(
+    d2d: &ID2D1Factory1,
+    dwrite: &IDWriteFactory,
+    markdown: &str,
+    fallback_title: &str,
+    note_path: Option<&Path>,
+    vault_root: &Path,
+    theme_kind: ThemeKind,
+    out_path: &Path,
+) -> Result<PathBuf, String> {
+    let (_pbgra, png_bytes, _w, _h) = render_note_to_card_buffers(
+        d2d,
+        dwrite,
+        markdown,
+        fallback_title,
+        note_path,
+        vault_root,
+        theme_kind,
+    )?;
+    if let Some(parent) = out_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    fs::write(out_path, &png_bytes).map_err(|e| format!("write PNG failed: {e}"))?;
     Ok(out_path.to_path_buf())
 }
