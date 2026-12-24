@@ -557,6 +557,7 @@ pub struct ScreenPainter {
     pub(crate) rich_doc: Option<RichDocLayout>,
     image_cache: HashMap<PathBuf, Option<(ID2D1Bitmap1, u32, u32)>>,
     sketch_cache: HashMap<PathBuf, Vec<InkStroke>>,
+    pdf_page_cache: HashMap<(String, u32, u32), (ID2D1Bitmap1, u32, u32)>,
     pub last_metrics: LayoutMetrics,
     pub is_maximized: bool,
     pub width_px: u32,
@@ -611,6 +612,7 @@ impl ScreenPainter {
             rich_doc: None,
             image_cache: HashMap::new(),
             sketch_cache: HashMap::new(),
+            pdf_page_cache: HashMap::new(),
             last_metrics: LayoutMetrics::default(),
             is_maximized: false,
             width_px: width_px.max(1),
@@ -895,6 +897,7 @@ impl ScreenPainter {
         ui.clean_markdown
             && tab.is_markdown
             && !tab.view_source
+            && tab.pdf.is_none()
             && ui.split_mode == SplitMode::None
             && tab.engine.line_count() <= MAX_RICH_DOC_LINES
             && !(ui.vault.open && ui.vault.view == VaultView::Tasks)
@@ -2325,6 +2328,38 @@ impl ScreenPainter {
             }
         }
 
+        // Preload ONLY visible PDF pages directly into GPU memory (ZERO PNGs on disk!)
+        let mut pdf_page_bmps: Vec<(u32, ID2D1Bitmap1)> = Vec::new();
+        if let Some(ref pdf) = active.pdf {
+            let pdf_pane = metrics.primary;
+            let (placements, total_pdf_h) = crate::pdf_painter::pdf_page_placements(pdf, &pdf_pane);
+            let view_h = (pdf_pane.h - crate::pdf_painter::PDF_TOOLBAR_H).max(1.0);
+            let max_scroll = (total_pdf_h - view_h).max(0.0) as f64;
+            tabs[active_idx].scroll_px = tabs[active_idx].scroll_px.clamp(0.0, max_scroll);
+            tabs[active_idx].target_scroll_px = tabs[active_idx].target_scroll_px.clamp(0.0, max_scroll);
+            let cur_scroll = tabs[active_idx].scroll_px as f32;
+            let scale = self.dpi / 96.0;
+            for pl in &placements {
+                let py = crate::pdf_painter::PDF_TOOLBAR_H + pl.y_doc - cur_scroll;
+                if py + pl.h < -200.0 || py > pdf_pane.h + 200.0 {
+                    continue;
+                }
+                let desired_px = (pl.w * scale).round().max(384.0) as u32;
+                if let Some((bmp, _, _)) = unsafe {
+                    crate::pdf_painter::ensure_pdf_page_bitmap(
+                        dc,
+                        &mut self.pdf_page_cache,
+                        &pdf.path,
+                        &pdf.doc_hash,
+                        pl.page_idx,
+                        desired_px,
+                    )
+                } {
+                    pdf_page_bmps.push((pl.page_idx, bmp));
+                }
+            }
+        }
+
         // Put GPU temporarily back if draw_vault_drawer needs `self.get_or_load_image` -> wait:
         // We can avoid mut borrow conflict by loading note list thumbnails cleanly first, OR passing image map!
         let mut thumb_map: HashMap<PathBuf, (ID2D1Bitmap1, u32, u32)> = HashMap::new();
@@ -2366,10 +2401,31 @@ impl ScreenPainter {
             self.fill_rect(dc, brush, 0.0, metrics.editor_top, width, metrics.editor_h, theme.canvas_bg);
             self.fill_rect(dc, brush, 0.0, TITLEBAR_H - 1.0, width, 1.0, theme.border_subtle);
 
-            // 3. Main Workspace (Tasks OR Active Note Writing Page)
+            // 3. Main Workspace (Tasks OR Live Native PDF OR Active Note Writing Page)
             if ui.vault.open && ui.vault.view == VaultView::Tasks {
                 dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                 self.draw_tasks_workspace(dc, brush, rs, ui, &metrics);
+            } else if let Some(ref pdf) = active.pdf {
+                dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                let pdf_pane = PaneRect {
+                    x: metrics.primary.x,
+                    y: metrics.editor_top,
+                    w: (width - metrics.primary.x).max(120.0),
+                    h: metrics.editor_h,
+                    gutter_w: 0.0,
+                    text_x: metrics.primary.x,
+                    text_area_w: (width - metrics.primary.x).max(120.0),
+                };
+                self.draw_pdf_workspace(
+                    dc,
+                    brush,
+                    rs,
+                    pdf,
+                    &pdf_pane,
+                    tabs[active_idx].scroll_px as f32,
+                    &pdf_page_bmps,
+                    self.dpi / 96.0,
+                );
             } else {
                 if let Some(ref doc) = rich_layout_opt {
                     // Elevated enterprise writing sheet when wide enough
@@ -2527,6 +2583,7 @@ impl ScreenPainter {
         if !draw_ok {
             self.gpu = None;
             self.image_cache.clear();
+            self.pdf_page_cache.clear();
             self.layout_cache.clear();
             self.rich_doc = None;
         }

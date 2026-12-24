@@ -66,7 +66,7 @@ use crate::crypto_lock::{decrypt_note_markdown, encrypt_note_markdown};
 use crate::editor_state::{
     filter_palette, CaptionBtn, ContextMenuItem, ContextMenuKind, ContextMenuState,
     EditorPopupKind, HitRegion, ImageAction, ImageDragState, InlinePopupState, OverlayKind,
-    PopoverKind, SplitMode, StatusAction, TabDoc, UiSnapshot, VaultUiState, VaultView,
+    PaneRect, PopoverKind, SplitMode, StatusAction, TabDoc, UiSnapshot, VaultUiState, VaultView,
 };
 use crate::file_reader::{file_stamp, load_file, save_atomic};
 use crate::ink_store::{load_ink_strokes, InkTool, PaperStyle, INK_PALETTE};
@@ -624,6 +624,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     st.request_redraw();
                 }
             }
+            if let Some(ref mut pdf) = st.active_tab_mut().pdf {
+                if pdf.active_annot.is_some() {
+                    pdf.end_draw();
+                    unsafe { let _ = ReleaseCapture(); }
+                    st.request_redraw();
+                }
+            }
             if st.ui.vault.ink.drawing {
                 st.ui.vault.ink.end_stroke();
                 unsafe { let _ = ReleaseCapture(); }
@@ -671,7 +678,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 else if delta < 0.0 && st.ui.tab_scroll_idx + 1 < st.tabs.len() { st.ui.tab_scroll_idx += 1; }
                 st.request_redraw();
             } else if ctrl_down() {
-                if delta > 0.0 { st.zoom_by(1.0); } else { st.zoom_by(-1.0); }
+                if let Some(ref mut pdf) = st.active_tab_mut().pdf {
+                    let step = if delta > 0.0 { 0.15 } else { -0.15 };
+                    pdf.zoom = (pdf.zoom + step).clamp(0.45, 3.0);
+                    st.request_redraw();
+                } else if delta > 0.0 { st.zoom_by(1.0); } else { st.zoom_by(-1.0); }
             } else if shift_down() {
                 let idx = st.editing_tab_idx();
                 st.tabs[idx].scroll_x = (st.tabs[idx].scroll_x + lines_delta * 24.0).max(0.0);
@@ -687,6 +698,32 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             } else if st.ui.vault.open && st.ui.vault.view == VaultView::Tasks {
                 let max_scroll = (st.ui.vault.tasks.len() as f32 * 46.0 - 200.0).max(0.0);
                 st.ui.vault.workspace_scroll = (st.ui.vault.workspace_scroll + lines_delta * 38.0).clamp(0.0, max_scroll);
+                st.request_redraw();
+            } else if st.active_tab().pdf.is_some() {
+                let idx = st.editing_tab_idx();
+                let cur = st.tabs[idx].scroll_px + (lines_delta as f64) * 34.0;
+                st.tabs[idx].scroll_px = cur.max(0.0);
+                st.tabs[idx].target_scroll_px = st.tabs[idx].scroll_px;
+                let cur_scroll = st.tabs[idx].scroll_px as f32;
+                if let Some(ref mut pdf) = st.tabs[idx].pdf {
+                    let pdf_pane = PaneRect {
+                        x: m.primary.x,
+                        y: m.editor_top,
+                        w: (st.ui.width - m.primary.x).max(120.0),
+                        h: m.editor_h,
+                        gutter_w: 0.0,
+                        text_x: m.primary.x,
+                        text_area_w: (st.ui.width - m.primary.x).max(120.0),
+                    };
+                    let (pls, _) = crate::pdf_painter::pdf_page_placements(pdf, &pdf_pane);
+                    let mid = cur_scroll + pdf_pane.h * 0.35;
+                    for pl in pls {
+                        if pl.y_doc <= mid && pl.y_doc + pl.h >= mid {
+                            pdf.current_page = pl.page_idx;
+                            break;
+                        }
+                    }
+                }
                 st.request_redraw();
             } else {
                 st.scroll_by(lines_delta as f64);
@@ -959,6 +996,26 @@ impl WindowState {
             self.request_redraw();
             return;
         }
+        if self.active_tab().pdf.as_ref().and_then(|p| p.active_annot.as_ref()).is_some() {
+            let m = self.painter.last_metrics;
+            let pdf_pane = PaneRect {
+                x: m.primary.x,
+                y: m.editor_top,
+                w: (self.ui.width - m.primary.x).max(120.0),
+                h: m.editor_h,
+                gutter_w: 0.0,
+                text_x: m.primary.x,
+                text_area_w: (self.ui.width - m.primary.x).max(120.0),
+            };
+            let scroll = self.active_tab().scroll_px as f32;
+            if let Some(ref mut pdf) = self.active_tab_mut().pdf {
+                if let Some((pg, x_pt, y_pt)) = crate::pdf_painter::pdf_point_at_xy(x, y, pdf, &pdf_pane, scroll) {
+                    pdf.move_draw(pg, x_pt, y_pt);
+                    self.request_redraw();
+                }
+            }
+            return;
+        }
         if let Some(mut drag) = self.ui.image_resize.take() {
             let dx = x - drag.start_x;
             let dy = y - drag.start_y;
@@ -1116,6 +1173,61 @@ impl WindowState {
             )
         {
             self.ui.popover = PopoverKind::None;
+        }
+
+        // Route clicks inside an open live native PDF tab (toolbar + vector ink/highlight/rect canvas)
+        if self.ui.overlay == OverlayKind::None
+            && !matches!(
+                hit,
+                HitRegion::Caption(_)
+                    | HitRegion::Tab(_)
+                    | HitRegion::TabClose(_)
+                    | HitRegion::NewTab
+                    | HitRegion::TabScrollLeft
+                    | HitRegion::VaultToggleBtn
+                    | HitRegion::VaultNavView(_)
+                    | HitRegion::VaultFolderRow(_)
+                    | HitRegion::VaultCard(_)
+                    | HitRegion::VaultNewNote
+            )
+            && self.active_tab().pdf.is_some()
+        {
+            let m = self.painter.last_metrics;
+            if x >= m.primary.x && y >= m.editor_top {
+                let pdf_pane = PaneRect {
+                    x: m.primary.x,
+                    y: m.editor_top,
+                    w: (self.ui.width - m.primary.x).max(120.0),
+                    h: m.editor_h,
+                    gutter_w: 0.0,
+                    text_x: m.primary.x,
+                    text_area_w: (self.ui.width - m.primary.x).max(120.0),
+                };
+                if let Some(pdf_hit) = self
+                    .active_tab()
+                    .pdf
+                    .as_ref()
+                    .and_then(|p| crate::pdf_painter::hit_test_pdf_toolbar(x, y, p, &pdf_pane))
+                {
+                    self.handle_pdf_action(pdf_hit);
+                    return;
+                }
+                let scroll = self.active_tab().scroll_px as f32;
+                let tool = self.active_tab().pdf.as_ref().map(|p| p.tool).unwrap_or_default();
+                if tool != crate::pdf_viewer::PdfTool::Hand {
+                    let hwnd = self.hwnd;
+                    if let Some(ref mut pdf) = self.active_tab_mut().pdf {
+                        if let Some((pg, x_pt, y_pt)) =
+                            crate::pdf_painter::pdf_point_at_xy(x, y, pdf, &pdf_pane, scroll)
+                        {
+                            unsafe { SetCapture(hwnd); }
+                            pdf.begin_draw(pg, x_pt, y_pt);
+                            self.request_redraw();
+                            return;
+                        }
+                    }
+                }
+            }
         }
 
         match hit {
@@ -2711,6 +2823,7 @@ impl WindowState {
                     revision: 1,
                     is_markdown: true,
                     view_source: false,
+                    pdf: None,
                     log_dirty_pending: false,
                     recovery_needs_rewrite: true,
                 };
@@ -2878,37 +2991,146 @@ impl WindowState {
     }
 
     fn import_pdf_file(&mut self, pdf_path: &Path) {
-        match crate::ocr_pdf::import_pdf_to_markdown(&self.vault.vault_root, pdf_path, 30) {
-            Ok((md, rendered, total)) => {
+        // True native PDF viewer — opens the PDF directly in memory with ZERO PNGs dumped to assets/!
+        match crate::pdf_viewer::PdfTabState::open(pdf_path) {
+            Ok(pdf_state) => {
+                let pages = pdf_state.page_count;
                 let title = pdf_path
-                    .file_stem()
+                    .file_name()
                     .and_then(|s| s.to_str())
-                    .unwrap_or("PDF Document");
-                self.ui.clean_markdown = true;
-                self.settings.clean_markdown = true;
-                match self.vault.create_note(title, &md, None, CardColor::None, &["pdf".to_owned()]) {
-                    Ok(note_path) => {
-                        let _ = self.refresh_vault(true);
-                        self.open_vault_note(&note_path);
-                        let t = self.active_tab_mut();
-                        t.view_source = false;
-                        t.is_markdown = true;
+                    .unwrap_or("Document.pdf")
+                    .to_owned();
+                let mut tab = TabDoc::new_empty(AppPaths::doc_id_for_path(pdf_path), title);
+                tab.path = Some(strip_verbatim(pdf_path.to_path_buf()));
+                tab.is_markdown = false;
+                tab.read_only = true;
+                tab.pdf = Some(pdf_state);
+                self.tabs.push(tab);
+                self.ui.active_tab = self.tabs.len() - 1;
+                self.ensure_tab_visible_in_strip(self.ui.active_tab);
+                self.painter.invalidate_cache();
+                self.sync_window_title();
+                self.request_redraw();
+                self.show_toast(format!("Opened PDF ({pages} pages • live vector view)"));
+            }
+            Err(e) => self.show_toast(format!("Could not open PDF: {e}")),
+        }
+    }
+
+    fn handle_pdf_action(&mut self, hit: HitRegion) {
+        let m = self.painter.last_metrics;
+        let pdf_pane = PaneRect {
+            x: m.primary.x,
+            y: m.editor_top,
+            w: (self.ui.width - m.primary.x).max(120.0),
+            h: m.editor_h,
+            gutter_w: 0.0,
+            text_x: m.primary.x,
+            text_area_w: (self.ui.width - m.primary.x).max(120.0),
+        };
+        match hit {
+            HitRegion::PdfTool(id) => {
+                if let Some(ref mut pdf) = self.active_tab_mut().pdf {
+                    pdf.tool = match id {
+                        1 => crate::pdf_viewer::PdfTool::Pen,
+                        2 => crate::pdf_viewer::PdfTool::Highlight,
+                        3 => crate::pdf_viewer::PdfTool::Rect,
+                        4 => crate::pdf_viewer::PdfTool::Eraser,
+                        _ => crate::pdf_viewer::PdfTool::Hand,
+                    };
+                }
+                self.request_redraw();
+            }
+            HitRegion::PdfColor(ci) => {
+                if let Some(&rgb) = crate::pdf_viewer::PDF_INK_PALETTE.get(ci) {
+                    if let Some(ref mut pdf) = self.active_tab_mut().pdf {
+                        pdf.color_rgb = rgb;
+                        if pdf.tool == crate::pdf_viewer::PdfTool::Hand
+                            || pdf.tool == crate::pdf_viewer::PdfTool::Eraser
+                        {
+                            pdf.tool = crate::pdf_viewer::PdfTool::Pen;
+                        }
                     }
-                    Err(_) => {
-                        self.new_tab(false);
-                        let t = self.active_tab_mut();
-                        t.title = title.to_owned();
-                        t.engine = TextEngine::from_text(&md);
-                        t.view_source = false;
-                        t.is_markdown = true;
-                        t.revision += 1;
+                    self.request_redraw();
+                }
+            }
+            HitRegion::PdfUndo => {
+                if let Some(ref mut pdf) = self.active_tab_mut().pdf {
+                    let p = pdf.current_page;
+                    pdf.undo_page(p);
+                }
+                self.request_redraw();
+            }
+            HitRegion::PdfClearPage => {
+                if let Some(ref mut pdf) = self.active_tab_mut().pdf {
+                    let p = pdf.current_page;
+                    pdf.clear_page(p);
+                }
+                self.show_toast("Cleared page ink");
+            }
+            HitRegion::PdfZoomIn => {
+                if let Some(ref mut pdf) = self.active_tab_mut().pdf {
+                    pdf.zoom = (pdf.zoom + 0.15).clamp(0.45, 3.0);
+                }
+                self.request_redraw();
+            }
+            HitRegion::PdfZoomOut => {
+                if let Some(ref mut pdf) = self.active_tab_mut().pdf {
+                    pdf.zoom = (pdf.zoom - 0.15).clamp(0.45, 3.0);
+                }
+                self.request_redraw();
+            }
+            HitRegion::PdfPrevPage | HitRegion::PdfNextPage => {
+                let is_next = matches!(hit, HitRegion::PdfNextPage);
+                let mut target_scroll = None;
+                if let Some(ref mut pdf) = self.active_tab_mut().pdf {
+                    let next_p = if is_next {
+                        (pdf.current_page + 1).min(pdf.page_count.saturating_sub(1))
+                    } else {
+                        pdf.current_page.saturating_sub(1)
+                    };
+                    pdf.current_page = next_p;
+                    let (pls, _) = crate::pdf_painter::pdf_page_placements(pdf, &pdf_pane);
+                    if let Some(pl) = pls.iter().find(|p| p.page_idx == next_p) {
+                        target_scroll = Some((pl.y_doc - 12.0).max(0.0) as f64);
                     }
                 }
-                self.painter.invalidate_cache();
+                if let Some(sc) = target_scroll {
+                    self.active_tab_mut().scroll_px = sc;
+                    self.active_tab_mut().target_scroll_px = sc;
+                }
                 self.request_redraw();
-                self.show_toast(format!("Imported PDF ({rendered}/{total} pages)"));
             }
-            Err(e) => self.show_toast(format!("PDF import failed: {e}")),
+            HitRegion::PdfOcrPage => {
+                let info = self.active_tab().pdf.as_ref().map(|p| (p.path.clone(), p.current_page));
+                if let Some((path, pg)) = info {
+                    match crate::pdf_viewer::ocr_pdf_page_in_memory(&path, pg) {
+                        Ok(txt) if !txt.trim().is_empty() => {
+                            let _ = set_clipboard_text(self.hwnd, &txt);
+                            let wc = txt.split_whitespace().count();
+                            self.show_toast(format!("Page {} OCR copied ({wc} words)", pg + 1));
+                        }
+                        Ok(_) => self.show_toast("No text found on this page"),
+                        Err(e) => self.show_toast(format!("OCR failed: {e}")),
+                    }
+                }
+            }
+            HitRegion::PdfSaveAnnotated => {
+                let data = self.active_tab().pdf.as_ref().map(|p| {
+                    (p.path.clone(), p.page_sizes.clone(), p.annots.clone())
+                });
+                if let Some((src, sizes, annots)) = data {
+                    if let Some(dst) = self.dialog_save_pdf_path(
+                        src.file_stem().and_then(|s| s.to_str()).unwrap_or("annotated"),
+                    ) {
+                        match crate::pdf_viewer::save_annotated_pdf_incremental(&src, &dst, &sizes, &annots) {
+                            Ok(n) => self.show_toast(format!("Saved PDF with {n} native annotations")),
+                            Err(e) => self.show_toast(e),
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -3333,6 +3555,7 @@ impl WindowState {
                         revision: 1,
                         is_markdown: true,
                         view_source: false,
+                        pdf: None,
                         log_dirty_pending: false,
                         recovery_needs_rewrite: false,
                     };

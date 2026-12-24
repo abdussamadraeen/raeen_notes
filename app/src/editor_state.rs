@@ -236,6 +236,7 @@ pub struct TabDoc {
     pub revision: u64,
     pub is_markdown: bool,
     pub view_source: bool,
+    pub pdf: Option<crate::pdf_viewer::PdfTabState>,
     pub log_dirty_pending: bool,
     pub recovery_needs_rewrite: bool,
 }
@@ -270,6 +271,7 @@ impl TabDoc {
             revision: 1,
             is_markdown: true,
             view_source: false,
+            pdf: None,
             log_dirty_pending: false,
             recovery_needs_rewrite: true,
         }
@@ -510,6 +512,17 @@ pub enum HitRegion {
     PopupRow(usize),
     QuickCaptureSubmit,
     QuickCaptureTodoToggle,
+    // Native Live PDF Toolbar & Canvas (zero PNGs!)
+    PdfTool(u8),
+    PdfColor(usize),
+    PdfUndo,
+    PdfClearPage,
+    PdfPrevPage,
+    PdfNextPage,
+    PdfZoomOut,
+    PdfZoomIn,
+    PdfOcrPage,
+    PdfSaveAnnotated,
 }
 
 #[derive(Clone, Copy, Debug, Default)]

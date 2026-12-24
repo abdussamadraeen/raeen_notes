@@ -11,6 +11,8 @@ mod media_store;
 mod note_chrome;
 mod ocr_pdf;
 mod pdf_export;
+mod pdf_painter;
+mod pdf_viewer;
 mod screen_painter;
 mod storage_dir;
 mod theme;
