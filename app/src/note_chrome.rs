@@ -143,15 +143,17 @@ fn layout_action_buttons(
     // 2. Lay out formatting & insert tools on the left up to `rx - 8.0`.
     let mut lx = x0 + 12.0;
     let limit = rx - 8.0;
-    let fmt_items: [(&str, Option<IconKind>, f32, HitRegion); 8] = [
-        ("H1", None, 24.0, HitRegion::FmtH1),
-        ("H2", None, 24.0, HitRegion::FmtH2),
-        ("", Some(IconKind::Bold), 24.0, HitRegion::FmtBold),
-        ("", Some(IconKind::Italic), 24.0, HitRegion::FmtItalic),
-        ("", Some(IconKind::Bullet), 24.0, HitRegion::FmtBullet),
-        ("", Some(IconKind::Tasks), 24.0, HitRegion::FmtChecklist),
-        ("", Some(IconKind::Quote), 24.0, HitRegion::FmtQuote),
-        ("", Some(IconKind::Divider), 24.0, HitRegion::FmtDivider),
+    let fmt_items: [(&str, Option<IconKind>, f32, HitRegion); 10] = [
+        ("H1", None, 22.0, HitRegion::FmtH1),
+        ("H2", None, 22.0, HitRegion::FmtH2),
+        ("", Some(IconKind::Bold), 22.0, HitRegion::FmtBold),
+        ("", Some(IconKind::Italic), 22.0, HitRegion::FmtItalic),
+        ("", Some(IconKind::Bullet), 22.0, HitRegion::FmtBullet),
+        ("", Some(IconKind::NumberedList), 22.0, HitRegion::FmtNumbered),
+        ("", Some(IconKind::Tasks), 22.0, HitRegion::FmtChecklist),
+        ("", Some(IconKind::Quote), 22.0, HitRegion::FmtQuote),
+        ("", Some(IconKind::Table), 22.0, HitRegion::FmtTable),
+        ("", Some(IconKind::Divider), 22.0, HitRegion::FmtDivider),
     ];
     for (lbl, ico, bw, reg) in fmt_items {
         if lx + bw > limit {
@@ -163,14 +165,14 @@ fn layout_action_buttons(
             label: lbl,
             icon: ico,
         });
-        lx += bw + 2.0;
+        lx += bw + 1.5;
     }
 
-    lx += 6.0;
-    let vw = if voice_recording { 68.0 } else { 25.0 };
+    lx += 5.0;
+    let vw = if voice_recording { 68.0 } else { 23.0 };
     for (ico, bw, reg) in [
-        (IconKind::Image, 25.0, HitRegion::FmtPhoto),
-        (IconKind::Sketch, 25.0, HitRegion::FmtSketch),
+        (IconKind::Image, 23.0, HitRegion::FmtPhoto),
+        (IconKind::Sketch, 23.0, HitRegion::FmtSketch),
         (if voice_recording { IconKind::Stop } else { IconKind::Mic }, vw, HitRegion::FmtVoice),
     ] {
         if lx + bw > limit {
@@ -182,7 +184,7 @@ fn layout_action_buttons(
             label: "",
             icon: Some(ico),
         });
-        lx += bw + 3.0;
+        lx += bw + 2.0;
     }
 
     btns.extend(right_btns);
@@ -437,9 +439,9 @@ impl ScreenPainter {
         match ui.popover {
             PopoverKind::None => {}
             PopoverKind::ShareMenu => {
-                let pw = 216.0;
+                let pw = 224.0;
                 let row_h = 34.0;
-                let ph = 4.0 * row_h + 12.0;
+                let ph = 5.0 * row_h + 12.0;
                 let sx = metrics.share_btn[0] + metrics.share_btn[2] - pw;
                 let px = sx.clamp(12.0, (ui.width - pw - 12.0).max(12.0));
                 let py = metrics.share_btn[1] + metrics.share_btn[3] + 6.0;
@@ -449,6 +451,7 @@ impl ScreenPainter {
                 self.stroke_rounded(dc, brush, px, py, pw, ph, 10.0, theme.overlay_border, 1.0);
 
                 let rows = [
+                    (IconKind::FilePdf, "Export as PDF…"),
                     (IconKind::Copy, "Copy Note as Image"),
                     (IconKind::Image, "Save Image As…"),
                     (IconKind::SaveAs, "Save Note As…"),
@@ -484,6 +487,39 @@ impl ScreenPainter {
                     draw_icon(dc, brush, rs, IconKind::Folder, px + 20.0 + ind, ry + row_h * 0.5, 13.0, theme.text_secondary, 1.3);
                     self.draw_ui_text(dc, brush, ui_small, &f.name, px + 34.0 + ind, ry, px + pw - 12.0, ry + row_h, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
                 }
+            }
+        }
+        if ui.context_menu.open && !ui.context_menu.items.is_empty() {
+            self.draw_context_menu(dc, brush, ui);
+        }
+    }
+
+    pub(crate) unsafe fn draw_context_menu(
+        &self,
+        dc: &ID2D1DeviceContext,
+        brush: &ID2D1SolidColorBrush,
+        ui: &UiSnapshot,
+    ) {
+        let theme = self.theme;
+        let Some(ref ui_small) = self.ui_small_fmt else { return };
+        let Some(ref ui_micro) = self.ui_micro_fmt else { return };
+        let count = ui.context_menu.items.len();
+        let pw = 216.0f32;
+        let row_h = 30.0f32;
+        let ph = count as f32 * row_h + 12.0;
+        let px = ui.context_menu.x.clamp(8.0, (ui.width - pw - 8.0).max(8.0));
+        let py = ui.context_menu.y.clamp(42.0, (ui.height - ph - 8.0).max(42.0));
+
+        self.fill_rounded(dc, brush, px + 2.0, py + 6.0, pw, ph, 10.0, theme.shadow);
+        self.fill_rounded(dc, brush, px, py, pw, ph, 10.0, theme.overlay_bg);
+        self.stroke_rounded(dc, brush, px, py, pw, ph, 10.0, theme.overlay_border, 1.0);
+
+        for (i, item) in ui.context_menu.items.iter().enumerate() {
+            let ry = py + 6.0 + i as f32 * row_h;
+            let txt_col = if item.danger { theme.danger } else { theme.text };
+            self.draw_ui_text(dc, brush, ui_small, item.label, px + 14.0, ry, px + pw - 56.0, ry + row_h, txt_col, DWRITE_TEXT_ALIGNMENT_LEADING);
+            if !item.shortcut.is_empty() {
+                self.draw_ui_text(dc, brush, ui_micro, item.shortcut, px + pw - 60.0, ry, px + pw - 12.0, ry + row_h, theme.text_muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
             }
         }
     }
@@ -897,19 +933,35 @@ impl ScreenPainter {
             }
         }
 
+        if ui.context_menu.open && !ui.context_menu.items.is_empty() {
+            let pw = 216.0f32;
+            let row_h = 30.0f32;
+            let ph = ui.context_menu.items.len() as f32 * row_h + 12.0;
+            let px = ui.context_menu.x.clamp(8.0, (width - pw - 8.0).max(8.0));
+            let py = ui.context_menu.y.clamp(42.0, (height - ph - 8.0).max(42.0));
+            if x >= px && x <= px + pw && y >= py && y <= py + ph {
+                let slot = ((y - (py + 6.0)) / row_h).floor() as usize;
+                if slot < ui.context_menu.items.len() {
+                    return Some(HitRegion::ContextMenuRow(slot));
+                }
+                return Some(HitRegion::OverlayBody);
+            }
+        }
+
         match ui.popover {
             PopoverKind::ShareMenu => {
-                let pw = 216.0;
+                let pw = 224.0;
                 let row_h = 34.0;
-                let ph = 4.0 * row_h + 12.0;
+                let ph = 5.0 * row_h + 12.0;
                 let px = (m.share_btn[0] + m.share_btn[2] - pw).clamp(12.0, (width - pw - 12.0).max(12.0));
                 let py = m.share_btn[1] + m.share_btn[3] + 6.0;
                 if x >= px && x <= px + pw && y >= py && y <= py + ph {
                     let slot = ((y - (py + 6.0)) / row_h).floor() as usize;
                     return Some(match slot {
-                        0 => HitRegion::ShareCopyImage,
-                        1 => HitRegion::ShareSaveImage,
-                        2 => HitRegion::ShareSaveDoc,
+                        0 => HitRegion::ShareExportPdf,
+                        1 => HitRegion::ShareCopyImage,
+                        2 => HitRegion::ShareSaveImage,
+                        3 => HitRegion::ShareSaveDoc,
                         _ => HitRegion::ShareCopyText,
                     });
                 }

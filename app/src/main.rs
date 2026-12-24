@@ -9,6 +9,7 @@ mod live_bridge;
 mod mcp_server;
 mod media_store;
 mod note_chrome;
+mod pdf_export;
 mod screen_painter;
 mod storage_dir;
 mod theme;
@@ -814,7 +815,11 @@ fn cmd_export(args: &[String]) -> Result<(), String> {
             probe = dir.parent();
         }
     }
-    let saved = media_store::export_note_to_png_card(&d2d, &dwrite, &md, stem, Some(np), vault_root, t, &out)?;
+    let saved = if out.extension().and_then(|s| s.to_str()).unwrap_or("").eq_ignore_ascii_case("pdf") {
+        pdf_export::export_note_to_pdf(&d2d, &dwrite, &md, stem, Some(np), vault_root, &out)?
+    } else {
+        media_store::export_note_to_png_card(&d2d, &dwrite, &md, stem, Some(np), vault_root, t, &out)?
+    };
     println!("{}", saved.display());
     Ok(())
 }

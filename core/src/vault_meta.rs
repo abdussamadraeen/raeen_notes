@@ -246,6 +246,69 @@ pub fn parse_note_metadata(text: &str, fallback_title: &str) -> ParsedNote {
     out
 }
 
+/// Horizontal alignment for inline image/diagram blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MediaAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+/// Parsed layout attributes stored inside `![alt|w=420,center](path)` embeds.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct MediaAttrs {
+    pub alt: String,
+    pub width_px: Option<u32>,
+    pub align: MediaAlign,
+}
+
+/// Parses optional layout metadata from a Markdown image alt string (`alt|w=420,center`).
+pub fn parse_media_attrs(alt_raw: &str) -> MediaAttrs {
+    let mut attrs = MediaAttrs::default();
+    let Some((alt, opts)) = alt_raw.split_once('|') else {
+        attrs.alt = alt_raw.trim().to_owned();
+        return attrs;
+    };
+    attrs.alt = alt.trim().to_owned();
+    for tok in opts.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let low = tok.to_ascii_lowercase();
+        if let Some(w_str) = low.strip_prefix("w=") {
+            if let Ok(w) = w_str.parse::<u32>() {
+                attrs.width_px = Some(w.clamp(64, 2400));
+            }
+        } else if low == "center" || low == "align=center" {
+            attrs.align = MediaAlign::Center;
+        } else if low == "right" || low == "align=right" {
+            attrs.align = MediaAlign::Right;
+        } else if low == "left" || low == "align=left" {
+            attrs.align = MediaAlign::Left;
+        } else if let Ok(w) = low.parse::<u32>() {
+            attrs.width_px = Some(w.clamp(64, 2400));
+        }
+    }
+    attrs
+}
+
+/// Formats `MediaAttrs` and asset `target` back into standard Markdown embed syntax.
+pub fn format_media_embed(attrs: &MediaAttrs, target: &str) -> String {
+    let alt = if attrs.alt.trim().is_empty() { "Image" } else { attrs.alt.trim() };
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(w) = attrs.width_px {
+        parts.push(format!("w={w}"));
+    }
+    match attrs.align {
+        MediaAlign::Left => {}
+        MediaAlign::Center => parts.push("center".to_owned()),
+        MediaAlign::Right => parts.push("right".to_owned()),
+    }
+    if parts.is_empty() {
+        format!("![{alt}]({target})")
+    } else {
+        format!("![{alt}|{}]({target})", parts.join(","))
+    }
+}
+
 /// Returns `(alt, path)` if a trimmed Markdown line is a standalone `![alt](path)` embed.
 pub fn parse_media_embed(trimmed: &str) -> Option<(&str, &str)> {
     let rest = trimmed.strip_prefix("![")?;

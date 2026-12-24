@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use slate_core::{parse_media_embed, parse_note_metadata};
+use slate_core::{parse_media_attrs, parse_media_embed, parse_note_metadata, MediaAlign};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -21,8 +21,9 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Gdi::{BITMAPFILEHEADER, BITMAPINFOHEADER, BI_BITFIELDS, BI_RGB};
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppPBGRA,
-    IWICBitmapSource, IWICImagingFactory, WICBitmapCacheOnLoad, WICBitmapEncoderNoCache,
+    CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_ContainerFormatPng,
+    GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource,
+    IWICImagingFactory, WICBitmapCacheOnLoad, WICBitmapEncoderNoCache,
     WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, GetHGlobalFromStream};
@@ -101,7 +102,7 @@ pub fn import_image_bytes_dedup(
     Ok((dst, format!("assets/{fname}")))
 }
 
-unsafe fn wic_factory() -> Result<IWICImagingFactory, String> {
+pub(crate) unsafe fn wic_factory() -> Result<IWICImagingFactory, String> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
@@ -122,14 +123,21 @@ unsafe fn global_alloc_copy(bytes: &[u8]) -> Result<HGLOBAL, String> {
     }
 }
 
-unsafe fn encode_wic_source_to_png(wic: &IWICImagingFactory, src: &IWICBitmapSource) -> Result<Vec<u8>, String> {
+unsafe fn encode_wic_source_with_format(
+    wic: &IWICImagingFactory,
+    src: &IWICBitmapSource,
+    container: &windows::core::GUID,
+    target_px_fmt: &windows::core::GUID,
+) -> Result<Vec<u8>, String> {
     unsafe {
+        let converted = windows::Win32::Graphics::Imaging::WICConvertBitmapSource(target_px_fmt, src)
+            .map_err(|e| format!("WICConvertBitmapSource failed: {e}"))?;
         let mut w = 0u32;
         let mut h = 0u32;
-        src.GetSize(&mut w, &mut h).map_err(|e| format!("{e}"))?;
+        converted.GetSize(&mut w, &mut h).map_err(|e| format!("{e}"))?;
         let stream = CreateStreamOnHGlobal(HGLOBAL::default(), true).map_err(|e| format!("{e}"))?;
         let encoder = wic
-            .CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())
+            .CreateEncoder(container, std::ptr::null())
             .map_err(|e| format!("{e}"))?;
         encoder
             .Initialize(&stream, WICBitmapEncoderNoCache)
@@ -138,24 +146,32 @@ unsafe fn encode_wic_source_to_png(wic: &IWICImagingFactory, src: &IWICBitmapSou
         encoder
             .CreateNewFrame(&mut frame, std::ptr::null_mut())
             .map_err(|e| format!("{e}"))?;
-        let frame = frame.ok_or("null PNG frame")?;
+        let frame = frame.ok_or("null image frame")?;
         frame.Initialize(None).map_err(|e| format!("{e}"))?;
         frame.SetSize(w, h).map_err(|e| format!("{e}"))?;
-        let mut fmt = GUID_WICPixelFormat32bppPBGRA;
+        let mut fmt = *target_px_fmt;
         frame.SetPixelFormat(&mut fmt).map_err(|e| format!("{e}"))?;
-        frame.WriteSource(src, std::ptr::null()).map_err(|e| format!("{e}"))?;
+        frame.WriteSource(&converted, std::ptr::null()).map_err(|e| format!("{e}"))?;
         frame.Commit().map_err(|e| format!("{e}"))?;
         encoder.Commit().map_err(|e| format!("{e}"))?;
         let hmem = GetHGlobalFromStream(&stream).map_err(|e| format!("{e}"))?;
         let sz = GlobalSize(hmem);
         let ptr = GlobalLock(hmem) as *const u8;
         if ptr.is_null() || sz == 0 {
-            return Err("empty PNG output".to_owned());
+            return Err("empty encoded image output".to_owned());
         }
         let vec = std::slice::from_raw_parts(ptr, sz).to_vec();
         let _ = GlobalUnlock(hmem);
         Ok(vec)
     }
+}
+
+pub(crate) unsafe fn encode_wic_source_to_png(wic: &IWICImagingFactory, src: &IWICBitmapSource) -> Result<Vec<u8>, String> {
+    unsafe { encode_wic_source_with_format(wic, src, &GUID_ContainerFormatPng, &GUID_WICPixelFormat32bppPBGRA) }
+}
+
+pub(crate) unsafe fn encode_wic_source_to_jpeg(wic: &IWICImagingFactory, src: &IWICBitmapSource) -> Result<Vec<u8>, String> {
+    unsafe { encode_wic_source_with_format(wic, src, &GUID_ContainerFormatJpeg, &GUID_WICPixelFormat24bppBGR) }
 }
 
 unsafe fn wic_decode_source_pbgra(
@@ -432,29 +448,71 @@ pub fn clipboard_copy_image_file(hwnd: HWND, path: &Path) -> Result<(), String> 
 }
 
 #[derive(Clone)]
-enum CardBlock {
+pub(crate) enum CardBlock {
     Gap(f32),
     Divider,
     Heading { text: String, level: usize },
     Bullet(String),
+    Numbered(usize, String),
     Task { done: bool, text: String },
     Callout { is_warn: bool, text: String },
     Code(Vec<String>),
-    Image { path: PathBuf },
+    Table(Vec<Vec<String>>),
+    Image { path: PathBuf, width_opt: Option<u32>, align: MediaAlign },
     Paragraph(String),
 }
 
-fn parse_card_blocks(
+pub(crate) fn parse_numbered_prefix(t: &str) -> Option<(usize, &str)> {
+    let digits = t.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 || digits > 4 {
+        return None;
+    }
+    let after = &t[digits..];
+    let rest = after.strip_prefix(". ").or_else(|| after.strip_prefix(") "))?;
+    let num = t[..digits].parse::<usize>().ok()?;
+    Some((num, rest))
+}
+
+pub(crate) fn parse_table_cells(t: &str) -> Option<Vec<String>> {
+    if !t.starts_with('|') {
+        return None;
+    }
+    let inner = t.trim().trim_start_matches('|').trim_end_matches('|');
+    let cells: Vec<String> = inner.split('|').map(|c| clean_markdown_text(c.trim(), false)).collect();
+    if cells.is_empty() {
+        None
+    } else {
+        Some(cells)
+    }
+}
+
+pub(crate) fn is_table_separator(t: &str) -> bool {
+    if !t.starts_with('|') {
+        return false;
+    }
+    let inner = t.trim().trim_matches('|');
+    !inner.is_empty()
+        && inner.split('|').all(|c| {
+            let ct = c.trim();
+            !ct.is_empty() && ct.chars().all(|ch| ch == '-' || ch == ':' || ch == ' ') && ct.contains('-')
+        })
+}
+
+pub(crate) fn parse_card_blocks(
     body: &str,
     title: &str,
     note_path: Option<&Path>,
     vault_root: &Path,
 ) -> Vec<CardBlock> {
+    let lines: Vec<&str> = body.lines().collect();
     let mut blocks = Vec::new();
     let mut in_fence = false;
     let mut code_lines: Vec<String> = Vec::new();
     let mut skipped_title = false;
-    for raw in body.lines() {
+    let mut i = 0usize;
+    while i < lines.len() {
+        let raw = lines[i];
+        i += 1;
         let t = raw.trim();
         if t.starts_with("```") || t.starts_with("~~~") {
             if in_fence {
@@ -481,11 +539,36 @@ fn parse_card_blocks(
             blocks.push(CardBlock::Divider);
             continue;
         }
-        if let Some((_alt, target)) = parse_media_embed(t) {
+        if t.starts_with('|') && i < lines.len() && is_table_separator(lines[i].trim()) {
+            let mut rows = Vec::new();
+            if let Some(hdr) = parse_table_cells(t) {
+                rows.push(hdr);
+            }
+            i += 1; // skip separator
+            while i < lines.len() {
+                let rt = lines[i].trim();
+                if let Some(row) = parse_table_cells(rt) {
+                    rows.push(row);
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if !rows.is_empty() {
+                blocks.push(CardBlock::Table(rows));
+                continue;
+            }
+        }
+        if let Some((alt_raw, target)) = parse_media_embed(t) {
             let low = target.to_ascii_lowercase();
             let resolved = resolve_note_asset(note_path, vault_root, &target);
             if !low.ends_with(".wav") && !low.ends_with(".ink.json") && resolved.exists() {
-                blocks.push(CardBlock::Image { path: resolved });
+                let attrs = parse_media_attrs(alt_raw);
+                blocks.push(CardBlock::Image {
+                    path: resolved,
+                    width_opt: attrs.width_px,
+                    align: attrs.align,
+                });
                 continue;
             }
         }
@@ -525,6 +608,10 @@ fn parse_card_blocks(
             blocks.push(CardBlock::Bullet(clean_markdown_text(rest, false)));
             continue;
         }
+        if let Some((num, rest)) = parse_numbered_prefix(t) {
+            blocks.push(CardBlock::Numbered(num, clean_markdown_text(rest, false)));
+            continue;
+        }
         blocks.push(CardBlock::Paragraph(clean_markdown_text(t, false)));
     }
     if !code_lines.is_empty() {
@@ -533,7 +620,7 @@ fn parse_card_blocks(
     blocks
 }
 
-unsafe fn measure_wrapped_h(
+pub(crate) unsafe fn measure_wrapped_h(
     dwrite: &IDWriteFactory,
     fmt: &IDWriteTextFormat,
     text: &str,
@@ -574,7 +661,7 @@ pub fn render_note_to_card_buffers(
     let blocks = parse_card_blocks(&parsed.body, &parsed.title, note_path, vault_root);
     let mut decoded_imgs: Vec<Option<(Vec<u8>, u32, u32)>> = vec![None; blocks.len()];
     for (i, blk) in blocks.iter().enumerate() {
-        if let CardBlock::Image { path } = blk {
+        if let CardBlock::Image { path, .. } = blk {
             decoded_imgs[i] = decode_image_pbgra(path).ok();
         }
     }
@@ -614,15 +701,18 @@ pub fn render_note_to_card_buffers(
                     measure_wrapped_h(dwrite, f, text, content_w) + 12.0
                 }
                 CardBlock::Bullet(t) => measure_wrapped_h(dwrite, &body_fmt, t, content_w - 28.0) + 10.0,
+                CardBlock::Numbered(_, t) => measure_wrapped_h(dwrite, &body_fmt, t, content_w - 36.0) + 10.0,
                 CardBlock::Task { text, .. } => measure_wrapped_h(dwrite, &body_fmt, text, content_w - 40.0) + 12.0,
                 CardBlock::Callout { text, .. } => measure_wrapped_h(dwrite, &italic_fmt, text, content_w - 48.0) + 32.0,
                 CardBlock::Code(lines) => {
                     let joined = lines.join("\n");
                     measure_wrapped_h(dwrite, &code_fmt, &joined, content_w - 44.0) + 38.0
                 }
-                CardBlock::Image { .. } => {
+                CardBlock::Table(rows) => rows.len() as f32 * 44.0 + 18.0,
+                CardBlock::Image { width_opt, .. } => {
                     if let Some((_, iw, ih)) = &decoded_imgs[i] {
-                        let scale = (content_w / *iw as f32).min(1.0);
+                        let max_dw = width_opt.map(|w| (w as f32 * 1.45).min(content_w)).unwrap_or(content_w);
+                        let scale = (max_dw / *iw as f32).min(1.3);
                         let dh = (*ih as f32 * scale).clamp(80.0, 680.0);
                         dh + 24.0
                     } else {
@@ -725,6 +815,14 @@ pub fn render_note_to_card_buffers(
                     brush.SetColor(&theme.text);
                     rt.DrawText(&lw, &body_fmt, &D2D_RECT_F { left: content_x + 28.0, top: y, right: content_x + content_w, bottom: y + bh + 4.0 }, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
                 }
+                CardBlock::Numbered(num, text) => {
+                    let nw: Vec<u16> = format!("{num}.").encode_utf16().collect();
+                    brush.SetColor(&theme.accent);
+                    rt.DrawText(&nw, &meta_fmt, &D2D_RECT_F { left: content_x, top: y + 3.0, right: content_x + 30.0, bottom: y + bh }, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                    let lw: Vec<u16> = text.encode_utf16().collect();
+                    brush.SetColor(&theme.text);
+                    rt.DrawText(&lw, &body_fmt, &D2D_RECT_F { left: content_x + 34.0, top: y, right: content_x + content_w, bottom: y + bh + 4.0 }, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                }
                 CardBlock::Task { done, text } => {
                     let bx = content_x;
                     let by = y + 4.0;
@@ -764,10 +862,34 @@ pub fn render_note_to_card_buffers(
                     brush.SetColor(&theme.md_code);
                     rt.DrawText(&lw, &code_fmt, &D2D_RECT_F { left: content_x + 20.0, top: y + 16.0, right: content_x + content_w - 20.0, bottom: y + bh - 8.0 }, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
                 }
-                CardBlock::Image { .. } => {
+                CardBlock::Table(rows) => {
+                    let cols = rows.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
+                    let cw = content_w / cols as f32;
+                    let rh = 44.0f32;
+                    for (ri, row) in rows.iter().enumerate() {
+                        let ry = y + ri as f32 * rh;
+                        if ri == 0 {
+                            brush.SetColor(&theme.table_header_bg);
+                            rt.FillRectangle(&D2D_RECT_F { left: content_x, top: ry, right: content_x + content_w, bottom: ry + rh }, &brush);
+                        }
+                        brush.SetColor(&theme.border);
+                        rt.DrawRectangle(&D2D_RECT_F { left: content_x, top: ry, right: content_x + content_w, bottom: ry + rh }, &brush, 1.0, None);
+                        for (ci, cell) in row.iter().take(cols).enumerate() {
+                            let cx = content_x + ci as f32 * cw;
+                            if ci > 0 {
+                                rt.DrawLine(crate::screen_painter::pt(cx, ry), crate::screen_painter::pt(cx, ry + rh), &brush, 1.0, None);
+                            }
+                            let cw_u16: Vec<u16> = cell.encode_utf16().collect();
+                            brush.SetColor(&if ri == 0 { theme.md_heading } else { theme.text });
+                            rt.DrawText(&cw_u16, if ri == 0 { &meta_fmt } else { &body_fmt }, &D2D_RECT_F { left: cx + 12.0, top: ry + 8.0, right: cx + cw - 12.0, bottom: ry + rh - 6.0 }, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                        }
+                    }
+                }
+                CardBlock::Image { width_opt, align, .. } => {
                     if let Some((px, iw, ih)) = &decoded_imgs[i] {
-                        let scale = (content_w / *iw as f32).min(1.0);
-                        let dw = (*iw as f32 * scale).max(60.0);
+                        let max_dw = width_opt.map(|w| (w as f32 * 1.45).min(content_w)).unwrap_or(content_w);
+                        let scale = (max_dw / *iw as f32).min(1.3);
+                        let dw = (*iw as f32 * scale).clamp(60.0, content_w);
                         let dh = (*ih as f32 * scale).clamp(80.0, 680.0);
                         let bprops = D2D1_BITMAP_PROPERTIES {
                             pixelFormat: D2D1_PIXEL_FORMAT {
@@ -783,7 +905,11 @@ pub fn render_note_to_card_buffers(
                             *iw * 4,
                             &bprops,
                         ) {
-                            let dx = content_x + (content_w - dw) * 0.5;
+                            let dx = match align {
+                                MediaAlign::Left => content_x,
+                                MediaAlign::Center => content_x + (content_w - dw) * 0.5,
+                                MediaAlign::Right => content_x + content_w - dw,
+                            };
                             rt.DrawBitmap(
                                 &d2d_bmp,
                                 Some(&D2D_RECT_F { left: dx, top: y + 6.0, right: dx + dw, bottom: y + 6.0 + dh }),

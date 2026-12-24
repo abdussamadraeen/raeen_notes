@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 
 use slate_core::{
-    highlight_markdown_line, DisplayMap, HistoryTree, LineEnding, MatchRange, StyleSpan, TextEngine,
+    highlight_markdown_line, DisplayMap, HistoryTree, LineEnding, MatchRange, StyleSpan,
+    TextEngine,
 };
 
 use crate::ink_store::InkCanvasState;
@@ -64,15 +65,75 @@ pub const SLASH_OPTIONS: &[SlashOption] = &[
     SlashOption { id: "h2", label: "Section Heading", hint: "Medium" },
     SlashOption { id: "task", label: "Checklist Item", hint: "To-do" },
     SlashOption { id: "bullet", label: "Bullet List", hint: "List" },
+    SlashOption { id: "num", label: "Numbered List", hint: "1. 2. 3." },
+    SlashOption { id: "table", label: "Table (3×3)", hint: "Grid" },
     SlashOption { id: "quote", label: "Quote", hint: "Indent" },
     SlashOption { id: "code", label: "Code Block", hint: "Monospace" },
     SlashOption { id: "callout", label: "Callout Box", hint: "Highlight" },
     SlashOption { id: "divider", label: "Divider Line", hint: "Separator" },
     SlashOption { id: "image", label: "Insert Photo…", hint: "Image" },
     SlashOption { id: "sketch", label: "Draw Sketch", hint: "Freehand" },
+    SlashOption { id: "meeting", label: "Meeting Notes Template", hint: "Template" },
+    SlashOption { id: "brief", label: "Project Brief Template", hint: "Template" },
     SlashOption { id: "today", label: "Today's Date", hint: "Date" },
     SlashOption { id: "wikilink", label: "Link to Note", hint: "[[Note]]" },
 ];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageAction {
+    Small,
+    Medium,
+    Large,
+    Full,
+    AlignLeft,
+    AlignCenter,
+    Copy,
+    SaveAs,
+    Delete,
+}
+
+#[derive(Clone, Debug)]
+pub struct ImageDragState {
+    pub line_idx: usize,
+    pub handle: u8,
+    pub start_x: f32,
+    pub start_y: f32,
+    pub start_w: f32,
+    pub start_h: f32,
+    pub live_w: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContextMenuKind {
+    None,
+    NoteCard(usize),
+    FolderRow(usize),
+    Editor,
+    ImageLine(usize),
+}
+
+impl Default for ContextMenuKind {
+    fn default() -> Self {
+        Self::None
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ContextMenuItem {
+    pub label: &'static str,
+    pub shortcut: &'static str,
+    pub action_id: &'static str,
+    pub danger: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ContextMenuState {
+    pub open: bool,
+    pub x: f32,
+    pub y: f32,
+    pub kind: ContextMenuKind,
+    pub items: Vec<ContextMenuItem>,
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct VaultUiState {
@@ -136,8 +197,12 @@ pub const PALETTE_COMMANDS: &[PaletteItem] = &[
     PaletteItem { id: "vault_toggle", label: "Show / Hide Folders Sidebar", shortcut: "Ctrl+\\" },
     PaletteItem { id: "quick_capture", label: "Quick Note", shortcut: "Ctrl+Alt+Space" },
     PaletteItem { id: "insert_image", label: "Insert Photo…", shortcut: "" },
+    PaletteItem { id: "insert_table", label: "Insert Table (3×3)", shortcut: "" },
+    PaletteItem { id: "tpl_meeting", label: "Template: Meeting Notes", shortcut: "" },
+    PaletteItem { id: "tpl_brief", label: "Template: Project Brief", shortcut: "" },
     PaletteItem { id: "open_sketch", label: "Draw Sketch", shortcut: "" },
     PaletteItem { id: "voice_toggle", label: "Start / Stop Voice Recording", shortcut: "" },
+    PaletteItem { id: "export_pdf", label: "Export as PDF…", shortcut: "" },
     PaletteItem { id: "share_menu", label: "Share / Export Note", shortcut: "" },
     PaletteItem { id: "lock_note", label: "Lock / Unlock Note", shortcut: "" },
     PaletteItem { id: "clean_md", label: "Toggle Rich Clean / Markdown Source", shortcut: "Ctrl+Alt+M" },
@@ -353,6 +418,8 @@ pub struct UiSnapshot {
     pub vault: VaultUiState,
     pub popup: InlinePopupState,
     pub selected_media_line: Option<usize>,
+    pub image_resize: Option<ImageDragState>,
+    pub context_menu: ContextMenuState,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -429,8 +496,10 @@ pub enum HitRegion {
     FmtBold,
     FmtItalic,
     FmtBullet,
+    FmtNumbered,
     FmtChecklist,
     FmtQuote,
+    FmtTable,
     FmtDivider,
     FmtPhoto,
     FmtSketch,
@@ -439,11 +508,13 @@ pub enum HitRegion {
     FmtPinBtn,
     FmtLockBtn,
     FmtSourceBtn,
-    // Popovers & Modals
+    // Popovers, Context Menu & Modals
+    ShareExportPdf,
     ShareCopyImage,
     ShareSaveImage,
     ShareSaveDoc,
     ShareCopyText,
+    ContextMenuRow(usize),
     MoveFolderItem(usize), // usize::MAX = Root (All Notes)
     VaultInkCanvas,
     VaultInkTool(u8),
@@ -658,7 +729,11 @@ pub fn clean_markdown_text(raw: &str, strip_leading_markers: bool) -> String {
                 }
             }
         }
-        if bytes[i..].starts_with(b"**") || bytes[i..].starts_with(b"__") {
+        if bytes[i..].starts_with(b"**")
+            || bytes[i..].starts_with(b"__")
+            || bytes[i..].starts_with(b"==")
+            || bytes[i..].starts_with(b"~~")
+        {
             i += 2;
             continue;
         }

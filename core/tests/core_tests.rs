@@ -487,5 +487,16 @@ fn three_way_merge_mindmap_and_smart_format() {
 
     assert_eq!(slate_core::parse_media_embed("![diagram](assets/d.png)"), Some(("diagram", "assets/d.png")));
     assert_eq!(slate_core::frontmatter_body_start_line("---\na: 1\n---\nbody"), 3);
+
+    let a1 = slate_core::parse_media_attrs("Diagram|w=420,center");
+    assert_eq!(a1.alt, "Diagram");
+    assert_eq!(a1.width_px, Some(420));
+    assert_eq!(a1.align, slate_core::MediaAlign::Center);
+    assert_eq!(slate_core::format_media_embed(&a1, "assets/d.png"), "![Diagram|w=420,center](assets/d.png)");
+
+    let a2 = slate_core::parse_media_attrs("Plain");
+    assert_eq!(a2.width_px, None);
+    assert_eq!(a2.align, slate_core::MediaAlign::Left);
+    assert_eq!(slate_core::format_media_embed(&a2, "assets/p.png"), "![Plain](assets/p.png)");
 }
 

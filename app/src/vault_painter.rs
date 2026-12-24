@@ -420,6 +420,9 @@ impl ScreenPainter {
             theme.surface_bg
         };
         self.fill_rounded(dc, brush, x, y, w, h, 9.0, bg);
+        if is_open {
+            self.fill_rounded(dc, brush, x + 2.0, y + 10.0, 3.0, h - 20.0, 1.5, theme.accent);
+        }
         self.stroke_rounded(
             dc,
             brush,
@@ -534,7 +537,7 @@ impl ScreenPainter {
         let top = metrics.editor_top;
         let h = metrics.editor_h;
 
-        self.fill_rect(dc, brush, x0, top, w, h, theme.sheet_bg);
+        self.fill_rect(dc, brush, x0, top, w, h, theme.canvas_bg);
         dc.PushAxisAlignedClip(&D2D_RECT_F { left: x0, top, right: x0 + w, bottom: top + h }, D2D1_ANTIALIAS_MODE_ALIASED);
 
         if let (Some(ui_title), Some(ui_micro), Some(ui_small), Some(ui_card)) = (

@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 
-use slate_core::{frontmatter_body_start_line, parse_media_embed, SpanKind};
+use slate_core::{
+    frontmatter_body_start_line, parse_media_attrs, parse_media_embed, MediaAlign, SpanKind,
+};
 use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -33,12 +35,12 @@ use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat, IDWriteTextLayout,
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_ITALIC,
     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL,
-    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_HIT_TEST_METRICS, DWRITE_LINE_SPACING_METHOD_UNIFORM,
-    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
-    DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
-    DWRITE_WORD_WRAPPING_WRAP,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_HIT_TEST_METRICS,
+    DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_MEASURING_MODE_NATURAL,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
+    DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -52,11 +54,15 @@ use windows_numerics::Vector2;
 
 use crate::editor_state::{
     filter_palette, format_bytes, is_line_in_fence, md_spans_for_line, CaptionBtn, HitRegion,
-    LayoutMetrics, OverlayKind, PaneRect, SplitMode, StatusAction, TabDoc, UiSnapshot, VaultView,
+    ImageAction, LayoutMetrics, OverlayKind, PaneRect, SplitMode, StatusAction, TabDoc, UiSnapshot,
+    VaultView,
 };
 use crate::icons::{draw_icon, IconKind};
 use crate::ink_store::{load_ink_strokes, InkStroke};
-use crate::media_store::{decode_image_pbgra, is_supported_image_ext, resolve_note_asset};
+use crate::media_store::{
+    decode_image_pbgra, is_supported_image_ext, is_table_separator, parse_numbered_prefix,
+    resolve_note_asset,
+};
 use crate::note_chrome::{active_folder_label, ACTION_BAR_H};
 use crate::theme::{get_theme, hex, Theme, ThemeKind};
 use crate::vault_painter::{sidebar_dims, VAULT_TOGGLE_W};
@@ -75,6 +81,17 @@ pub(crate) const fn pt(x: f32, y: f32) -> Vector2 {
 }
 
 #[derive(Clone)]
+pub(crate) struct TableCellLayout {
+    pub raw_start_u16: usize,
+    pub raw_end_u16: usize,
+    pub disp_u16_len: usize,
+    pub disp_to_raw_u16: Vec<u16>,
+    pub raw_to_disp_u16: Vec<u16>,
+    pub highlight_ranges: Vec<(u32, u32)>,
+    pub layout: Option<IDWriteTextLayout>,
+}
+
+#[derive(Clone)]
 pub(crate) enum BlockKind {
     Blank,
     H1,
@@ -82,11 +99,21 @@ pub(crate) enum BlockKind {
     H3,
     Prose,
     Bullet,
+    Numbered { num: usize },
     Task { done: bool },
     Quote { callout: u8 }, // 0=quote, 1=note/tip, 2=warn/caution
-    CodeLine { is_fence_delim: bool },
+    CodeLine { is_fence_delim: bool, is_opening: bool, lang: String },
+    TableSep,
+    TableRow { is_header: bool, cells: Vec<TableCellLayout> },
     Divider,
-    Image { path: PathBuf, w: f32, h: f32 },
+    Image {
+        path: PathBuf,
+        align: MediaAlign,
+        w: f32,
+        h: f32,
+        natural_w: u32,
+        natural_h: u32,
+    },
     Sketch { path: PathBuf, h: f32 },
     Audio { path: PathBuf, label: String },
 }
@@ -104,6 +131,7 @@ pub(crate) struct VisualBlock {
     pub disp_to_raw_u16: Vec<u16>,
     pub raw_to_disp_u16: Vec<u16>,
     pub disp_u16_len: usize,
+    pub highlight_ranges: Vec<(u32, u32)>,
     pub layout: Option<IDWriteTextLayout>,
 }
 
@@ -123,12 +151,16 @@ pub(crate) struct RichDocLayout {
     pub blocks: Vec<VisualBlock>,
     pub total_h: f32,
     pub encrypted: bool,
+    pub word_count: usize,
 }
 
 pub(crate) enum RichHitResult {
     TextByte { byte_pos: usize },
     TaskCheckbox { line_idx: usize },
     Image { line_idx: usize, path: PathBuf },
+    ImageHandle { line_idx: usize, handle: u8 },
+    ImageToolbar { line_idx: usize, action: ImageAction },
+    CodeCopy { line_idx: usize },
     Sketch { line_idx: usize, path: PathBuf },
     Audio { path: PathBuf },
 }
@@ -137,6 +169,8 @@ pub(crate) enum RichHitResult {
 enum SpanStyle {
     Bold,
     Italic,
+    Strike,
+    Highlight,
     Code,
     Link,
 }
@@ -146,6 +180,51 @@ struct StrippedRichLine {
     disp_to_raw_u16: Vec<u16>,
     raw_to_disp_u16: Vec<u16>,
     spans: Vec<(u32, u32, SpanStyle)>,
+    highlight_ranges: Vec<(u32, u32)>,
+}
+
+/// Returns `"https://..."` or `"wiki:Title"` if `byte_in_line` lies inside a Markdown `[label](url)` or `[[Wiki]]` link.
+pub(crate) fn rich_link_at_line_byte(raw: &str, byte_in_line: usize) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"[[") {
+            if let Some(end) = raw[i + 2..].find("]]") {
+                let close = i + 4 + end;
+                if byte_in_line >= i && byte_in_line <= close {
+                    let inner = raw[i + 2..i + 2 + end].trim();
+                    let target = inner.split('|').next().unwrap_or(inner).split('#').next().unwrap_or(inner).trim();
+                    if !target.is_empty() {
+                        return Some(format!("wiki:{target}"));
+                    }
+                }
+                i = close;
+                continue;
+            }
+        }
+        if bytes[i] == b'[' && !bytes[i..].starts_with(b"![") {
+            if let Some(mid) = raw[i + 1..].find("](") {
+                let url_start = i + 1 + mid + 2;
+                if let Some(url_end) = raw[url_start..].find(')') {
+                    let close = url_start + url_end + 1;
+                    if byte_in_line >= i && byte_in_line <= close {
+                        let url = raw[url_start..url_start + url_end].trim();
+                        if !url.is_empty() {
+                            return Some(url.to_owned());
+                        }
+                    }
+                    i = close;
+                    continue;
+                }
+            }
+        }
+        if let Some(ch) = raw[i..].chars().next() {
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    None
 }
 
 /// Strips inline Markdown tokens (`**bold**`, `*italic*`, `` `code` ``, `[[link]]`) cleanly
@@ -157,6 +236,7 @@ fn strip_inline_rich(raw: &str, trim_prefix_bytes: usize) -> StrippedRichLine {
     let mut disp_to_raw_u16 = Vec::with_capacity(total_raw_u16 + 1);
     let mut display = String::with_capacity(raw.len());
     let mut spans: Vec<(u32, u32, SpanStyle)> = Vec::new();
+    let mut highlight_ranges: Vec<(u32, u32)> = Vec::new();
 
     let mut i = trim_prefix_bytes.min(raw_bytes.len());
     let mut raw_u16_idx = raw[..i].encode_utf16().count();
@@ -243,6 +323,41 @@ fn strip_inline_rich(raw: &str, trim_prefix_bytes: usize) -> StrippedRichLine {
                     spans.push((start_d, end_d - start_d, SpanStyle::Italic));
                     skip_ascii(1, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
                     i += 1 + rel_end + 1;
+                    continue;
+                }
+            }
+        }
+        // ~~strikethrough~~
+        if raw_bytes[i..].starts_with(b"~~") {
+            if let Some(rel_end) = raw[i + 2..].find("~~") {
+                if rel_end > 0 {
+                    skip_ascii(2, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
+                    let start_d = disp_u16_idx as u32;
+                    for ch in raw[i + 2..i + 2 + rel_end].chars() {
+                        push_char(ch, &mut raw_u16_idx, &mut disp_u16_idx, &mut display, &mut raw_to_disp_u16, &mut disp_to_raw_u16);
+                    }
+                    let end_d = disp_u16_idx as u32;
+                    spans.push((start_d, end_d - start_d, SpanStyle::Strike));
+                    skip_ascii(2, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
+                    i += 4 + rel_end;
+                    continue;
+                }
+            }
+        }
+        // ==highlight==
+        if raw_bytes[i..].starts_with(b"==") {
+            if let Some(rel_end) = raw[i + 2..].find("==") {
+                if rel_end > 0 {
+                    skip_ascii(2, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
+                    let start_d = disp_u16_idx as u32;
+                    for ch in raw[i + 2..i + 2 + rel_end].chars() {
+                        push_char(ch, &mut raw_u16_idx, &mut disp_u16_idx, &mut display, &mut raw_to_disp_u16, &mut disp_to_raw_u16);
+                    }
+                    let end_d = disp_u16_idx as u32;
+                    spans.push((start_d, end_d - start_d, SpanStyle::Highlight));
+                    highlight_ranges.push((start_d, end_d - start_d));
+                    skip_ascii(2, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
+                    i += 4 + rel_end;
                     continue;
                 }
             }
@@ -350,7 +465,37 @@ fn strip_inline_rich(raw: &str, trim_prefix_bytes: usize) -> StrippedRichLine {
         disp_to_raw_u16,
         raw_to_disp_u16,
         spans,
+        highlight_ranges,
     }
+}
+
+fn split_table_cell_ranges(raw: &str) -> Vec<(usize, usize)> {
+    let mut pipes: Vec<usize> = raw.match_indices('|').map(|(idx, _)| idx).collect();
+    if pipes.len() < 2 {
+        return Vec::new();
+    }
+    if !raw.trim_end().ends_with('|') {
+        pipes.push(raw.len());
+    }
+    let mut out = Vec::with_capacity(pipes.len() - 1);
+    for w in pipes.windows(2) {
+        let inner_s = w[0] + 1;
+        let inner_e = w[1];
+        if inner_s <= inner_e && raw.is_char_boundary(inner_s) && raw.is_char_boundary(inner_e) {
+            let sub = &raw[inner_s..inner_e];
+            if sub.trim().is_empty() {
+                let mid = inner_s + usize::from(inner_e > inner_s);
+                out.push((mid, mid));
+            } else {
+                let trim_l = sub.len() - sub.trim_start().len();
+                let trim_r = sub.len() - sub.trim_end().len();
+                let cs = inner_s + trim_l.min(sub.len());
+                let ce = inner_e.saturating_sub(trim_r).max(cs);
+                out.push((cs, ce));
+            }
+        }
+    }
+    out
 }
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
@@ -1022,6 +1167,7 @@ impl ScreenPainter {
                 blocks: Vec::new(),
                 total_h: 200.0,
                 encrypted: true,
+                word_count: 0,
             };
             self.gpu = Some(gpu);
             self.rich_doc = Some(doc.clone());
@@ -1030,8 +1176,93 @@ impl ScreenPainter {
 
         let fm_skip = frontmatter_body_start_line(&head);
         let mut blocks = Vec::with_capacity(total_lines.saturating_sub(fm_skip));
-        let mut cur_y = 24.0f32;
+        let mut cur_y = 46.0f32;
         let mut in_fence = false;
+        let mut total_words = 0usize;
+
+        let dwrite = self.dwrite.clone();
+        let theme = self.theme;
+        let mono_family = self.mono_family.clone();
+        let build_styled_layout = |stripped: &StrippedRichLine,
+                                   fmt: Option<&IDWriteTextFormat>,
+                                   max_w: f32,
+                                   bold_all: bool,
+                                   strike_all: bool,
+                                   italic_all: bool|
+         -> (Option<IDWriteTextLayout>, Vec<u16>, usize, f32) {
+            let disp_u16: Vec<u16> = stripped.display.encode_utf16().collect();
+            let disp_len = disp_u16.len();
+            let mut h = 0.0f32;
+            let mut d_layout = None;
+            if let Some(f) = fmt {
+                if let Ok(l) = unsafe { dwrite.CreateTextLayout(&disp_u16, f, max_w.max(36.0), 4000.0) } {
+                    unsafe {
+                        let _ = l.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                        for &(st, ln, style) in &stripped.spans {
+                            if ln == 0 {
+                                continue;
+                            }
+                            let range = DWRITE_TEXT_RANGE { startPosition: st, length: ln };
+                            match style {
+                                SpanStyle::Bold => {
+                                    let _ = l.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range);
+                                    if let Ok(b) = dc.CreateSolidColorBrush(&theme.md_heading, None) {
+                                        let _ = l.SetDrawingEffect(&b, range);
+                                    }
+                                }
+                                SpanStyle::Italic => {
+                                    let _ = l.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range);
+                                }
+                                SpanStyle::Strike => {
+                                    let _ = l.SetStrikethrough(true, range);
+                                    if let Ok(b) = dc.CreateSolidColorBrush(&theme.text_muted, None) {
+                                        let _ = l.SetDrawingEffect(&b, range);
+                                    }
+                                }
+                                SpanStyle::Highlight => {
+                                    if let Ok(b) = dc.CreateSolidColorBrush(&theme.text, None) {
+                                        let _ = l.SetDrawingEffect(&b, range);
+                                    }
+                                }
+                                SpanStyle::Code => {
+                                    let mono_w = to_wide_str(&mono_family);
+                                    let _ = l.SetFontFamilyName(PCWSTR(mono_w.as_ptr()), range);
+                                    if let Ok(b) = dc.CreateSolidColorBrush(&theme.md_code, None) {
+                                        let _ = l.SetDrawingEffect(&b, range);
+                                    }
+                                }
+                                SpanStyle::Link => {
+                                    let _ = l.SetUnderline(true, range);
+                                    if let Ok(b) = dc.CreateSolidColorBrush(&theme.md_link, None) {
+                                        let _ = l.SetDrawingEffect(&b, range);
+                                    }
+                                }
+                            }
+                        }
+                        if bold_all && disp_len > 0 {
+                            let all = DWRITE_TEXT_RANGE { startPosition: 0, length: disp_len as u32 };
+                            let _ = l.SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, all);
+                            if let Ok(b) = dc.CreateSolidColorBrush(&theme.md_heading, None) {
+                                let _ = l.SetDrawingEffect(&b, all);
+                            }
+                        }
+                        if strike_all && disp_len > 0 {
+                            let all = DWRITE_TEXT_RANGE { startPosition: 0, length: disp_len as u32 };
+                            let _ = l.SetStrikethrough(true, all);
+                            if let Ok(b) = dc.CreateSolidColorBrush(&theme.text_muted, None) {
+                                let _ = l.SetDrawingEffect(&b, all);
+                            }
+                        } else if italic_all && disp_len > 0 {
+                            let all = DWRITE_TEXT_RANGE { startPosition: 0, length: disp_len as u32 };
+                            let _ = l.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, all);
+                        }
+                    }
+                    h = measure_layout_height(&l, 0.0);
+                    d_layout = Some(l);
+                }
+            }
+            (d_layout, disp_u16, disp_len, h)
+        };
 
         for line_idx in fm_skip..total_lines {
             let line_start_b = tab.engine.line_start_byte(line_idx);
@@ -1044,22 +1275,39 @@ impl ScreenPainter {
             let trimmed = raw.trim();
 
             if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                let opening = !in_fence;
                 in_fence = !in_fence;
+                let lang = if opening {
+                    trimmed
+                        .trim_start_matches('`')
+                        .trim_start_matches('~')
+                        .trim()
+                        .to_owned()
+                } else {
+                    String::new()
+                };
+                let fh = if opening { 28.0 } else { 12.0 };
+                let raw_u16_len = raw.encode_utf16().count();
                 blocks.push(VisualBlock {
                     line_idx,
                     line_start_b,
                     line_end_b,
                     y_top: cur_y,
-                    height: 8.0,
-                    text_x_rel: 12.0,
+                    height: fh,
+                    text_x_rel: 14.0,
                     marker_x_rel: 0.0,
-                    kind: BlockKind::CodeLine { is_fence_delim: true },
-                    disp_to_raw_u16: vec![0; raw.encode_utf16().count() + 1],
-                    raw_to_disp_u16: vec![0; raw.encode_utf16().count() + 1],
+                    kind: BlockKind::CodeLine {
+                        is_fence_delim: true,
+                        is_opening: opening,
+                        lang,
+                    },
+                    disp_to_raw_u16: vec![0; raw_u16_len + 1],
+                    raw_to_disp_u16: vec![0; raw_u16_len + 1],
                     disp_u16_len: 0,
+                    highlight_ranges: Vec::new(),
                     layout: None,
                 });
-                cur_y += 8.0;
+                cur_y += fh + if !opening { 8.0 } else { 0.0 };
                 continue;
             }
 
@@ -1086,10 +1334,15 @@ impl ScreenPainter {
                     height: h,
                     text_x_rel: 14.0,
                     marker_x_rel: 0.0,
-                    kind: BlockKind::CodeLine { is_fence_delim: false },
+                    kind: BlockKind::CodeLine {
+                        is_fence_delim: false,
+                        is_opening: false,
+                        lang: String::new(),
+                    },
                     disp_to_raw_u16: id_map.clone(),
                     raw_to_disp_u16: id_map,
                     disp_u16_len: raw_len,
+                    highlight_ranges: Vec::new(),
                     layout: d_layout,
                 });
                 cur_y += h;
@@ -1110,6 +1363,7 @@ impl ScreenPainter {
                     disp_to_raw_u16: vec![0],
                     raw_to_disp_u16: vec![0],
                     disp_u16_len: 0,
+                    highlight_ranges: Vec::new(),
                     layout: None,
                 });
                 cur_y += h;
@@ -1131,19 +1385,112 @@ impl ScreenPainter {
                     disp_to_raw_u16: vec![0],
                     raw_to_disp_u16: vec![0; raw_u16_len + 1],
                     disp_u16_len: 0,
+                    highlight_ranges: Vec::new(),
                     layout: None,
                 });
                 cur_y += h + 4.0;
                 continue;
             }
 
-            if let Some((alt, target)) = parse_media_embed(trimmed) {
+            // Markdown Pipe Tables
+            if trimmed.starts_with('|') && trimmed.matches('|').count() >= 2 {
+                let raw_u16_len = raw.encode_utf16().count();
+                if is_table_separator(trimmed) {
+                    blocks.push(VisualBlock {
+                        line_idx,
+                        line_start_b,
+                        line_end_b,
+                        y_top: cur_y,
+                        height: 2.0,
+                        text_x_rel: 0.0,
+                        marker_x_rel: 0.0,
+                        kind: BlockKind::TableSep,
+                        disp_to_raw_u16: vec![0; raw_u16_len + 1],
+                        raw_to_disp_u16: vec![0; raw_u16_len + 1],
+                        disp_u16_len: 0,
+                        highlight_ranges: Vec::new(),
+                        layout: None,
+                    });
+                    cur_y += 2.0;
+                    continue;
+                }
+                let next_is_sep = if line_idx + 1 < total_lines {
+                    let ns = tab.engine.line_start_byte(line_idx + 1);
+                    let ne = tab.engine.line_end_byte(line_idx + 1, false);
+                    let nb = tab.engine.slice_bytes(ns, ne);
+                    is_table_separator(String::from_utf8_lossy(&nb).trim())
+                } else {
+                    false
+                };
+                let cell_ranges = split_table_cell_ranges(&raw);
+                if !cell_ranges.is_empty() {
+                    let col_w = (pane_text_w / cell_ranges.len() as f32).max(48.0);
+                    let mut cells = Vec::with_capacity(cell_ranges.len());
+                    let mut max_ch = 20.0f32;
+                    let fmt = self.md_prose_fmt.as_ref().or(self.mono_fmt.as_ref());
+                    for (cs_b, ce_b) in cell_ranges {
+                        let rs_u16 = raw[..cs_b].encode_utf16().count();
+                        let re_u16 = raw[..ce_b].encode_utf16().count();
+                        let sub = &raw[cs_b..ce_b];
+                        let stripped = strip_inline_rich(sub, 0);
+                        let (layout, _du16, disp_len, ch) =
+                            build_styled_layout(&stripped, fmt, (col_w - 20.0).max(24.0), next_is_sep, false, false);
+                        max_ch = max_ch.max(ch);
+                        cells.push(TableCellLayout {
+                            raw_start_u16: rs_u16,
+                            raw_end_u16: re_u16,
+                            disp_u16_len: disp_len,
+                            disp_to_raw_u16: stripped.disp_to_raw_u16,
+                            raw_to_disp_u16: stripped.raw_to_disp_u16,
+                            highlight_ranges: stripped.highlight_ranges,
+                            layout,
+                        });
+                    }
+                    let row_h = (max_ch + 14.0).max(32.0);
+                    let next_looks_table = if line_idx + 1 < total_lines {
+                        let ns = tab.engine.line_start_byte(line_idx + 1);
+                        let ne = tab.engine.line_end_byte(line_idx + 1, false);
+                        let nb = tab.engine.slice_bytes(ns, ne);
+                        let nt = String::from_utf8_lossy(&nb);
+                        nt.trim().starts_with('|')
+                    } else {
+                        false
+                    };
+                    blocks.push(VisualBlock {
+                        line_idx,
+                        line_start_b,
+                        line_end_b,
+                        y_top: cur_y,
+                        height: row_h,
+                        text_x_rel: 10.0,
+                        marker_x_rel: 0.0,
+                        kind: BlockKind::TableRow {
+                            is_header: next_is_sep,
+                            cells,
+                        },
+                        disp_to_raw_u16: vec![0; raw_u16_len + 1],
+                        raw_to_disp_u16: vec![0; raw_u16_len + 1],
+                        disp_u16_len: 0,
+                        highlight_ranges: Vec::new(),
+                        layout: None,
+                    });
+                    cur_y += row_h + if !next_looks_table { 10.0 } else { 0.0 };
+                    continue;
+                }
+            }
+
+            if let Some((alt_raw, target)) = parse_media_embed(trimmed) {
+                let attrs = parse_media_attrs(alt_raw);
                 let resolved = resolve_note_asset(tab.path.as_deref(), vault_root, &target);
                 let low = target.to_ascii_lowercase();
                 let raw_u16_len = raw.encode_utf16().count();
                 if low.ends_with(".wav") || low.ends_with(".mp3") || low.ends_with(".m4a") {
                     let h = 50.0f32;
-                    let label = if alt.trim().is_empty() || alt == "voice" { "Voice Recording".to_owned() } else { alt.to_owned() };
+                    let label = if attrs.alt.trim().is_empty() || attrs.alt == "voice" {
+                        "Voice Recording".to_owned()
+                    } else {
+                        attrs.alt
+                    };
                     blocks.push(VisualBlock {
                         line_idx,
                         line_start_b,
@@ -1156,6 +1503,7 @@ impl ScreenPainter {
                         disp_to_raw_u16: vec![0],
                         raw_to_disp_u16: vec![0; raw_u16_len + 1],
                         disp_u16_len: 0,
+                        highlight_ranges: Vec::new(),
                         layout: None,
                     });
                     cur_y += h + 12.0;
@@ -1176,6 +1524,7 @@ impl ScreenPainter {
                         disp_to_raw_u16: vec![0],
                         raw_to_disp_u16: vec![0; raw_u16_len + 1],
                         disp_u16_len: 0,
+                        highlight_ranges: Vec::new(),
                         layout: None,
                     });
                     cur_y += h + 14.0;
@@ -1184,24 +1533,36 @@ impl ScreenPainter {
                 let ext = resolved.extension().and_then(|s| s.to_str()).unwrap_or("");
                 if is_supported_image_ext(ext) || resolved.exists() {
                     if let Some((_bmp, iw, ih)) = unsafe { self.get_or_load_image(dc, &resolved) } {
-                        let scale = (pane_text_w / iw as f32).min(1.0);
-                        let dw = (iw as f32 * scale).clamp(80.0, pane_text_w);
-                        let dh = (ih as f32 * scale).clamp(64.0, 440.0);
+                        let scale = (pane_text_w / iw.max(1) as f32).min(1.0);
+                        let dw = if let Some(req_w) = attrs.width_px {
+                            (req_w as f32).clamp(64.0, pane_text_w)
+                        } else {
+                            (iw as f32 * scale).clamp(80.0, pane_text_w)
+                        };
+                        let dh = (dw * (ih.max(1) as f32 / iw.max(1) as f32)).clamp(48.0, 560.0);
                         blocks.push(VisualBlock {
                             line_idx,
                             line_start_b,
                             line_end_b,
-                            y_top: cur_y + 4.0,
+                            y_top: cur_y + 6.0,
                             height: dh,
                             text_x_rel: 0.0,
                             marker_x_rel: 0.0,
-                            kind: BlockKind::Image { path: resolved, w: dw, h: dh },
+                            kind: BlockKind::Image {
+                                path: resolved,
+                                align: attrs.align,
+                                w: dw,
+                                h: dh,
+                                natural_w: iw,
+                                natural_h: ih,
+                            },
                             disp_to_raw_u16: vec![0],
                             raw_to_disp_u16: vec![0; raw_u16_len + 1],
                             disp_u16_len: 0,
+                            highlight_ranges: Vec::new(),
                             layout: None,
                         });
-                        cur_y += dh + 16.0;
+                        cur_y += dh + 18.0;
                         continue;
                     }
                 }
@@ -1229,6 +1590,9 @@ impl ScreenPainter {
                     (BlockKind::Task { done: true }, leading + 6, extra_indent + 26.0, extra_indent, (self.font_size * 1.62).round(), 3.0)
                 } else if after.starts_with("- ") || after.starts_with("* ") {
                     (BlockKind::Bullet, leading + 2, extra_indent + 18.0, extra_indent, (self.font_size * 1.60).round(), 2.0)
+                } else if let Some((num, rest)) = parse_numbered_prefix(after) {
+                    let plen = after.len() - rest.len();
+                    (BlockKind::Numbered { num }, leading + plen, extra_indent + 24.0, extra_indent, (self.font_size * 1.60).round(), 3.0)
                 } else if let Some(after_q) = after.strip_prefix("> ") {
                     let (qk, extra_tag) = if after_q.starts_with("[!WARNING] ") {
                         (2, 11)
@@ -1248,8 +1612,7 @@ impl ScreenPainter {
                 };
 
             let stripped = strip_inline_rich(&raw, trim_bytes);
-            let disp_u16: Vec<u16> = stripped.display.encode_utf16().collect();
-            let disp_len = disp_u16.len();
+            total_words += stripped.display.split_whitespace().count();
             let fmt = match kind {
                 BlockKind::H1 => self.md_h1_fmt.as_ref().or(self.md_prose_fmt.as_ref()),
                 BlockKind::H2 => self.md_h2_fmt.as_ref().or(self.md_prose_fmt.as_ref()),
@@ -1258,57 +1621,11 @@ impl ScreenPainter {
             };
             let right_pad = if matches!(kind, BlockKind::Quote { .. }) { 16.0 } else { 0.0 };
             let max_w = (pane_text_w - text_x_rel - right_pad).max(60.0);
-            let mut h = min_h;
-            let mut d_layout = None;
-            if let Some(f) = fmt {
-                if let Ok(l) = unsafe { self.dwrite.CreateTextLayout(&disp_u16, f, max_w, 4000.0) } {
-                    unsafe {
-                        let _ = l.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-                        for &(st, ln, style) in &stripped.spans {
-                            if ln == 0 {
-                                continue;
-                            }
-                            let range = DWRITE_TEXT_RANGE { startPosition: st, length: ln };
-                            match style {
-                                SpanStyle::Bold => {
-                                    let _ = l.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range);
-                                    if let Ok(b) = dc.CreateSolidColorBrush(&self.theme.md_heading, None) {
-                                        let _ = l.SetDrawingEffect(&b, range);
-                                    }
-                                }
-                                SpanStyle::Italic => {
-                                    let _ = l.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range);
-                                }
-                                SpanStyle::Code => {
-                                    let mono_w = to_wide_str(&self.mono_family);
-                                    let _ = l.SetFontFamilyName(PCWSTR(mono_w.as_ptr()), range);
-                                    if let Ok(b) = dc.CreateSolidColorBrush(&self.theme.md_code, None) {
-                                        let _ = l.SetDrawingEffect(&b, range);
-                                    }
-                                }
-                                SpanStyle::Link => {
-                                    let _ = l.SetUnderline(true, range);
-                                    if let Ok(b) = dc.CreateSolidColorBrush(&self.theme.md_link, None) {
-                                        let _ = l.SetDrawingEffect(&b, range);
-                                    }
-                                }
-                            }
-                        }
-                        if matches!(kind, BlockKind::Task { done: true }) && disp_len > 0 {
-                            let all = DWRITE_TEXT_RANGE { startPosition: 0, length: disp_len as u32 };
-                            let _ = l.SetStrikethrough(true, all);
-                            if let Ok(b) = dc.CreateSolidColorBrush(&self.theme.text_muted, None) {
-                                let _ = l.SetDrawingEffect(&b, all);
-                            }
-                        } else if matches!(kind, BlockKind::Quote { .. }) && disp_len > 0 {
-                            let all = DWRITE_TEXT_RANGE { startPosition: 0, length: disp_len as u32 };
-                            let _ = l.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, all);
-                        }
-                    }
-                    h = measure_layout_height(&l, min_h);
-                    d_layout = Some(l);
-                }
-            }
+            let strike_all = matches!(kind, BlockKind::Task { done: true });
+            let italic_all = matches!(kind, BlockKind::Quote { .. });
+            let (d_layout, _disp_u16, disp_len, lh) =
+                build_styled_layout(&stripped, fmt, max_w, false, strike_all, italic_all);
+            let h = lh.max(min_h);
             let pad_v = if matches!(kind, BlockKind::Quote { .. }) { 12.0 } else { 0.0 };
             let block_h = h + pad_v;
             blocks.push(VisualBlock {
@@ -1323,6 +1640,7 @@ impl ScreenPainter {
                 disp_to_raw_u16: stripped.disp_to_raw_u16,
                 raw_to_disp_u16: stripped.raw_to_disp_u16,
                 disp_u16_len: disp_len,
+                highlight_ranges: stripped.highlight_ranges,
                 layout: d_layout,
             });
             cur_y += block_h + gap_after;
@@ -1333,10 +1651,162 @@ impl ScreenPainter {
             blocks,
             total_h: cur_y + 44.0,
             encrypted: false,
+            word_count: total_words,
         };
         self.gpu = Some(gpu);
         self.rich_doc = Some(doc.clone());
         Some(doc)
+    }
+
+    pub(crate) fn image_box_rect(
+        blk: &VisualBlock,
+        pane: &PaneRect,
+        scroll_y: f32,
+        ui: &UiSnapshot,
+    ) -> Option<[f32; 4]> {
+        let BlockKind::Image { align, w, h, natural_w, natural_h, .. } = blk.kind else {
+            return None;
+        };
+        let (dw, dh) = if let Some(ref drag) = ui.image_resize {
+            if drag.line_idx == blk.line_idx {
+                let ratio = natural_h.max(1) as f32 / natural_w.max(1) as f32;
+                (drag.live_w, (drag.live_w * ratio).clamp(48.0, 560.0))
+            } else {
+                (w, h)
+            }
+        } else {
+            (w, h)
+        };
+        let ix = match align {
+            MediaAlign::Left => pane.text_x,
+            MediaAlign::Center => pane.text_x + ((pane.text_area_w - dw) * 0.5).max(0.0),
+            MediaAlign::Right => pane.text_x + (pane.text_area_w - dw).max(0.0),
+        };
+        let iy = pane.y + blk.y_top - scroll_y;
+        Some([ix, iy, dw, dh])
+    }
+
+    pub(crate) fn image_handle_centers(rect: [f32; 4]) -> [(u8, f32, f32); 8] {
+        let [x, y, w, h] = rect;
+        [
+            (0, x, y),
+            (1, x + w * 0.5, y),
+            (2, x + w, y),
+            (3, x + w, y + h * 0.5),
+            (4, x + w, y + h),
+            (5, x + w * 0.5, y + h),
+            (6, x, y + h),
+            (7, x, y + h * 0.5),
+        ]
+    }
+
+    pub(crate) fn image_toolbar_buttons(
+        rect: [f32; 4],
+        pane: &PaneRect,
+    ) -> ([f32; 4], Vec<([f32; 4], ImageAction, &'static str)>) {
+        let specs: &[(ImageAction, &str, f32)] = &[
+            (ImageAction::Small, "S", 24.0),
+            (ImageAction::Medium, "M", 24.0),
+            (ImageAction::Large, "L", 24.0),
+            (ImageAction::Full, "Full", 32.0),
+            (ImageAction::AlignLeft, "", 24.0),
+            (ImageAction::AlignCenter, "", 24.0),
+            (ImageAction::Copy, "", 24.0),
+            (ImageAction::SaveAs, "", 24.0),
+            (ImageAction::Delete, "", 24.0),
+        ];
+        let gap = 2.0f32;
+        let pad = 5.0f32;
+        let inner_w: f32 = specs.iter().map(|s| s.2).sum::<f32>() + gap * (specs.len() as f32 - 1.0);
+        let pill_w = inner_w + pad * 2.0;
+        let pill_h = 28.0f32;
+        let pill_x = (rect[0] + (rect[2] - pill_w) * 0.5)
+            .clamp(pane.x + 8.0, (pane.x + pane.w - pill_w - 8.0).max(pane.x + 8.0));
+        let pill_y = if rect[1] - pane.y >= 40.0 {
+            rect[1] - 36.0
+        } else {
+            rect[1] + rect[3] + 8.0
+        };
+        let mut bx = pill_x + pad;
+        let mut btns = Vec::with_capacity(specs.len());
+        for &(act, label, bw) in specs {
+            btns.push(([bx, pill_y + 3.0, bw, pill_h - 6.0], act, label));
+            bx += bw + gap;
+        }
+        ([pill_x, pill_y, pill_w, pill_h], btns)
+    }
+
+    fn caret_doc_coords(
+        tab: &TabDoc,
+        doc: &RichDocLayout,
+        pane: &PaneRect,
+        byte_pos: usize,
+        default_h: f32,
+    ) -> (f32, f32, f32) {
+        let (line_idx, col_b) = tab.engine.byte_to_line_col(byte_pos);
+        let blk = match doc.blocks.iter().find(|b| b.line_idx == line_idx) {
+            Some(b) => b,
+            None => return (pane.text_x, 0.0, default_h),
+        };
+        let ls = blk.line_start_b;
+        let prefix = tab
+            .engine
+            .slice_bytes(ls, ls + col_b.min(blk.line_end_b.saturating_sub(ls)));
+        let raw_u16 = String::from_utf8_lossy(&prefix).encode_utf16().count();
+
+        if let BlockKind::TableRow { ref cells, .. } = blk.kind {
+            if !cells.is_empty() {
+                let col_w = (pane.text_area_w / cells.len() as f32).max(48.0);
+                let mut ci = cells.len() - 1;
+                for (idx, c) in cells.iter().enumerate() {
+                    if raw_u16 <= c.raw_end_u16 {
+                        ci = idx;
+                        break;
+                    }
+                }
+                let cell = &cells[ci];
+                let local_raw = raw_u16.saturating_sub(cell.raw_start_u16);
+                let disp_u16 = cell
+                    .raw_to_disp_u16
+                    .get(local_raw)
+                    .copied()
+                    .unwrap_or(cell.disp_u16_len as u16) as u32;
+                let cell_x = pane.text_x + ci as f32 * col_w + 10.0;
+                if let Some(ref l) = cell.layout {
+                    let mut cx = 0.0f32;
+                    let mut cy = 0.0f32;
+                    let mut hm = DWRITE_HIT_TEST_METRICS::default();
+                    if unsafe {
+                        l.HitTestTextPosition(disp_u16.min(cell.disp_u16_len as u32), false, &mut cx, &mut cy, &mut hm)
+                    }
+                    .is_ok()
+                    {
+                        return (cell_x + cx, blk.y_top + 7.0 + cy, hm.height.max(15.0));
+                    }
+                }
+                return (cell_x, blk.y_top + 7.0, blk.height.min(default_h));
+            }
+        }
+
+        let disp_u16 = blk
+            .raw_to_disp_u16
+            .get(raw_u16)
+            .copied()
+            .unwrap_or(blk.disp_u16_len as u16) as u32;
+        let pad_top = if matches!(blk.kind, BlockKind::Quote { .. }) { 6.0 } else { 0.0 };
+        if let Some(ref l) = blk.layout {
+            let mut cx = 0.0f32;
+            let mut cy = 0.0f32;
+            let mut hm = DWRITE_HIT_TEST_METRICS::default();
+            if unsafe {
+                l.HitTestTextPosition(disp_u16.min(blk.disp_u16_len as u32), false, &mut cx, &mut cy, &mut hm)
+            }
+            .is_ok()
+            {
+                return (pane.text_x + blk.text_x_rel + cx, blk.y_top + pad_top + cy, hm.height.max(15.0));
+            }
+        }
+        (pane.text_x + blk.text_x_rel, blk.y_top, blk.height.min(default_h))
     }
 
     /// Returns exact `(x_dip_in_pane, y_in_doc, caret_h)` for a buffer byte offset in Rich Clean mode.
@@ -1348,34 +1818,293 @@ impl ScreenPainter {
         vault_root: &Path,
     ) -> (f32, f32, f32) {
         let m = self.last_metrics;
+        let lh = self.line_height();
         let Some(doc) = self.ensure_rich_doc_layout(tab, m.primary.text_area_w, vault_root) else {
-            return (m.primary.text_x, 0.0, self.line_height());
+            return (m.primary.text_x, 0.0, lh);
         };
+        Self::caret_doc_coords(tab, &doc, &m.primary, byte_pos, lh)
+    }
+
+    fn hit_test_block_at_doc_xy(
+        x: f32,
+        doc_y: f32,
+        blk: &VisualBlock,
+        pane: &PaneRect,
+        tab: &TabDoc,
+    ) -> usize {
+        if let BlockKind::TableRow { ref cells, .. } = blk.kind {
+            if !cells.is_empty() {
+                let col_w = (pane.text_area_w / cells.len() as f32).max(48.0);
+                let ci = (((x - pane.text_x) / col_w).floor().max(0.0) as usize).min(cells.len() - 1);
+                let cell = &cells[ci];
+                if let Some(ref layout) = cell.layout {
+                    let rel_x = (x - (pane.text_x + ci as f32 * col_w + 10.0)).max(0.0);
+                    let rel_y = (doc_y - (blk.y_top + 7.0)).max(0.0);
+                    let mut trailing = windows::core::BOOL(0);
+                    let mut inside = windows::core::BOOL(0);
+                    let mut hm = DWRITE_HIT_TEST_METRICS::default();
+                    if unsafe { layout.HitTestPoint(rel_x, rel_y, &mut trailing, &mut inside, &mut hm) }.is_ok() {
+                        let disp_pos = (hm.textPosition + if trailing.as_bool() { hm.length } else { 0 })
+                            .min(cell.disp_u16_len as u32) as usize;
+                        let local_raw = cell.disp_to_raw_u16.get(disp_pos).copied().unwrap_or(0) as usize;
+                        return tab
+                            .engine
+                            .line_utf16_to_byte(blk.line_idx, cell.raw_start_u16 + local_raw);
+                    }
+                }
+                return tab.engine.line_utf16_to_byte(blk.line_idx, cell.raw_start_u16);
+            }
+        }
+        let pad_top = if matches!(blk.kind, BlockKind::Quote { .. }) { 6.0 } else { 0.0 };
+        if let Some(ref layout) = blk.layout {
+            let rel_x = (x - (pane.text_x + blk.text_x_rel)).max(0.0);
+            let rel_y = (doc_y - (blk.y_top + pad_top)).max(0.0);
+            let mut trailing = windows::core::BOOL(0);
+            let mut inside = windows::core::BOOL(0);
+            let mut hm = DWRITE_HIT_TEST_METRICS::default();
+            if unsafe { layout.HitTestPoint(rel_x, rel_y, &mut trailing, &mut inside, &mut hm) }.is_ok() {
+                let disp_pos = (hm.textPosition + if trailing.as_bool() { hm.length } else { 0 })
+                    .min(blk.disp_u16_len as u32) as usize;
+                let raw_u16 = blk.disp_to_raw_u16.get(disp_pos).copied().unwrap_or(0) as usize;
+                return tab.engine.line_utf16_to_byte(blk.line_idx, raw_u16);
+            }
+        }
+        blk.line_start_b
+    }
+
+    /// Moves one visible glyph left/right across Clean Markdown, skipping invisible syntax markers.
+    pub(crate) fn step_caret_horizontal_rich(
+        &mut self,
+        tab: &TabDoc,
+        byte_pos: usize,
+        dir: isize,
+        vault_root: &Path,
+    ) -> usize {
+        let m = self.last_metrics;
+        let Some(doc) = self.ensure_rich_doc_layout(tab, m.primary.text_area_w, vault_root) else {
+            return byte_pos;
+        };
+        if doc.encrypted || doc.blocks.is_empty() {
+            return byte_pos;
+        }
         let (line_idx, col_b) = tab.engine.byte_to_line_col(byte_pos);
-        let blk = match doc.blocks.iter().find(|b| b.line_idx == line_idx) {
-            Some(b) => b,
-            None => return (m.primary.text_x, 0.0, self.line_height()),
+        let Some(b_idx) = doc.blocks.iter().position(|b| b.line_idx == line_idx) else {
+            return byte_pos;
         };
+        let blk = &doc.blocks[b_idx];
+        let ls = blk.line_start_b;
         let raw_u16 = {
-            let ls = blk.line_start_b;
             let prefix = tab.engine.slice_bytes(ls, ls + col_b.min(blk.line_end_b.saturating_sub(ls)));
             String::from_utf8_lossy(&prefix).encode_utf16().count()
         };
-        let disp_u16 = blk
-            .raw_to_disp_u16
-            .get(raw_u16)
-            .copied()
-            .unwrap_or(blk.disp_u16_len as u16) as u32;
-        let pad_top = if matches!(blk.kind, BlockKind::Quote { .. }) { 6.0 } else { 0.0 };
-        if let Some(ref l) = blk.layout {
-            let mut cx = 0.0f32;
-            let mut cy = 0.0f32;
-            let mut hm = DWRITE_HIT_TEST_METRICS::default();
-            if unsafe { l.HitTestTextPosition(disp_u16.min(blk.disp_u16_len as u32), false, &mut cx, &mut cy, &mut hm) }.is_ok() {
-                return (m.primary.text_x + blk.text_x_rel + cx, blk.y_top + pad_top + cy, hm.height.max(15.0));
+
+        if let BlockKind::TableRow { ref cells, .. } = blk.kind {
+            if let Some(ci) = cells.iter().position(|c| raw_u16 >= c.raw_start_u16 && raw_u16 <= c.raw_end_u16) {
+                let cell = &cells[ci];
+                let local_raw = raw_u16 - cell.raw_start_u16;
+                let disp = cell.raw_to_disp_u16.get(local_raw).copied().unwrap_or(0) as usize;
+                if dir > 0 && disp < cell.disp_u16_len {
+                    let next_r = cell.disp_to_raw_u16[(disp + 1).min(cell.disp_u16_len)] as usize;
+                    return tab.engine.line_utf16_to_byte(line_idx, cell.raw_start_u16 + next_r);
+                }
+                if dir < 0 && disp > 0 {
+                    let prev_r = cell.disp_to_raw_u16[disp - 1] as usize;
+                    return tab.engine.line_utf16_to_byte(line_idx, cell.raw_start_u16 + prev_r);
+                }
+                if dir > 0 && ci + 1 < cells.len() {
+                    return tab.engine.line_utf16_to_byte(line_idx, cells[ci + 1].raw_start_u16);
+                }
+                if dir < 0 && ci > 0 {
+                    return tab.engine.line_utf16_to_byte(line_idx, cells[ci - 1].raw_end_u16);
+                }
             }
         }
-        (m.primary.text_x + blk.text_x_rel, blk.y_top, blk.height.min(self.line_height()))
+
+        let disp = blk.raw_to_disp_u16.get(raw_u16).copied().unwrap_or(0) as usize;
+        if dir > 0 {
+            if disp < blk.disp_u16_len {
+                let next_r = blk.disp_to_raw_u16[(disp + 1).min(blk.disp_u16_len)] as usize;
+                let cand = tab.engine.line_utf16_to_byte(line_idx, next_r);
+                if cand > byte_pos {
+                    return cand;
+                }
+            }
+            for nb in &doc.blocks[b_idx + 1..] {
+                if !matches!(nb.kind, BlockKind::TableSep) {
+                    let r0 = nb.disp_to_raw_u16.first().copied().unwrap_or(0) as usize;
+                    return tab.engine.line_utf16_to_byte(nb.line_idx, r0);
+                }
+            }
+            return tab.engine.len_bytes();
+        } else {
+            if disp > 0 {
+                let prev_r = blk.disp_to_raw_u16[disp - 1] as usize;
+                let cand = tab.engine.line_utf16_to_byte(line_idx, prev_r);
+                if cand < byte_pos {
+                    return cand;
+                }
+            }
+            for pb in doc.blocks[..b_idx].iter().rev() {
+                if !matches!(pb.kind, BlockKind::TableSep) {
+                    let r_end = pb.disp_to_raw_u16.get(pb.disp_u16_len).copied().unwrap_or(0) as usize;
+                    return tab.engine.line_utf16_to_byte(pb.line_idx, r_end).min(pb.line_end_b);
+                }
+            }
+            return tab.engine.line_start_byte(doc.blocks[0].line_idx);
+        }
+    }
+
+    /// Moves visual row by visual row across wrapped paragraphs and blocks in Clean Markdown.
+    pub(crate) fn move_caret_vertical_rich(
+        &mut self,
+        tab: &TabDoc,
+        byte_pos: usize,
+        delta_lines: isize,
+        preferred_x: Option<f32>,
+        vault_root: &Path,
+    ) -> (usize, f32) {
+        let m = self.last_metrics;
+        let pane = m.primary;
+        let lh = self.line_height();
+        let Some(doc) = self.ensure_rich_doc_layout(tab, pane.text_area_w, vault_root) else {
+            return (byte_pos, preferred_x.unwrap_or(pane.text_x));
+        };
+        if doc.encrypted || doc.blocks.is_empty() {
+            return (byte_pos, preferred_x.unwrap_or(pane.text_x));
+        }
+        let (cx, cy, ch) = Self::caret_doc_coords(tab, &doc, &pane, byte_pos, lh);
+        let target_x = preferred_x.unwrap_or(cx);
+        let (line_idx, _) = tab.engine.byte_to_line_col(byte_pos);
+        let cur_bi = doc.blocks.iter().position(|b| b.line_idx == line_idx).unwrap_or(0);
+        let cur_blk = &doc.blocks[cur_bi];
+
+        let mut target_y = if delta_lines.abs() == 1 {
+            if delta_lines > 0 {
+                cy + ch + 4.0
+            } else {
+                cy - 4.0
+            }
+        } else {
+            cy + delta_lines as f32 * lh
+        };
+
+        // Ensure multi-line movement crosses non-text blocks cleanly without getting trapped
+        if delta_lines == 1 && target_y >= cur_blk.y_top + cur_blk.height && cur_bi + 1 < doc.blocks.len() {
+            let mut ni = cur_bi + 1;
+            while ni + 1 < doc.blocks.len() && matches!(doc.blocks[ni].kind, BlockKind::TableSep) {
+                ni += 1;
+            }
+            target_y = doc.blocks[ni].y_top + (doc.blocks[ni].height * 0.5).min(lh * 0.5);
+        } else if delta_lines == -1 && target_y < cur_blk.y_top && cur_bi > 0 {
+            let mut pi = cur_bi - 1;
+            while pi > 0 && matches!(doc.blocks[pi].kind, BlockKind::TableSep) {
+                pi -= 1;
+            }
+            let pb = &doc.blocks[pi];
+            target_y = (pb.y_top + pb.height - 6.0).max(pb.y_top + 2.0);
+        }
+
+        if target_y <= doc.blocks[0].y_top {
+            let b0 = &doc.blocks[0];
+            return (Self::hit_test_block_at_doc_xy(target_x, b0.y_top + 2.0, b0, &pane, tab), target_x);
+        }
+        let last_blk = &doc.blocks[doc.blocks.len() - 1];
+        if target_y >= last_blk.y_top + last_blk.height {
+            return (
+                Self::hit_test_block_at_doc_xy(target_x, last_blk.y_top + last_blk.height - 2.0, last_blk, &pane, tab),
+                target_x,
+            );
+        }
+
+        let idx = match doc
+            .blocks
+            .binary_search_by(|b| b.y_top.partial_cmp(&target_y).unwrap_or(std::cmp::Ordering::Less))
+        {
+            Ok(i) => i,
+            Err(0) => 0,
+            Err(i) => (i - 1).min(doc.blocks.len() - 1),
+        };
+        let mut blk = &doc.blocks[idx];
+        if matches!(blk.kind, BlockKind::TableSep) {
+            let alt_i = if delta_lines >= 0 {
+                (idx + 1).min(doc.blocks.len() - 1)
+            } else {
+                idx.saturating_sub(1)
+            };
+            blk = &doc.blocks[alt_i];
+            target_y = blk.y_top + 4.0;
+        }
+        (Self::hit_test_block_at_doc_xy(target_x, target_y, blk, &pane, tab), target_x)
+    }
+
+    /// Returns OS hover cursor kind (`0=Arrow, 1=IBeam, 2=Hand, 3=NWSE, 4=NESW, 5=WE, 6=NS`).
+    pub(crate) fn rich_hover_cursor(
+        &mut self,
+        x: f32,
+        y: f32,
+        tab: &TabDoc,
+        ui: &UiSnapshot,
+        vault_root: &Path,
+    ) -> u8 {
+        let m = self.last_metrics;
+        let pane = m.primary;
+        let Some(doc) = self.ensure_rich_doc_layout(tab, pane.text_area_w, vault_root) else {
+            return 1;
+        };
+        if doc.encrypted || doc.blocks.is_empty() {
+            return 0;
+        }
+        let scroll_y = tab.scroll_px as f32;
+        if let Some(sel_line) = ui.selected_media_line {
+            if let Some(blk) = doc.blocks.iter().find(|b| b.line_idx == sel_line) {
+                if let Some(rect) = Self::image_box_rect(blk, &pane, scroll_y, ui) {
+                    let (_pill, btns) = Self::image_toolbar_buttons(rect, &pane);
+                    for (br, _, _) in btns {
+                        if x >= br[0] && x <= br[0] + br[2] && y >= br[1] && y <= br[1] + br[3] {
+                            return 2;
+                        }
+                    }
+                    for (hid, hx, hy) in Self::image_handle_centers(rect) {
+                        if (x - hx).abs() <= 9.0 && (y - hy).abs() <= 9.0 {
+                            return match hid {
+                                0 | 4 => 3,
+                                2 | 6 => 4,
+                                3 | 7 => 5,
+                                _ => 6,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        let Some(hit) = self.hit_test_rich_doc(x, y, tab, ui, vault_root) else {
+            return 1;
+        };
+        match hit {
+            RichHitResult::ImageHandle { handle, .. } => match handle {
+                0 | 4 => 3,
+                2 | 6 => 4,
+                3 | 7 => 5,
+                _ => 6,
+            },
+            RichHitResult::Image { .. }
+            | RichHitResult::ImageToolbar { .. }
+            | RichHitResult::CodeCopy { .. }
+            | RichHitResult::TaskCheckbox { .. }
+            | RichHitResult::Audio { .. } => 2,
+            RichHitResult::Sketch { .. } => 2,
+            RichHitResult::TextByte { byte_pos } => {
+                let (li, col_b) = tab.engine.byte_to_line_col(byte_pos);
+                let ls = tab.engine.line_start_byte(li);
+                let le = tab.engine.line_end_byte(li, false);
+                let line_str = tab.engine.slice_to_string(ls, le);
+                if rich_link_at_line_byte(&line_str, col_b).is_some() {
+                    2
+                } else {
+                    1
+                }
+            }
+        }
     }
 
     pub(crate) fn hit_test_rich_doc(
@@ -1392,7 +2121,34 @@ impl ScreenPainter {
         if doc.encrypted || doc.blocks.is_empty() {
             return None;
         }
-        let doc_y = (y - pane.y + tab.scroll_px as f32).max(0.0);
+        let scroll_y = tab.scroll_px as f32;
+
+        // Priority 1: Active image resize handles & attached toolbar buttons
+        if let Some(sel_line) = ui.selected_media_line {
+            if let Some(blk) = doc.blocks.iter().find(|b| b.line_idx == sel_line) {
+                if let Some(rect) = Self::image_box_rect(blk, &pane, scroll_y, ui) {
+                    let (_pill, btns) = Self::image_toolbar_buttons(rect, &pane);
+                    for (br, act, _) in btns {
+                        if x >= br[0] && x <= br[0] + br[2] && y >= br[1] && y <= br[1] + br[3] {
+                            return Some(RichHitResult::ImageToolbar {
+                                line_idx: blk.line_idx,
+                                action: act,
+                            });
+                        }
+                    }
+                    for (hid, hx, hy) in Self::image_handle_centers(rect) {
+                        if (x - hx).abs() <= 9.0 && (y - hy).abs() <= 9.0 {
+                            return Some(RichHitResult::ImageHandle {
+                                line_idx: blk.line_idx,
+                                handle: hid,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let doc_y = (y - pane.y + scroll_y).max(0.0);
         let idx = match doc
             .blocks
             .binary_search_by(|b| b.y_top.partial_cmp(&doc_y).unwrap_or(std::cmp::Ordering::Less))
@@ -1405,13 +2161,29 @@ impl ScreenPainter {
 
         match &blk.kind {
             BlockKind::Image { path, .. } => {
-                if doc_y <= blk.y_top + blk.height + 6.0 {
-                    return Some(RichHitResult::Image { line_idx: blk.line_idx, path: path.clone() });
+                if let Some([ix, iy, iw, ih]) = Self::image_box_rect(blk, &pane, scroll_y, ui) {
+                    if x >= ix && x <= ix + iw && y >= iy - 2.0 && y <= iy + ih + 2.0 {
+                        return Some(RichHitResult::Image {
+                            line_idx: blk.line_idx,
+                            path: path.clone(),
+                        });
+                    }
+                    let byte_pos = if x > ix + iw { blk.line_end_b } else { blk.line_start_b };
+                    return Some(RichHitResult::TextByte { byte_pos });
+                }
+            }
+            BlockKind::CodeLine { is_opening: true, .. } => {
+                let copy_x = pane.text_x + pane.text_area_w - 64.0;
+                if x >= copy_x && x <= pane.text_x + pane.text_area_w - 6.0 && doc_y <= blk.y_top + 28.0 {
+                    return Some(RichHitResult::CodeCopy { line_idx: blk.line_idx });
                 }
             }
             BlockKind::Sketch { path, .. } => {
                 if doc_y <= blk.y_top + blk.height + 6.0 {
-                    return Some(RichHitResult::Sketch { line_idx: blk.line_idx, path: path.clone() });
+                    return Some(RichHitResult::Sketch {
+                        line_idx: blk.line_idx,
+                        path: path.clone(),
+                    });
                 }
             }
             BlockKind::Audio { path, .. } => {
@@ -1428,28 +2200,8 @@ impl ScreenPainter {
             _ => {}
         }
 
-        let pad_top = if matches!(blk.kind, BlockKind::Quote { .. }) { 6.0 } else { 0.0 };
-        if let Some(ref layout) = blk.layout {
-            let rel_x = (x - (pane.text_x + blk.text_x_rel)).max(0.0);
-            let rel_y = (doc_y - (blk.y_top + pad_top)).max(0.0);
-            let mut trailing = windows::core::BOOL(0);
-            let mut inside = windows::core::BOOL(0);
-            let mut hm = DWRITE_HIT_TEST_METRICS::default();
-            if unsafe { layout.HitTestPoint(rel_x, rel_y, &mut trailing, &mut inside, &mut hm) }.is_ok() {
-                let disp_pos = (hm.textPosition + if trailing.as_bool() { hm.length } else { 0 })
-                    .min(blk.disp_u16_len as u32) as usize;
-                let raw_u16 = blk
-                    .disp_to_raw_u16
-                    .get(disp_pos)
-                    .copied()
-                    .unwrap_or(0) as usize;
-                let byte_pos = tab.engine.line_utf16_to_byte(blk.line_idx, raw_u16);
-                let _ = ui;
-                return Some(RichHitResult::TextByte { byte_pos });
-            }
-        }
         Some(RichHitResult::TextByte {
-            byte_pos: blk.line_start_b,
+            byte_pos: Self::hit_test_block_at_doc_xy(x, doc_y, blk, &pane, tab),
         })
     }
 
@@ -1567,7 +2319,7 @@ impl ScreenPainter {
             self.draw_titlebar(dc, brush, rs, width, tabs, ui, vault_root, &metrics);
 
             // 2. Canvas backdrop & crisp titlebar divider
-            self.fill_rect(dc, brush, 0.0, metrics.editor_top, width, metrics.editor_h, theme.sheet_bg);
+            self.fill_rect(dc, brush, 0.0, metrics.editor_top, width, metrics.editor_h, theme.canvas_bg);
             self.fill_rect(dc, brush, 0.0, TITLEBAR_H - 1.0, width, 1.0, theme.border_subtle);
 
             // 3. Main Workspace (Tasks OR Active Note Writing Page)
@@ -1575,11 +2327,23 @@ impl ScreenPainter {
                 dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                 self.draw_tasks_workspace(dc, brush, rs, ui, &metrics);
             } else {
-                if metrics.action_bar_h > 1.0 {
-                    dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-                    self.draw_action_bar(dc, brush, rs, &active, ui, vault_root, &metrics);
-                }
                 if let Some(ref doc) = rich_layout_opt {
+                    // Elevated enterprise writing sheet when wide enough
+                    if metrics.primary.w > metrics.primary.text_area_w + 68.0 {
+                        let sx = metrics.primary.text_x - 36.0;
+                        let sw = metrics.primary.text_area_w + 72.0;
+                        let sy = metrics.primary.y + 8.0;
+                        let sh = (metrics.primary.h - 14.0).max(40.0);
+                        self.fill_rounded(dc, brush, sx + 1.0, sy + 2.0, sw, sh, 12.0, theme.shadow);
+                        self.fill_rounded(dc, brush, sx, sy, sw, sh, 12.0, theme.sheet_bg);
+                        self.stroke_rounded(dc, brush, sx, sy, sw, sh, 12.0, theme.border_subtle, 1.0);
+                    } else {
+                        self.fill_rect(dc, brush, metrics.primary.x, metrics.primary.y, metrics.primary.w, metrics.primary.h, theme.sheet_bg);
+                    }
+                    if metrics.action_bar_h > 1.0 {
+                        dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                        self.draw_action_bar(dc, brush, rs, &active, ui, vault_root, &metrics);
+                    }
                     if doc.encrypted {
                         dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                         self.draw_locked_note_screen(
@@ -1599,6 +2363,7 @@ impl ScreenPainter {
                             rs,
                             &active,
                             ui,
+                            vault_root,
                             &metrics.primary,
                             doc,
                             &loaded_images,
@@ -1607,6 +2372,11 @@ impl ScreenPainter {
                         );
                     }
                 } else {
+                    self.fill_rect(dc, brush, metrics.primary.x, metrics.editor_top, width - metrics.primary.x, metrics.editor_h, theme.sheet_bg);
+                    if metrics.action_bar_h > 1.0 {
+                        dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                        self.draw_action_bar(dc, brush, rs, &active, ui, vault_root, &metrics);
+                    }
                     dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
                     self.draw_source_pane(
                         dc,
@@ -1640,28 +2410,6 @@ impl ScreenPainter {
                     let bx = width - bar_w - 3.0;
                     let col = if ui.hover_scroll || ui.dragging_scroll { theme.scroll_thumb_hover } else { theme.scroll_thumb };
                     self.fill_rounded(dc, brush, bx, metrics.scroll_thumb_y, bar_w, metrics.scroll_thumb_h, bar_w * 0.5, col);
-                }
-
-                // Quiet word count whisper pill at bottom right of Rich note sheet
-                if rich_mode && !rich_layout_opt.as_ref().map(|d| d.encrypted).unwrap_or(false) {
-                    if let Some(ref m) = ui.vault.active_note_meta {
-                        if m.word_count > 0 {
-                            if let Some(ref sfmt) = self.ui_small_fmt {
-                                self.draw_ui_text(
-                                    dc,
-                                    brush,
-                                    sfmt,
-                                    &format!("{} words", m.word_count),
-                                    width - 130.0,
-                                    height - 26.0,
-                                    width - 18.0,
-                                    height - 6.0,
-                                    theme.text_muted,
-                                    DWRITE_TEXT_ALIGNMENT_TRAILING,
-                                );
-                            }
-                        }
-                    }
                 }
             }
 
@@ -1859,6 +2607,7 @@ impl ScreenPainter {
         rs: Option<&ID2D1StrokeStyle>,
         tab: &TabDoc,
         ui: &UiSnapshot,
+        vault_root: &Path,
         pane: &PaneRect,
         doc: &RichDocLayout,
         loaded_images: &[Option<(ID2D1Bitmap1, u32, u32)>],
@@ -1866,17 +2615,69 @@ impl ScreenPainter {
         playing_audio: Option<&Path>,
     ) {
         let theme = self.theme;
+        let sheet_framed = pane.w > pane.text_area_w + 68.0;
         let pane_clip = D2D_RECT_F {
             left: pane.x,
-            top: pane.y,
+            top: pane.y + if sheet_framed { 10.0 } else { 0.0 },
             right: pane.x + pane.w,
-            bottom: pane.y + pane.h,
+            bottom: pane.y + pane.h - if sheet_framed { 8.0 } else { 0.0 },
         };
         dc.PushAxisAlignedClip(&pane_clip, D2D1_ANTIALIAS_MODE_ALIASED);
 
         let scroll_y = tab.scroll_px as f32;
         let carets = tab.all_carets();
         let (caret_line, _) = tab.engine.byte_to_line_col(tab.cursor);
+
+        // Enterprise Document Metadata Strip at top of sheet
+        let meta_y = pane.y + 14.0 - scroll_y;
+        if meta_y + 24.0 >= pane.y && meta_y <= pane.y + pane.h {
+            let folder = active_folder_label(tab, vault_root);
+            let wc = doc.word_count;
+            let mins = (wc / 200).max(1);
+            let badge_w = (folder.chars().count() as f32 * 6.8 + 22.0).clamp(64.0, 180.0);
+            self.fill_rounded(dc, brush, pane.text_x, meta_y, badge_w, 20.0, 6.0, theme.input_bg);
+            self.stroke_rounded(dc, brush, pane.text_x, meta_y, badge_w, 20.0, 6.0, theme.border_subtle, 1.0);
+            if let Some(ref sfmt) = self.ui_micro_fmt {
+                self.draw_ui_text(
+                    dc,
+                    brush,
+                    sfmt,
+                    &folder,
+                    pane.text_x + 8.0,
+                    meta_y,
+                    pane.text_x + badge_w - 8.0,
+                    meta_y + 20.0,
+                    theme.text_secondary,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                );
+                let tag_part = ui
+                    .vault
+                    .active_note_meta
+                    .as_ref()
+                    .filter(|m| !m.tags.is_empty())
+                    .map(|m| {
+                        let ts: Vec<String> = m.tags.iter().take(4).map(|t| format!("#{t}")).collect();
+                        format!("  •  {}", ts.join(" "))
+                    })
+                    .unwrap_or_default();
+                let stats = format!("{} words  •  {} min read{}", wc, mins, tag_part);
+                self.draw_ui_text(
+                    dc,
+                    brush,
+                    sfmt,
+                    &stats,
+                    pane.text_x + badge_w + 12.0,
+                    meta_y,
+                    pane.text_x + pane.text_area_w,
+                    meta_y + 20.0,
+                    theme.text_muted,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                );
+            }
+            self.fill_rect(dc, brush, pane.text_x, meta_y + 26.0, pane.text_area_w, 1.0, theme.border_subtle);
+        }
+
+        let mut selected_img_rect: Option<[f32; 4]> = None;
 
         for (i, blk) in doc.blocks.iter().enumerate() {
             let y = pane.y + blk.y_top - scroll_y;
@@ -1895,36 +2696,123 @@ impl ScreenPainter {
                 BlockKind::Divider => {
                     self.fill_rect(dc, brush, pane.text_x, y + blk.height * 0.5, pane.text_area_w, 1.0, theme.border);
                 }
-                BlockKind::CodeLine { is_fence_delim } => {
-                    self.fill_rect(dc, brush, pane.text_x, y, pane.text_area_w, blk.height, theme.md_code_bg);
-                    if !*is_fence_delim {
+                BlockKind::CodeLine { is_fence_delim, is_opening, lang } => {
+                    if *is_fence_delim {
+                        if *is_opening {
+                            self.fill_rounded(dc, brush, pane.text_x, y, pane.text_area_w, 28.0, 8.0, theme.table_header_bg);
+                            self.fill_rect(dc, brush, pane.text_x, y + 18.0, pane.text_area_w, 10.0, theme.table_header_bg);
+                            self.fill_rect(dc, brush, pane.text_x, y + 27.0, pane.text_area_w, 1.0, theme.border_subtle);
+                            let label = if lang.is_empty() { "CODE".to_owned() } else { lang.to_ascii_uppercase() };
+                            if let Some(ref sfmt) = self.ui_micro_fmt {
+                                self.draw_ui_text(
+                                    dc,
+                                    brush,
+                                    sfmt,
+                                    &label,
+                                    pane.text_x + 12.0,
+                                    y + 2.0,
+                                    pane.text_x + 180.0,
+                                    y + 26.0,
+                                    theme.text_muted,
+                                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                                );
+                                let cbx = pane.text_x + pane.text_area_w - 60.0;
+                                self.fill_rounded(dc, brush, cbx, y + 4.0, 52.0, 20.0, 5.0, theme.surface_bg);
+                                self.stroke_rounded(dc, brush, cbx, y + 4.0, 52.0, 20.0, 5.0, theme.border_subtle, 1.0);
+                                draw_icon(dc, brush, rs, IconKind::Copy, cbx + 12.0, y + 14.0, 10.0, theme.text_secondary, 1.3);
+                                self.draw_ui_text(
+                                    dc,
+                                    brush,
+                                    sfmt,
+                                    "Copy",
+                                    cbx + 20.0,
+                                    y + 4.0,
+                                    cbx + 48.0,
+                                    y + 24.0,
+                                    theme.text_secondary,
+                                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                                );
+                            }
+                        } else {
+                            self.fill_rect(dc, brush, pane.text_x, y, pane.text_area_w, 6.0, theme.md_code_bg);
+                            self.fill_rounded(dc, brush, pane.text_x, y, pane.text_area_w, 12.0, 8.0, theme.md_code_bg);
+                        }
+                    } else {
+                        self.fill_rect(dc, brush, pane.text_x, y, pane.text_area_w, blk.height, theme.md_code_bg);
                         if let Some(ref l) = blk.layout {
                             brush.SetColor(&theme.md_code);
                             dc.DrawTextLayout(pt(text_x, y), l, brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
                         }
                     }
                 }
-                BlockKind::Image { w, h, .. } => {
-                    let ix = pane.text_x;
-                    if let Some(Some((bmp, _, _))) = loaded_images.get(i) {
-                        self.fill_rounded(dc, brush, ix + 1.0, y + 3.0, *w, *h, 10.0, theme.shadow);
-                        self.draw_rounded_bitmap(
-                            dc,
-                            bmp,
-                            D2D_RECT_F { left: ix, top: y, right: ix + *w, bottom: y + *h },
-                            10.0,
-                        );
-                        self.stroke_rounded(
-                            dc,
-                            brush,
-                            ix,
-                            y,
-                            *w,
-                            *h,
-                            10.0,
-                            if selected_media { theme.accent } else { theme.border },
-                            if selected_media { 2.5 } else { 1.0 },
-                        );
+                BlockKind::TableSep => {
+                    self.fill_rect(dc, brush, pane.text_x, y, pane.text_area_w, 1.5, theme.border);
+                }
+                BlockKind::TableRow { is_header, cells } => {
+                    let cols = cells.len().max(1);
+                    let col_w = (pane.text_area_w / cols as f32).max(48.0);
+                    if *is_header {
+                        self.fill_rect(dc, brush, pane.text_x, y, pane.text_area_w, blk.height, theme.table_header_bg);
+                        self.fill_rect(dc, brush, pane.text_x, y, pane.text_area_w, 1.0, theme.border_subtle);
+                    } else {
+                        self.fill_rect(dc, brush, pane.text_x, y + blk.height - 1.0, pane.text_area_w, 1.0, theme.border_subtle);
+                    }
+                    self.fill_rect(dc, brush, pane.text_x, y, 1.0, blk.height, theme.border_subtle);
+                    for (ci, cell) in cells.iter().enumerate() {
+                        let cx = pane.text_x + ci as f32 * col_w;
+                        self.fill_rect(dc, brush, cx + col_w - 1.0, y, 1.0, blk.height, theme.border_subtle);
+                        if let Some(ref l) = cell.layout {
+                            for &(hs, hlen) in &cell.highlight_ranges {
+                                self.draw_range_rects(dc, brush, l, cx + 10.0, y + 7.0, hs, hlen, theme.md_highlight_bg);
+                            }
+                            let cell_start_u16 = tab.engine.byte_to_utf16(blk.line_start_b) + cell.raw_start_u16;
+                            let cell_end_u16 = tab.engine.byte_to_utf16(blk.line_start_b) + cell.raw_end_u16;
+                            for &(cc, ca) in &carets {
+                                if cc == ca {
+                                    continue;
+                                }
+                                let (ss, se) = (tab.engine.byte_to_utf16(cc.min(ca)), tab.engine.byte_to_utf16(cc.max(ca)));
+                                if se > cell_start_u16 && ss < cell_end_u16 {
+                                    let ls_u16 = ss.saturating_sub(cell_start_u16);
+                                    let le_u16 = se.min(cell_end_u16).saturating_sub(cell_start_u16);
+                                    let ds = cell.raw_to_disp_u16.get(ls_u16).copied().unwrap_or(0) as u32;
+                                    let de = cell.raw_to_disp_u16.get(le_u16).copied().unwrap_or(cell.disp_u16_len as u16) as u32;
+                                    if de > ds {
+                                        self.draw_range_rects(dc, brush, l, cx + 10.0, y + 7.0, ds, de - ds, theme.selection);
+                                    }
+                                }
+                            }
+                            brush.SetColor(&if *is_header { theme.md_heading } else { theme.text });
+                            dc.DrawTextLayout(pt(cx + 10.0, y + 7.0), l, brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                        }
+                    }
+                }
+                BlockKind::Image { .. } => {
+                    if let Some(rect) = Self::image_box_rect(blk, pane, scroll_y, ui) {
+                        let [ix, iy, w, h] = rect;
+                        if let Some(Some((bmp, _, _))) = loaded_images.get(i) {
+                            self.fill_rounded(dc, brush, ix + 1.0, iy + 3.0, w, h, 10.0, theme.shadow);
+                            self.draw_rounded_bitmap(
+                                dc,
+                                bmp,
+                                D2D_RECT_F { left: ix, top: iy, right: ix + w, bottom: iy + h },
+                                10.0,
+                            );
+                            self.stroke_rounded(
+                                dc,
+                                brush,
+                                ix,
+                                iy,
+                                w,
+                                h,
+                                10.0,
+                                if selected_media { theme.accent } else { theme.border },
+                                if selected_media { 2.2 } else { 1.0 },
+                            );
+                            if selected_media {
+                                selected_img_rect = Some(rect);
+                            }
+                        }
                     }
                 }
                 BlockKind::Sketch { h, .. } => {
@@ -1999,10 +2887,30 @@ impl ScreenPainter {
                         brush.SetColor(&theme.accent);
                         dc.FillEllipse(&D2D1_ELLIPSE { point: pt(pane.text_x + blk.marker_x_rel + 6.0, y + self.font_size * 0.8), radiusX: 2.6, radiusY: 2.6 }, brush);
                         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                    } else if let BlockKind::Numbered { num } = blk.kind {
+                        if let Some(ref sfmt) = self.ui_bold_fmt {
+                            let label = format!("{num}.");
+                            self.draw_ui_text(
+                                dc,
+                                brush,
+                                sfmt,
+                                &label,
+                                pane.text_x + blk.marker_x_rel - 2.0,
+                                y,
+                                pane.text_x + blk.text_x_rel - 6.0,
+                                y + (self.font_size * 1.60).round(),
+                                theme.accent,
+                                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                            );
+                        }
                     }
 
                     let pad_top = if matches!(blk.kind, BlockKind::Quote { .. }) { 6.0 } else { 0.0 };
                     if let Some(ref layout) = blk.layout {
+                        for &(hs, hlen) in &blk.highlight_ranges {
+                            self.draw_range_rects(dc, brush, layout, text_x, y + pad_top, hs, hlen, theme.md_highlight_bg);
+                        }
+
                         let line_full_end = tab.engine.line_end_byte(blk.line_idx, true);
                         for &(cc, ca) in &carets {
                             if cc == ca {
@@ -2055,23 +2963,51 @@ impl ScreenPainter {
 
             // Blindingly crisp caret synced with exact mapped position!
             if ui.focused && ui.caret_visible && blk.line_idx == caret_line {
-                if !matches!(blk.kind, BlockKind::Image { .. } | BlockKind::Sketch { .. } | BlockKind::Audio { .. }) {
-                    let (_, col_b) = tab.engine.byte_to_line_col(tab.cursor);
-                    let ls = blk.line_start_b;
-                    let prefix = tab.engine.slice_bytes(ls, ls + col_b.min(blk.line_end_b.saturating_sub(ls)));
-                    let raw_u16 = String::from_utf8_lossy(&prefix).encode_utf16().count();
-                    let disp_u16 = blk.raw_to_disp_u16.get(raw_u16).copied().unwrap_or(blk.disp_u16_len as u16) as u32;
-                    let pad_top = if matches!(blk.kind, BlockKind::Quote { .. }) { 6.0 } else { 0.0 };
-                    if let Some(ref l) = blk.layout {
-                        let mut cx = 0.0f32;
-                        let mut cy = 0.0f32;
-                        let mut hm = DWRITE_HIT_TEST_METRICS::default();
-                        if l.HitTestTextPosition(disp_u16.min(blk.disp_u16_len as u32), false, &mut cx, &mut cy, &mut hm).is_ok() {
-                            self.fill_rect(dc, brush, (text_x + cx).round(), y + pad_top + cy + 2.0, 1.5, hm.height.max(15.0) - 4.0, theme.caret);
-                        }
-                    } else {
-                        self.fill_rect(dc, brush, text_x.round(), y + 2.0, 1.5, (blk.height - 4.0).clamp(12.0, 24.0), theme.caret);
+                if !matches!(blk.kind, BlockKind::Image { .. } | BlockKind::Sketch { .. } | BlockKind::Audio { .. } | BlockKind::TableSep) {
+                    let (cx, cy_doc, ch) = Self::caret_doc_coords(tab, doc, pane, tab.cursor, self.line_height());
+                    let caret_y = pane.y + cy_doc - scroll_y;
+                    self.fill_rect(dc, brush, cx.round(), caret_y + 2.0, 1.5, ch.max(15.0) - 4.0, theme.caret);
+                }
+            }
+        }
+
+        // Floating 8 resize handles + Image Context Toolbar drawn last on top of blocks
+        if let Some(rect) = selected_img_rect {
+            for (_hid, hx, hy) in Self::image_handle_centers(rect) {
+                self.fill_rounded(dc, brush, hx - 4.0, hy - 4.0, 8.0, 8.0, 2.0, hex(0xFFFFFF, 1.0));
+                self.stroke_rounded(dc, brush, hx - 4.0, hy - 4.0, 8.0, 8.0, 2.0, theme.accent, 1.5);
+            }
+            let (pill, btns) = Self::image_toolbar_buttons(rect, pane);
+            self.fill_rounded(dc, brush, pill[0] + 1.0, pill[1] + 4.0, pill[2], pill[3], 8.0, theme.shadow);
+            self.fill_rounded(dc, brush, pill[0], pill[1], pill[2], pill[3], 8.0, theme.overlay_bg);
+            self.stroke_rounded(dc, brush, pill[0], pill[1], pill[2], pill[3], 8.0, theme.overlay_border, 1.0);
+            for (br, act, label) in btns {
+                let col = if matches!(act, ImageAction::Delete) { theme.danger } else { theme.text_secondary };
+                if !label.is_empty() {
+                    if let Some(ref sfmt) = self.ui_micro_fmt {
+                        self.draw_ui_text(
+                            dc,
+                            brush,
+                            sfmt,
+                            label,
+                            br[0],
+                            br[1],
+                            br[0] + br[2],
+                            br[1] + br[3],
+                            col,
+                            DWRITE_TEXT_ALIGNMENT_CENTER,
+                        );
                     }
+                } else {
+                    let icon = match act {
+                        ImageAction::AlignLeft => IconKind::AlignLeft,
+                        ImageAction::AlignCenter => IconKind::AlignCenter,
+                        ImageAction::Copy => IconKind::Copy,
+                        ImageAction::SaveAs => IconKind::SaveAs,
+                        ImageAction::Delete => IconKind::Trash,
+                        _ => IconKind::Image,
+                    };
+                    draw_icon(dc, brush, rs, icon, br[0] + br[2] * 0.5, br[1] + br[3] * 0.5, 12.5, col, 1.35);
                 }
             }
         }
@@ -2098,11 +3034,12 @@ impl ScreenPainter {
         let (mut line_idx, skip_sub_rows) = tab.display.visual_row_to_logical(first_vrow);
         line_idx = line_idx.min(total_lines - 1);
 
+        let sheet_framed = pane.w > pane.text_area_w + 68.0;
         let pane_clip = D2D_RECT_F {
             left: pane.x,
-            top: pane.y,
+            top: pane.y + if sheet_framed { 10.0 } else { 0.0 },
             right: pane.x + pane.w,
-            bottom: pane.y + pane.h,
+            bottom: pane.y + pane.h - if sheet_framed { 8.0 } else { 0.0 },
         };
         dc.PushAxisAlignedClip(&pane_clip, D2D1_ANTIALIAS_MODE_ALIASED);
 

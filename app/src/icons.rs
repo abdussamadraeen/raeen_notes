@@ -58,6 +58,12 @@ pub(crate) enum IconKind {
     MoveFolder,
     FileText,
     Edit,
+    Table,
+    NumberedList,
+    FilePdf,
+    AlignLeft,
+    AlignCenter,
+    ExternalLink,
 }
 
 /// Crisp anti-aliased Direct2D vector icons snapped to a 16x16 coordinate box
@@ -387,6 +393,50 @@ pub(crate) unsafe fn draw_icon(
             line(13.2, 7.2, 7.6, 12.8);
             line(7.6, 12.8, 2.8, 7.6);
             dc.FillEllipse(&circ(10.6, 5.0, 0.85), brush);
+        }
+        IconKind::Table => {
+            dc.DrawRoundedRectangle(&rrect(2.4, 3.0, 11.2, 10.0, 1.4), brush, stroke_w, round_stroke);
+            line(2.6, 6.4, 13.4, 6.4);
+            line(2.6, 9.7, 13.4, 9.7);
+            line(6.4, 3.2, 6.4, 12.8);
+            line(10.0, 3.2, 10.0, 12.8);
+        }
+        IconKind::NumberedList => {
+            line(3.2, 4.0, 4.2, 3.5);
+            line(4.2, 3.5, 4.2, 6.0);
+            line(6.5, 4.8, 13.2, 4.8);
+            line(2.8, 9.6, 4.5, 9.6);
+            line(2.8, 12.0, 4.5, 12.0);
+            line(6.5, 8.6, 13.2, 8.6);
+            line(6.5, 12.0, 13.2, 12.0);
+        }
+        IconKind::FilePdf => {
+            line(3.5, 2.2, 9.8, 2.2);
+            line(9.8, 2.2, 12.8, 5.2);
+            line(12.8, 5.2, 12.8, 13.8);
+            line(12.8, 13.8, 3.5, 13.8);
+            line(3.5, 13.8, 3.5, 2.2);
+            line(5.4, 8.5, 10.8, 8.5);
+            line(5.4, 11.0, 9.4, 11.0);
+        }
+        IconKind::AlignLeft => {
+            line(2.5, 4.0, 13.5, 4.0);
+            line(2.5, 8.0, 9.5, 8.0);
+            line(2.5, 12.0, 11.5, 12.0);
+        }
+        IconKind::AlignCenter => {
+            line(2.5, 4.0, 13.5, 4.0);
+            line(4.5, 8.0, 11.5, 8.0);
+            line(3.5, 12.0, 12.5, 12.0);
+        }
+        IconKind::ExternalLink => {
+            line(9.2, 2.8, 13.2, 2.8);
+            line(13.2, 2.8, 13.2, 6.8);
+            line(7.4, 8.6, 13.2, 2.8);
+            line(11.6, 9.2, 11.6, 13.0);
+            line(11.6, 13.0, 3.0, 13.0);
+            line(3.0, 13.0, 3.0, 4.4);
+            line(3.0, 4.4, 6.8, 4.4);
         }
     }
 
