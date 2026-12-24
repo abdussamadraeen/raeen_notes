@@ -46,11 +46,12 @@ use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, She
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
     GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement, IsZoomed, KillTimer, LoadCursorW,
-    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, CS_DBLCLKS,
-    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
-    HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND,
-    IDC_IBEAM, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDNO, IDYES, MB_ICONQUESTION,
+    LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage,
+    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+    HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW,
+    IDC_HAND, IDC_IBEAM, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDNO, IDYES,
+    IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MB_ICONQUESTION,
     MB_YESNOCANCEL, MSG, NCCALCSIZE_PARAMS, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SM_CXPADDEDBORDER,
     SM_CXSIZEFRAME, SM_CYSIZEFRAME, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WINDOWPLACEMENT,
     WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_HOTKEY,
@@ -140,11 +141,39 @@ pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
 
     let hinst: HMODULE = unsafe { GetModuleHandleW(None) }.map_err(|e| format!("{e}"))?;
     let class_name = w!("SlateWindowClass");
+    let icon_big = unsafe {
+        LoadImageW(
+            Some(hinst.into()),
+            PCWSTR(1usize as *const u16),
+            IMAGE_ICON,
+            0,
+            0,
+            LR_DEFAULTSIZE | LR_SHARED,
+        )
+        .ok()
+        .map(|h| HICON(h.0))
+        .unwrap_or_default()
+    };
+    let icon_sm = unsafe {
+        LoadImageW(
+            Some(hinst.into()),
+            PCWSTR(1usize as *const u16),
+            IMAGE_ICON,
+            16,
+            16,
+            LR_SHARED,
+        )
+        .ok()
+        .map(|h| HICON(h.0))
+        .unwrap_or_default()
+    };
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
         lpfnWndProc: Some(wnd_proc),
         hInstance: hinst.into(),
+        hIcon: icon_big,
+        hIconSm: icon_sm,
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
         hbrBackground: HBRUSH(std::ptr::null_mut()),
         lpszClassName: class_name,
@@ -159,7 +188,7 @@ pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
         CreateWindowExW(
             WS_EX_ACCEPTFILES | WS_EX_NOREDIRECTIONBITMAP,
             class_name,
-            w!("Slate"),
+            w!("Raeen Notes"),
             style,
             x,
             y,
@@ -809,7 +838,7 @@ impl WindowState {
         let tab = &self.tabs[self.ui.active_tab.min(self.tabs.len().saturating_sub(1))];
         let dot = if tab.is_dirty() { "• " } else { "" };
         let clean_name = tab.title.trim_end_matches(".md");
-        let title = format!("{dot}{clean_name} — Slate");
+        let title = format!("{dot}{clean_name} — Raeen Notes");
         let w = to_wide_str(&title);
         unsafe { let _ = SetWindowTextW(self.hwnd, PCWSTR(w.as_ptr())); }
     }
@@ -2735,7 +2764,7 @@ impl WindowState {
         } else if self.tabs[idx].is_dirty() {
             let msg = format!("Save changes to {}?", self.tabs[idx].title);
             let wmsg = to_wide_str(&msg);
-            let res = unsafe { MessageBoxW(Some(self.hwnd), PCWSTR(wmsg.as_ptr()), w!("Slate"), MB_YESNOCANCEL | MB_ICONQUESTION) };
+            let res = unsafe { MessageBoxW(Some(self.hwnd), PCWSTR(wmsg.as_ptr()), w!("Raeen Notes"), MB_YESNOCANCEL | MB_ICONQUESTION) };
             if res == IDYES {
                 self.ui.active_tab = idx;
                 if !self.save_active() { return; }
