@@ -526,6 +526,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                             st.insert_media_markdown(&format!("![{alt}]({rel})"));
                             st.show_toast("Photo added");
                         }
+                    } else if ext.eq_ignore_ascii_case("pdf") {
+                        st.import_pdf_file(dropped);
                     } else {
                         st.open_path(dropped, true, None);
                     }
@@ -805,7 +807,7 @@ impl WindowState {
     fn ensure_anim_timer(&mut self) {
         if !self.anim_running {
             self.anim_running = true;
-            unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 8, None); }
+            unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
         }
     }
 
@@ -952,10 +954,7 @@ impl WindowState {
 
     fn on_mouse_move(&mut self, x: f32, y: f32) {
         if self.ui.vault.ink.drawing && self.ui.overlay == OverlayKind::SketchModal {
-            let mw = (self.ui.width - 80.0).clamp(440.0, 820.0);
-            let mh = (self.ui.height - 80.0).clamp(360.0, 580.0);
-            let cx = (self.ui.width - mw) * 0.5 + 18.0;
-            let cy = (self.ui.height - mh) * 0.5 + 48.0;
+            let (_, _, _, _, cx, cy, _, _) = ScreenPainter::sketch_modal_bounds(self.ui.width, self.ui.height);
             self.ui.vault.ink.push_point(x - cx, y - cy);
             self.request_redraw();
             return;
@@ -1775,6 +1774,14 @@ impl WindowState {
     }
 
     fn insert_media_markdown(&mut self, tag_line: &str) {
+        // Ensure Rich visual mode is active so pasted images appear immediately — never raw markdown!
+        if !self.ui.clean_markdown || self.active_tab().view_source {
+            self.ui.clean_markdown = true;
+            self.settings.clean_markdown = true;
+            let t = self.active_tab_mut();
+            t.view_source = false;
+            t.is_markdown = true;
+        }
         let eol = self.active_tab().line_ending.as_str().to_owned();
         let at_empty_line = {
             let tab = self.active_tab();
@@ -1796,13 +1803,8 @@ impl WindowState {
         } else {
             self.insert_user_text(&format!("{eol}{tag_line}{eol}"));
         }
-        let idx = self.editing_tab_idx();
-        if let Some(p) = self.tabs[idx].path.clone() {
-            if p.starts_with(&self.vault.vault_root) {
-                let _ = self.save_tab_to_path(idx, &p);
-            }
-        }
-        let _ = self.refresh_vault(true);
+        self.reset_caret_blink();
+        self.painter.invalidate_cache();
         self.request_redraw();
     }
 
@@ -2420,7 +2422,22 @@ impl WindowState {
         let tab = self.active_tab_mut();
         if tab.read_only { return; }
         let mlen = marker.len();
-        if let Some((s, e)) = tab.selection_range() {
+        let range = if let Some((s, e)) = tab.selection_range() {
+            Some((s, e))
+        } else {
+            // If caret touches a word, format that word cleanly instead of dropping empty `****`!
+            let (line_idx, col_b) = tab.engine.byte_to_line_col(tab.cursor);
+            let ls = tab.engine.line_start_byte(line_idx);
+            let line = tab.engine.line_text(line_idx);
+            let b = line.as_bytes();
+            let is_word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80;
+            let mut ws = col_b.min(b.len());
+            while ws > 0 && is_word(b[ws - 1]) { ws -= 1; }
+            let mut we = col_b.min(b.len());
+            while we < b.len() && is_word(b[we]) { we += 1; }
+            if we > ws { Some((ls + ws, ls + we)) } else { None }
+        };
+        if let Some((s, e)) = range {
             let sel = tab.engine.slice_to_string(s, e);
             let outer_wrapped = s >= mlen
                 && e + mlen <= tab.engine.len_bytes()
@@ -2436,10 +2453,22 @@ impl WindowState {
                 tab.anchor = s;
                 tab.cursor = end;
             } else {
-                let wrapped = format!("{marker}{sel}{marker}");
-                let end = tab.engine.replace(s, e, &wrapped);
-                tab.anchor = s + mlen;
-                tab.cursor = end - mlen;
+                let trimmed_lead = sel.len() - sel.trim_start().len();
+                let trimmed_trail = sel.len() - sel.trim_end().len();
+                if trimmed_lead + trimmed_trail < sel.len() {
+                    let core = &sel[trimmed_lead..sel.len() - trimmed_trail];
+                    let lead = &sel[..trimmed_lead];
+                    let trail = &sel[sel.len() - trimmed_trail..];
+                    let wrapped = format!("{lead}{marker}{core}{marker}{trail}");
+                    let _ = tab.engine.replace(s, e, &wrapped);
+                    tab.anchor = s + trimmed_lead + mlen;
+                    tab.cursor = tab.anchor + core.len();
+                } else {
+                    let wrapped = format!("{marker}{sel}{marker}");
+                    let end = tab.engine.replace(s, e, &wrapped);
+                    tab.anchor = s + mlen;
+                    tab.cursor = end - mlen;
+                }
             }
         } else {
             let pos = tab.cursor;
@@ -2450,6 +2479,7 @@ impl WindowState {
         tab.revision += 1;
         tab.history.record(tab.engine.clone(), tab.cursor, tab.anchor, "Format", CoalesceKind::None);
         self.ensure_caret_visible();
+        self.reset_caret_blink();
         self.arm_wal_timer();
         self.request_redraw();
     }
@@ -2457,49 +2487,113 @@ impl WindowState {
     fn toggle_line_prefix(&mut self, prefix: &str) {
         let tab = self.active_tab_mut();
         if tab.read_only { return; }
-        let (l, _) = tab.engine.byte_to_line_col(tab.cursor);
-        let ls = tab.engine.line_start_byte(l);
-        let le = tab.engine.line_end_byte(l, false);
-        let line_s = tab.engine.line_text(l);
-        let new_line = if let Some(rest) = line_s.strip_prefix(prefix) {
-            rest.to_owned()
-        } else {
-            let cleaned = line_s
+        let strip_any_prefix = |line_s: &str| -> (usize, String) {
+            let lead_len = line_s.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+            let after = &line_s[lead_len..];
+            let stripped = after
                 .strip_prefix("### ")
-                .or_else(|| line_s.strip_prefix("## "))
-                .or_else(|| line_s.strip_prefix("# "))
-                .or_else(|| line_s.strip_prefix("- [ ] "))
-                .or_else(|| line_s.strip_prefix("- [x] "))
-                .or_else(|| line_s.strip_prefix("- "))
-                .or_else(|| line_s.strip_prefix("> "))
-                .unwrap_or(&line_s);
-            format!("{prefix}{cleaned}")
+                .or_else(|| after.strip_prefix("## "))
+                .or_else(|| after.strip_prefix("# "))
+                .or_else(|| after.strip_prefix("- [ ] "))
+                .or_else(|| after.strip_prefix("- [x] "))
+                .or_else(|| after.strip_prefix("- [X] "))
+                .or_else(|| after.strip_prefix("* [ ] "))
+                .or_else(|| after.strip_prefix("* [x] "))
+                .or_else(|| after.strip_prefix("- "))
+                .or_else(|| after.strip_prefix("* "))
+                .or_else(|| after.strip_prefix("> "))
+                .or_else(|| parse_numbered_prefix(after).map(|(_, rest)| rest))
+                .unwrap_or(after);
+            let removed = lead_len + (after.len() - stripped.len());
+            (removed, stripped.to_owned())
         };
-        let end = tab.engine.replace(ls, le, &new_line);
-        tab.cursor = end;
-        tab.anchor = end;
+
+        let (start_line, end_line) = if let Some((s, e)) = tab.selection_range() {
+            let (sl, _) = tab.engine.byte_to_line_col(s);
+            let (mut el, ec) = tab.engine.byte_to_line_col(e);
+            if ec == 0 && el > sl { el -= 1; }
+            (sl, el)
+        } else {
+            let (l, _) = tab.engine.byte_to_line_col(tab.cursor);
+            (l, l)
+        };
+
+        if start_line == end_line {
+            let l = start_line;
+            let ls = tab.engine.line_start_byte(l);
+            let le = tab.engine.line_end_byte(l, false);
+            let cur_col = tab.cursor.saturating_sub(ls);
+            let line_s = tab.engine.line_text(l);
+            let lead_len = line_s.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+            let after = &line_s[lead_len..];
+            let (new_line, new_col) = if let Some(rest) = after.strip_prefix(prefix) {
+                let removed = lead_len + prefix.len();
+                (rest.to_owned(), cur_col.saturating_sub(removed))
+            } else {
+                let (removed, body) = strip_any_prefix(&line_s);
+                let nl = format!("{prefix}{body}");
+                let rel = cur_col.saturating_sub(removed);
+                (nl, prefix.len() + rel)
+            };
+            let end = tab.engine.replace(ls, le, &new_line);
+            tab.cursor = (ls + new_col).min(end);
+            tab.anchor = tab.cursor;
+        } else {
+            let mut all_have = true;
+            for l in start_line..=end_line {
+                let txt = tab.engine.line_text(l);
+                if !txt.trim_start().starts_with(prefix) {
+                    all_have = false;
+                    break;
+                }
+            }
+            for l in (start_line..=end_line).rev() {
+                let ls = tab.engine.line_start_byte(l);
+                let le = tab.engine.line_end_byte(l, false);
+                let line_s = tab.engine.line_text(l);
+                let lead_len = line_s.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+                let after = &line_s[lead_len..];
+                let new_line = if all_have {
+                    after.strip_prefix(prefix).unwrap_or(after).to_owned()
+                } else {
+                    let (_, body) = strip_any_prefix(&line_s);
+                    format!("{prefix}{body}")
+                };
+                let _ = tab.engine.replace(ls, le, &new_line);
+            }
+            let ns = tab.engine.line_start_byte(start_line);
+            let ne = tab.engine.line_end_byte(end_line, false);
+            tab.anchor = ns;
+            tab.cursor = ne;
+        }
         tab.revision += 1;
-        tab.history.record(tab.engine.clone(), end, end, "Block Format", CoalesceKind::None);
+        tab.history.record(tab.engine.clone(), tab.cursor, tab.anchor, "Block Format", CoalesceKind::None);
         self.ensure_caret_visible();
+        self.reset_caret_blink();
         self.arm_wal_timer();
         self.request_redraw();
     }
 
     fn toggle_source_mode(&mut self) {
-        {
-            let tab = self.active_tab_mut();
-            tab.view_source = !tab.view_source;
-            if !tab.view_source {
-                tab.scroll_x = 0.0;
-            } else {
-                tab.scroll_line = 0.0;
-                tab.target_scroll_line = 0.0;
-            }
+        let currently_rich = self.is_rich_active();
+        if currently_rich {
+            self.active_tab_mut().view_source = true;
+            let t = self.active_tab_mut();
+            t.scroll_line = 0.0;
+            t.target_scroll_line = 0.0;
+        } else {
+            self.ui.clean_markdown = true;
+            self.settings.clean_markdown = true;
+            let t = self.active_tab_mut();
+            t.view_source = false;
+            t.is_markdown = true;
+            t.scroll_x = 0.0;
         }
-        let is_src = self.active_tab().view_source;
+        let is_src = !self.is_rich_active();
         self.painter.invalidate_cache();
         self.ensure_caret_visible();
-        self.show_toast(if is_src { "Markdown Source" } else { "Rich Note" });
+        self.reset_caret_blink();
+        self.show_toast(if is_src { "Plain Text / Source" } else { "Rich Note" });
     }
 
     fn new_tab(&mut self, ephemeral: bool) {
@@ -2718,7 +2812,7 @@ impl WindowState {
 
     fn dialog_open(&mut self) {
         let mut buf = vec![0u16; 4096];
-        let filter: Vec<u16> = "Notes & Text\0*.md;*.markdown;*.txt;*.log;*.json;*.rs\0All Files\0*.*\0\0".encode_utf16().collect();
+        let filter: Vec<u16> = "Notes, PDF & Text\0*.md;*.markdown;*.txt;*.pdf;*.log;*.json;*.rs\0All Files\0*.*\0\0".encode_utf16().collect();
         let mut ofn = OPENFILENAMEW {
             lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
             hwndOwner: self.hwnd,
@@ -2731,7 +2825,12 @@ impl WindowState {
         if unsafe { GetOpenFileNameW(&mut ofn) }.as_bool() {
             let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
             let p = String::from_utf16_lossy(&buf[..end]);
-            self.open_path(Path::new(&p), true, None);
+            let path = Path::new(&p);
+            if path.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("pdf")).unwrap_or(false) {
+                self.import_pdf_file(path);
+            } else {
+                self.open_path(path, true, None);
+            }
         }
     }
 
@@ -2756,6 +2855,60 @@ impl WindowState {
                 self.insert_media_markdown(&format!("![{alt}]({rel})"));
                 self.show_toast("Photo added");
             }
+        }
+    }
+
+    fn dialog_import_pdf(&mut self) {
+        let mut buf = vec![0u16; 4096];
+        let filter: Vec<u16> = "PDF Documents\0*.pdf\0All Files\0*.*\0\0".encode_utf16().collect();
+        let mut ofn = OPENFILENAMEW {
+            lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: self.hwnd,
+            lpstrFilter: PCWSTR(filter.as_ptr()),
+            lpstrFile: windows::core::PWSTR(buf.as_mut_ptr()),
+            nMaxFile: buf.len() as u32,
+            Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+            ..Default::default()
+        };
+        if unsafe { GetOpenFileNameW(&mut ofn) }.as_bool() {
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
+            let p = String::from_utf16_lossy(&buf[..end]);
+            self.import_pdf_file(Path::new(&p));
+        }
+    }
+
+    fn import_pdf_file(&mut self, pdf_path: &Path) {
+        match crate::ocr_pdf::import_pdf_to_markdown(&self.vault.vault_root, pdf_path, 30) {
+            Ok((md, rendered, total)) => {
+                let title = pdf_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("PDF Document");
+                self.ui.clean_markdown = true;
+                self.settings.clean_markdown = true;
+                match self.vault.create_note(title, &md, None, CardColor::None, &["pdf".to_owned()]) {
+                    Ok(note_path) => {
+                        let _ = self.refresh_vault(true);
+                        self.open_vault_note(&note_path);
+                        let t = self.active_tab_mut();
+                        t.view_source = false;
+                        t.is_markdown = true;
+                    }
+                    Err(_) => {
+                        self.new_tab(false);
+                        let t = self.active_tab_mut();
+                        t.title = title.to_owned();
+                        t.engine = TextEngine::from_text(&md);
+                        t.view_source = false;
+                        t.is_markdown = true;
+                        t.revision += 1;
+                    }
+                }
+                self.painter.invalidate_cache();
+                self.request_redraw();
+                self.show_toast(format!("Imported PDF ({rendered}/{total} pages)"));
+            }
+            Err(e) => self.show_toast(format!("PDF import failed: {e}")),
         }
     }
 
@@ -3031,7 +3184,7 @@ impl WindowState {
             "reload" => if let Some(p) = self.active_tab().path.clone() { self.reload_tab_from_disk(&p); },
             "zoom_in" => self.zoom_by(1.0),
             "zoom_out" => self.zoom_by(-1.0),
-            "zoom_reset" => self.set_font_size(14.5),
+            "zoom_reset" => self.set_font_size(16.0),
             "shortcuts" => self.open_overlay(OverlayKind::Shortcuts),
             "vault_toggle" => self.toggle_vault(),
             "vault_new" => self.create_new_vault_note(),
@@ -3041,6 +3194,7 @@ impl WindowState {
             "tpl_meeting" => self.insert_meeting_template(),
             "tpl_brief" => self.insert_brief_template(),
             "export_pdf" => self.export_active_to_pdf(),
+            "import_pdf" => self.dialog_import_pdf(),
             "insert_image" => self.dialog_pick_image(),
             "open_sketch" => {
                 self.ui.vault.ink.clear();
@@ -3750,10 +3904,7 @@ impl WindowState {
             }
             // Sketchpad modal
             HitRegion::VaultInkCanvas => {
-                let mw = (self.ui.width - 80.0).clamp(440.0, 820.0);
-                let mh = (self.ui.height - 80.0).clamp(360.0, 580.0);
-                let cx = (self.ui.width - mw) * 0.5 + 18.0;
-                let cy = (self.ui.height - mh) * 0.5 + 48.0;
+                let (_, _, _, _, cx, cy, _, _) = ScreenPainter::sketch_modal_bounds(self.ui.width, self.ui.height);
                 unsafe { SetCapture(self.hwnd); }
                 self.ui.vault.ink.begin_stroke(click_x - cx, click_y - cy);
                 self.request_redraw();
@@ -4191,6 +4342,7 @@ impl WindowState {
                             ContextMenuItem { action_id: "size_l", label: "Size: Large (640px)", shortcut: "", danger: false },
                             ContextMenuItem { action_id: "align_left", label: "Align Left", shortcut: "", danger: false },
                             ContextMenuItem { action_id: "align_center", label: "Align Center", shortcut: "", danger: false },
+                            ContextMenuItem { action_id: "ocr_img", label: "Copy Text (OCR)", shortcut: "", danger: false },
                             ContextMenuItem { action_id: "copy_img", label: "Copy Image", shortcut: "Ctrl+C", danger: false },
                             ContextMenuItem { action_id: "save_img", label: "Save Image As…", shortcut: "", danger: false },
                             ContextMenuItem { action_id: "delete_img", label: "Delete Image", shortcut: "Del", danger: true },
@@ -4255,6 +4407,7 @@ impl WindowState {
                 "size_l" => self.apply_image_action(li, ImageAction::Large),
                 "align_left" => self.apply_image_action(li, ImageAction::AlignLeft),
                 "align_center" => self.apply_image_action(li, ImageAction::AlignCenter),
+                "ocr_img" => self.apply_image_action(li, ImageAction::Ocr),
                 "copy_img" => self.apply_image_action(li, ImageAction::Copy),
                 "save_img" => self.apply_image_action(li, ImageAction::SaveAs),
                 "delete_img" => self.apply_image_action(li, ImageAction::Delete),
@@ -4352,6 +4505,24 @@ impl WindowState {
             ImageAction::Copy => {
                 self.ui.selected_media_line = Some(line_idx);
                 self.copy_selection();
+            }
+            ImageAction::Ocr => {
+                let tab = self.active_tab();
+                if line_idx < tab.engine.line_count() {
+                    let lt = tab.engine.line_text(line_idx);
+                    if let Some((_alt, target)) = parse_media_embed(lt.trim()) {
+                        let abs = resolve_note_asset(tab.path.as_deref(), &self.vault.vault_root, target);
+                        match crate::ocr_pdf::ocr_image_file(&abs) {
+                            Ok(text) if !text.trim().is_empty() => {
+                                let _ = set_clipboard_text(self.hwnd, &text);
+                                let words = text.split_whitespace().count();
+                                self.show_toast(format!("OCR copied ({words} words)"));
+                            }
+                            Ok(_) => self.show_toast("No text found in image"),
+                            Err(e) => self.show_toast(format!("OCR failed: {e}")),
+                        }
+                    }
+                }
             }
             ImageAction::SaveAs => {
                 let tab = self.active_tab();

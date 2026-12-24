@@ -524,6 +524,18 @@ impl ScreenPainter {
         }
     }
 
+    pub(crate) fn sketch_modal_bounds(width: f32, height: f32) -> (f32, f32, f32, f32, f32, f32, f32, f32) {
+        let mw = (width - 64.0).clamp(520.0, 1080.0);
+        let mh = (height - 64.0).clamp(400.0, 700.0);
+        let mx = (width - mw) * 0.5;
+        let my = (height - mh) * 0.5;
+        let cx = mx + 18.0;
+        let cy = my + 52.0;
+        let cw = mw - 36.0;
+        let ch = mh - 122.0;
+        (mx, my, mw, mh, cx, cy, cw, ch)
+    }
+
     pub(crate) unsafe fn draw_sketch_modal(
         &self,
         dc: &ID2D1DeviceContext,
@@ -534,26 +546,32 @@ impl ScreenPainter {
         ui: &UiSnapshot,
     ) {
         let theme = self.theme;
-        self.fill_rect(dc, brush, 0.0, 0.0, width, height, hex(0x000000, 0.42));
+        self.fill_rect(dc, brush, 0.0, 0.0, width, height, hex(0x000000, 0.44));
 
-        let mw = (width - 80.0).clamp(440.0, 820.0);
-        let mh = (height - 80.0).clamp(360.0, 580.0);
-        let mx = (width - mw) * 0.5;
-        let my = (height - mh) * 0.5;
+        let (mx, my, mw, mh, cx, cy, cw, ch) = Self::sketch_modal_bounds(width, height);
 
-        self.fill_rounded(dc, brush, mx + 2.0, my + 8.0, mw, mh, 14.0, theme.shadow);
-        self.fill_rounded(dc, brush, mx, my, mw, mh, 14.0, theme.overlay_bg);
-        self.stroke_rounded(dc, brush, mx, my, mw, mh, 14.0, theme.overlay_border, 1.0);
+        self.fill_rounded(dc, brush, mx + 2.0, my + 8.0, mw, mh, 16.0, theme.shadow);
+        self.fill_rounded(dc, brush, mx, my, mw, mh, 16.0, theme.overlay_bg);
+        self.stroke_rounded(dc, brush, mx, my, mw, mh, 16.0, theme.overlay_border, 1.0);
 
         let Some(ref ui_card) = self.ui_card_title_fmt else { return };
         let Some(ref ui_small) = self.ui_small_fmt else { return };
-        self.draw_ui_text(dc, brush, ui_card, "Sketch", mx + 20.0, my + 12.0, mx + 200.0, my + 38.0, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
+        self.draw_ui_text(dc, brush, ui_card, "Sketch Canvas", mx + 22.0, my + 14.0, mx + 220.0, my + 40.0, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
+        let tool_name = match ui.vault.ink.tool {
+            crate::ink_store::InkTool::Pen => "Pen",
+            crate::ink_store::InkTool::Highlighter => "Highlighter",
+            crate::ink_store::InkTool::Eraser => "Eraser",
+        };
+        let paper_name = match ui.vault.ink.paper {
+            PaperStyle::DotGrid => "Dot Grid",
+            PaperStyle::Ruled => "Ruled",
+            PaperStyle::Blank => "Blank",
+        };
+        let subtitle = format!("{tool_name}  •  {paper_name}  •  {} strokes", ui.vault.ink.strokes.len());
+        self.draw_ui_text(dc, brush, ui_small, &subtitle, mx + mw - 280.0, my + 16.0, mx + mw - 22.0, my + 38.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
 
-        // Paper area
-        let cx = mx + 18.0;
-        let cy = my + 48.0;
-        let cw = mw - 36.0;
-        let ch = mh - 114.0;
+        // Paper area with subtle elevation
+        self.fill_rounded(dc, brush, cx + 1.0, cy + 2.0, cw, ch, 10.0, theme.shadow);
         self.fill_rounded(dc, brush, cx, cy, cw, ch, 10.0, theme.sheet_bg);
         self.stroke_rounded(dc, brush, cx, cy, cw, ch, 10.0, theme.border, 1.0);
 
@@ -854,10 +872,7 @@ impl ScreenPainter {
         }
 
         if ui.overlay == OverlayKind::SketchModal {
-            let mw = (width - 80.0).clamp(440.0, 820.0);
-            let mh = (height - 80.0).clamp(360.0, 580.0);
-            let mx = (width - mw) * 0.5;
-            let my = (height - mh) * 0.5;
+            let (mx, my, mw, mh, cx, cy, cw, ch) = Self::sketch_modal_bounds(width, height);
             if x >= mx && x <= mx + mw && y >= my && y <= my + mh {
                 let dy = my + mh - 54.0;
                 if y >= dy && y <= dy + 42.0 {
@@ -896,10 +911,6 @@ impl ScreenPainter {
                         return Some(HitRegion::VaultInkClear);
                     }
                 }
-                let cx = mx + 18.0;
-                let cy = my + 48.0;
-                let cw = mw - 36.0;
-                let ch = mh - 114.0;
                 if x >= cx && x <= cx + cw && y >= cy && y <= cy + ch {
                     return Some(HitRegion::VaultInkCanvas);
                 }

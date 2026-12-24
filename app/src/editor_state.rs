@@ -66,6 +66,7 @@ pub enum ImageAction {
     AlignLeft,
     AlignCenter,
     Copy,
+    Ocr,
     SaveAs,
     Delete,
 }
@@ -175,6 +176,7 @@ pub const PALETTE_COMMANDS: &[PaletteItem] = &[
     PaletteItem { id: "vault_toggle", label: "Show / Hide Folders Sidebar", shortcut: "Ctrl+\\" },
     PaletteItem { id: "quick_capture", label: "Quick Note", shortcut: "Ctrl+Alt+Space" },
     PaletteItem { id: "insert_image", label: "Insert Photo…", shortcut: "" },
+    PaletteItem { id: "import_pdf", label: "Import PDF as Note…", shortcut: "" },
     PaletteItem { id: "insert_table", label: "Insert Table (3×3)", shortcut: "" },
     PaletteItem { id: "tpl_meeting", label: "Template: Meeting Notes", shortcut: "" },
     PaletteItem { id: "tpl_brief", label: "Template: Project Brief", shortcut: "" },

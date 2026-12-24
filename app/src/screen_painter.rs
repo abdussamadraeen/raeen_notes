@@ -114,6 +114,9 @@ pub(crate) enum BlockKind {
         natural_w: u32,
         natural_h: u32,
     },
+    MissingImage {
+        label: String,
+    },
     Sketch { path: PathBuf, h: f32 },
     Audio { path: PathBuf, label: String },
 }
@@ -519,6 +522,11 @@ struct GpuPipeline {
     _dcomp_visual: IDCompositionVisual,
     target_bmp: Option<ID2D1Bitmap1>,
     brush: ID2D1SolidColorBrush,
+    md_heading_brush: ID2D1SolidColorBrush,
+    md_muted_brush: ID2D1SolidColorBrush,
+    md_text_brush: ID2D1SolidColorBrush,
+    md_code_brush: ID2D1SolidColorBrush,
+    md_link_brush: ID2D1SolidColorBrush,
     round_stroke: Option<ID2D1StrokeStyle>,
 }
 
@@ -682,6 +690,11 @@ impl ScreenPainter {
 
             let bmp = bind_swapchain_target(&dc, &swap_chain, self.dpi)?;
             let brush = dc.CreateSolidColorBrush(&self.theme.text, None)?;
+            let md_heading_brush = dc.CreateSolidColorBrush(&self.theme.md_heading, None)?;
+            let md_muted_brush = dc.CreateSolidColorBrush(&self.theme.text_muted, None)?;
+            let md_text_brush = dc.CreateSolidColorBrush(&self.theme.text, None)?;
+            let md_code_brush = dc.CreateSolidColorBrush(&self.theme.md_code, None)?;
+            let md_link_brush = dc.CreateSolidColorBrush(&self.theme.md_link, None)?;
             let round_stroke = ID2D1Factory::CreateStrokeStyle(
                 &self.d2d_factory,
                 &D2D1_STROKE_STYLE_PROPERTIES {
@@ -706,6 +719,11 @@ impl ScreenPainter {
                 _dcomp_visual: dcomp_visual,
                 target_bmp: Some(bmp),
                 brush,
+                md_heading_brush,
+                md_muted_brush,
+                md_text_brush,
+                md_code_brush,
+                md_link_brush,
                 round_stroke,
             })
         }
@@ -714,6 +732,15 @@ impl ScreenPainter {
     pub fn set_theme(&mut self, kind: ThemeKind) {
         if self.theme.kind != kind {
             self.theme = get_theme(kind);
+            if let Some(ref gpu) = self.gpu {
+                unsafe {
+                    gpu.md_heading_brush.SetColor(&self.theme.md_heading);
+                    gpu.md_muted_brush.SetColor(&self.theme.text_muted);
+                    gpu.md_text_brush.SetColor(&self.theme.text);
+                    gpu.md_code_brush.SetColor(&self.theme.md_code);
+                    gpu.md_link_brush.SetColor(&self.theme.md_link);
+                }
+            }
             self.layout_cache.clear();
             self.rich_doc = None;
         }
@@ -878,8 +905,8 @@ impl ScreenPainter {
         dc: &ID2D1DeviceContext,
         path: &Path,
     ) -> Option<(ID2D1Bitmap1, u32, u32)> {
-        if let Some(cached) = self.image_cache.get(path) {
-            return cached.clone();
+        if let Some(Some(cached)) = self.image_cache.get(path) {
+            return Some(cached.clone());
         }
         if self.image_cache.len() > 80 {
             self.image_cache.clear();
@@ -906,7 +933,9 @@ impl ScreenPainter {
                 .map(|bmp| (bmp, w, h))
             }
         });
-        self.image_cache.insert(path.to_path_buf(), loaded.clone());
+        if loaded.is_some() {
+            self.image_cache.insert(path.to_path_buf(), loaded.clone());
+        }
         loaded
     }
 
@@ -1157,6 +1186,11 @@ impl ScreenPainter {
 
         let gpu = self.gpu.take()?;
         let dc = &gpu.dc;
+        let md_heading_brush = gpu.md_heading_brush.clone();
+        let md_muted_brush = gpu.md_muted_brush.clone();
+        let md_text_brush = gpu.md_text_brush.clone();
+        let md_code_brush = gpu.md_code_brush.clone();
+        let md_link_brush = gpu.md_link_brush.clone();
 
         let total_lines = tab.engine.line_count().max(1);
         let head_len = tab.engine.len_bytes().min(2048);
@@ -1181,7 +1215,6 @@ impl ScreenPainter {
         let mut total_words = 0usize;
 
         let dwrite = self.dwrite.clone();
-        let theme = self.theme;
         let mono_family = self.mono_family.clone();
         let build_styled_layout = |stripped: &StrippedRichLine,
                                    fmt: Option<&IDWriteTextFormat>,
@@ -1206,52 +1239,38 @@ impl ScreenPainter {
                             match style {
                                 SpanStyle::Bold => {
                                     let _ = l.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range);
-                                    if let Ok(b) = dc.CreateSolidColorBrush(&theme.md_heading, None) {
-                                        let _ = l.SetDrawingEffect(&b, range);
-                                    }
+                                    let _ = l.SetDrawingEffect(&md_heading_brush, range);
                                 }
                                 SpanStyle::Italic => {
                                     let _ = l.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range);
                                 }
                                 SpanStyle::Strike => {
                                     let _ = l.SetStrikethrough(true, range);
-                                    if let Ok(b) = dc.CreateSolidColorBrush(&theme.text_muted, None) {
-                                        let _ = l.SetDrawingEffect(&b, range);
-                                    }
+                                    let _ = l.SetDrawingEffect(&md_muted_brush, range);
                                 }
                                 SpanStyle::Highlight => {
-                                    if let Ok(b) = dc.CreateSolidColorBrush(&theme.text, None) {
-                                        let _ = l.SetDrawingEffect(&b, range);
-                                    }
+                                    let _ = l.SetDrawingEffect(&md_text_brush, range);
                                 }
                                 SpanStyle::Code => {
                                     let mono_w = to_wide_str(&mono_family);
                                     let _ = l.SetFontFamilyName(PCWSTR(mono_w.as_ptr()), range);
-                                    if let Ok(b) = dc.CreateSolidColorBrush(&theme.md_code, None) {
-                                        let _ = l.SetDrawingEffect(&b, range);
-                                    }
+                                    let _ = l.SetDrawingEffect(&md_code_brush, range);
                                 }
                                 SpanStyle::Link => {
                                     let _ = l.SetUnderline(true, range);
-                                    if let Ok(b) = dc.CreateSolidColorBrush(&theme.md_link, None) {
-                                        let _ = l.SetDrawingEffect(&b, range);
-                                    }
+                                    let _ = l.SetDrawingEffect(&md_link_brush, range);
                                 }
                             }
                         }
                         if bold_all && disp_len > 0 {
                             let all = DWRITE_TEXT_RANGE { startPosition: 0, length: disp_len as u32 };
                             let _ = l.SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, all);
-                            if let Ok(b) = dc.CreateSolidColorBrush(&theme.md_heading, None) {
-                                let _ = l.SetDrawingEffect(&b, all);
-                            }
+                            let _ = l.SetDrawingEffect(&md_heading_brush, all);
                         }
                         if strike_all && disp_len > 0 {
                             let all = DWRITE_TEXT_RANGE { startPosition: 0, length: disp_len as u32 };
                             let _ = l.SetStrikethrough(true, all);
-                            if let Ok(b) = dc.CreateSolidColorBrush(&theme.text_muted, None) {
-                                let _ = l.SetDrawingEffect(&b, all);
-                            }
+                            let _ = l.SetDrawingEffect(&md_muted_brush, all);
                         } else if italic_all && disp_len > 0 {
                             let all = DWRITE_TEXT_RANGE { startPosition: 0, length: disp_len as u32 };
                             let _ = l.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, all);
@@ -1350,7 +1369,7 @@ impl ScreenPainter {
             }
 
             if trimmed.is_empty() {
-                let h = (self.font_size * 0.72).round();
+                let h = (self.font_size * 1.15).round().max(18.0);
                 blocks.push(VisualBlock {
                     line_idx,
                     line_start_b,
@@ -1566,6 +1585,30 @@ impl ScreenPainter {
                         continue;
                     }
                 }
+                // Never leak raw `![Image](...)` markdown in Rich mode — show a clean placeholder card!
+                let label = if attrs.alt.trim().is_empty() {
+                    resolved.file_name().and_then(|s| s.to_str()).unwrap_or("Image").to_owned()
+                } else {
+                    attrs.alt
+                };
+                let h = 56.0f32;
+                blocks.push(VisualBlock {
+                    line_idx,
+                    line_start_b,
+                    line_end_b,
+                    y_top: cur_y + 4.0,
+                    height: h,
+                    text_x_rel: 0.0,
+                    marker_x_rel: 0.0,
+                    kind: BlockKind::MissingImage { label },
+                    disp_to_raw_u16: vec![0],
+                    raw_to_disp_u16: vec![0; raw_u16_len + 1],
+                    disp_u16_len: 0,
+                    highlight_ranges: Vec::new(),
+                    layout: None,
+                });
+                cur_y += h + 12.0;
+                continue;
             }
 
             // Classify Markdown block prefix
@@ -1711,6 +1754,7 @@ impl ScreenPainter {
             (ImageAction::Full, "Full", 32.0),
             (ImageAction::AlignLeft, "", 24.0),
             (ImageAction::AlignCenter, "", 24.0),
+            (ImageAction::Ocr, "OCR", 34.0),
             (ImageAction::Copy, "", 24.0),
             (ImageAction::SaveAs, "", 24.0),
             (ImageAction::Delete, "", 24.0),
@@ -2815,6 +2859,26 @@ impl ScreenPainter {
                         }
                     }
                 }
+                BlockKind::MissingImage { label, .. } => {
+                    let mw = pane.text_area_w.min(460.0);
+                    self.fill_rounded(dc, brush, pane.text_x, y, mw, 52.0, 10.0, theme.input_bg);
+                    self.stroke_rounded(
+                        dc,
+                        brush,
+                        pane.text_x,
+                        y,
+                        mw,
+                        52.0,
+                        10.0,
+                        if selected_media { theme.accent } else { theme.border },
+                        if selected_media { 2.0 } else { 1.0 },
+                    );
+                    draw_icon(dc, brush, rs, IconKind::Image, pane.text_x + 26.0, y + 26.0, 18.0, theme.text_muted, 1.4);
+                    if let Some(ref sfmt) = self.ui_small_fmt {
+                        let msg = format!("Image not found: {label}");
+                        self.draw_ui_text(dc, brush, sfmt, &msg, pane.text_x + 46.0, y + 6.0, pane.text_x + mw - 12.0, y + 46.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
+                    }
+                }
                 BlockKind::Sketch { h, .. } => {
                     let sw = pane.text_area_w.min(540.0);
                     let sx = pane.text_x;
@@ -2961,12 +3025,15 @@ impl ScreenPainter {
                 }
             }
 
-            // Blindingly crisp caret synced with exact mapped position!
+            // Crisp, unmistakable caret synced with exact mapped position!
             if ui.focused && ui.caret_visible && blk.line_idx == caret_line {
-                if !matches!(blk.kind, BlockKind::Image { .. } | BlockKind::Sketch { .. } | BlockKind::Audio { .. } | BlockKind::TableSep) {
+                if matches!(blk.kind, BlockKind::Image { .. } | BlockKind::MissingImage { .. } | BlockKind::Sketch { .. } | BlockKind::Audio { .. }) {
+                    self.fill_rounded(dc, brush, pane.text_x - 8.0, y + 4.0, 3.0, (blk.height - 8.0).max(20.0), 1.5, theme.caret);
+                } else if !matches!(blk.kind, BlockKind::TableSep) {
                     let (cx, cy_doc, ch) = Self::caret_doc_coords(tab, doc, pane, tab.cursor, self.line_height());
                     let caret_y = pane.y + cy_doc - scroll_y;
-                    self.fill_rect(dc, brush, cx.round(), caret_y + 2.0, 1.5, ch.max(15.0) - 4.0, theme.caret);
+                    let draw_h = ch.max(self.font_size * 1.25).max(18.0);
+                    self.fill_rect(dc, brush, cx.round(), caret_y + 1.0, 2.2, draw_h - 2.0, theme.caret);
                 }
             }
         }
@@ -3145,7 +3212,7 @@ impl ScreenPainter {
                     let mut cy = 0.0f32;
                     let mut hm = DWRITE_HIT_TEST_METRICS::default();
                     if layout.HitTestTextPosition(caret_u16.min(line_u16.len() as u32), false, &mut cx, &mut cy, &mut hm).is_ok() {
-                        self.fill_rect(dc, brush, (text_origin_x + cx).round(), y + cy + 2.0, 1.5, line_h - 4.0, theme.caret);
+                        self.fill_rect(dc, brush, (text_origin_x + cx).round(), y + cy + 1.0, 2.2, line_h - 2.0, theme.caret);
                     }
                 }
             }

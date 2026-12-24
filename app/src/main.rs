@@ -9,6 +9,7 @@ mod live_bridge;
 mod mcp_server;
 mod media_store;
 mod note_chrome;
+mod ocr_pdf;
 mod pdf_export;
 mod screen_painter;
 mod storage_dir;
@@ -155,6 +156,28 @@ fn main() {
             ensure_console_if_needed();
             let (mlkem, mldsa) = crypto_lock::probe_pqc_algorithms();
             println!("aes_256_gcm=true\npbkdf2_sha256=true\npqc_mlkem={mlkem}\npqc_mldsa={mldsa}");
+        }
+        "ocr" => {
+            ensure_console_if_needed();
+            let Some(p) = args.get(1) else {
+                eprintln!("usage: slate ocr <image>");
+                std::process::exit(1);
+            };
+            match ocr_pdf::ocr_image_file(Path::new(p)) {
+                Ok(text) => println!("{text}"),
+                Err(e) => { eprintln!("error: {e}"); std::process::exit(1); }
+            }
+        }
+        "pdf-info" => {
+            ensure_console_if_needed();
+            let Some(p) = args.get(1) else {
+                eprintln!("usage: slate pdf-info <file.pdf>");
+                std::process::exit(1);
+            };
+            match ocr_pdf::pdf_page_count(Path::new(p)) {
+                Ok(n) => println!("{n}"),
+                Err(e) => { eprintln!("error: {e}"); std::process::exit(1); }
+            }
         }
         "--new-window" => {
             let files: Vec<PathBuf> = args[1..].iter().map(PathBuf::from).collect();

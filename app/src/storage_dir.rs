@@ -110,15 +110,15 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme: "paper".to_owned(),
-            font_size: 14.5,
+            font_size: 16.0,
             word_wrap: true,
             line_numbers: false,
             markdown_tint: true,
             clean_markdown: true,
             tab_size: 4,
             use_spaces: true,
-            win_width: 1320,
-            win_height: 820,
+            win_width: 1440,
+            win_height: 900,
             win_x: None,
             win_y: None,
             maximized: false,
