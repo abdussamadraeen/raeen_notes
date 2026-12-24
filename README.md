@@ -1,23 +1,49 @@
 # Slate
 
-Fast, zero-bloat native Windows 11 Markdown workspace built with Rust, `Direct2D`, `DirectWrite`, `WIC`, and `Win32`. Plain UTF-8 `.md` files stored inside real OS folders.
+Fast, zero-bloat native **Windows 11** and **Android** Markdown workspace built around one shared zero-dependency Rust core (`slate-core`). Plain UTF-8 `.md` files stored in real OS folders so both platforms sync seamlessly.
 
-## Key Capabilities
+## Twin-Shell Architecture (Update Both Together)
 
-- **3-Pane Calm Workspace**: Collapsible OS Folders & Tags rail (`Ctrl+\`), instant SQLite FTS5 Search & Note List (`All Notes`, `Pinned`, `Tasks`, `Trash`), and an elevated centered writing sheet across 4 presets (`Paper`, `Sepia`, `Graphite`, `Oled`).
-- **Rich Markdown Sheet**: Headings (`#`–`###`), `**bold**`, `*italic*`, `~~strikethrough~~`, `==highlight==`, interactive `- [ ]` tasks, numbered lists (`1.`), callouts (`> [!NOTE]`), fenced code blocks with `Copy` pill, pipe tables with Tab cell navigation, clickable `[links](https://...)` (`Ctrl+Click`) and `[[WikiLinks]]`.
-- **Interactive Media & Word-Style Images**: Paste screenshots/images directly from clipboard (`Ctrl+V`), drag-and-drop image files, select any image for **8 corner/edge resize handles** with aspect-ratio lock (`![alt|w=324,center](assets/...)`), floating size/alignment toolbar (`S / M / L / Full / Align / Copy / Save / Delete`), freehand Vector Sketchpad, and voice memos.
-- **Native Multi-Page Export & Context Menus**: Right-click (`WM_RBUTTONUP`) menus for note cards, folders, images, and editor actions; `/slash` blocks and templates (`Table 3×3`, `Meeting Notes`, `Project Brief`); **Share → Export as PDF…** producing zero-dependency multi-page PDF 1.4 documents.
+```text
+core/       # Shared pure-Rust engine (0 external deps):
+            # Piece Table, Search/RRF, Themes (theme_tokens.rs),
+            # Commands & Templates (commands.rs), Ink format (ink_model.rs),
+            # Rich Markdown AST & wrap/enter helpers (rich_doc.rs),
+            # Vault folder/note/task filesystem ops (vault_fs.rs)
+ffi/        # Zero-dependency JNI cdylib (libslate_jni.so, UTF-16 safe)
+app/        # Native Windows 11 shell (Win32 / Direct2D / DirectWrite / WIC)
+android/    # Native Android shell (Kotlin / Hardware Canvas / StaticLayout / PdfDocument)
+scripts/    # One-command build scripts (build-android.ps1, build-all.ps1)
+```
 
-## Build & Run
+Change themes, slash commands, templates, Markdown parsing, inline wrap/unwrap, smart Enter, `.ink.json` format, or vault rules once in `core/` and rebuild both platforms together.
 
+## Build & Run Commands
+
+### Build & Test Both Platforms Simultaneously
+```powershell
+.\scripts\build-all.ps1
+```
+
+### Windows Only
 ```powershell
 cargo test --workspace --offline
 cargo build --release --offline
 .\target\release\slate.exe
 ```
 
-## CLI Commands
+### Android Only (`arm64-v8a` APK)
+```powershell
+.\scripts\build-android.ps1 -BuildType release
+```
+Output: `android\app\build\outputs\apk\release\app-release.apk` (`~1.34 MB`, locally signed with debug keystore for sideloading via `adb install`).
+
+```powershell
+# Install onto a connected Android device:
+& "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe" install -r .\android\app\build\outputs\apk\release\app-release.apk
+```
+
+## CLI Commands (Windows)
 
 ```powershell
 slate.exe export .\note.md --out .\note.pdf

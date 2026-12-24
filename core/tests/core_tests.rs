@@ -500,3 +500,59 @@ fn three_way_merge_mindmap_and_smart_format() {
     assert_eq!(slate_core::format_media_embed(&a2, "assets/p.png"), "![Plain](assets/p.png)");
 }
 
+#[test]
+fn shared_themes_commands_ink_rich_doc_and_vault_fs() {
+    // Theme tokens single source of truth
+    let paper_json = slate_core::theme_tokens(slate_core::ThemeId::Paper).to_json();
+    assert!(paper_json.contains("\"id\":\"paper\""));
+    assert!(paper_json.contains("\"sheetBg\""));
+    assert!(slate_core::theme_tokens(slate_core::ThemeId::Graphite).id.is_dark());
+
+    // Commands & templates registry
+    let reg = slate_core::commands_registry_json();
+    assert!(reg.contains("\"table\"") && reg.contains("\"meeting\"") && reg.contains("\"export_pdf\""));
+    assert!(slate_core::slash_expansion("table", "2026-12-24").unwrap().contains("| Column 1 |"));
+
+    // Ink format roundtrip
+    let strokes = vec![slate_core::InkStroke {
+        color_rgb: 0x5B9DFF,
+        width: 2.6,
+        alpha: 1.0,
+        points: vec![(10.0, 20.0), (30.5, 45.0)],
+    }];
+    let ink_json = slate_core::encode_ink_json(&strokes);
+    let back = slate_core::decode_ink_json(&ink_json);
+    assert_eq!(back.len(), 1);
+    assert_eq!(back[0].color_rgb, 0x5B9DFF);
+    assert_eq!(back[0].points.len(), 2);
+
+    // Rich doc AST + wrap/unwrap + smart enter
+    let md = "---\ntags: [demo]\n---\n# Title\n\nText ==hi== ~~old~~ **bold** [web](https://example.com)\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n![Hero|w=320,center](assets/h.png)\n";
+    let doc = slate_core::parse_rich_doc(md);
+    assert!(!doc.encrypted);
+    let djson = slate_core::rich_doc_to_json(&doc);
+    assert!(djson.contains("\"kind\":\"table_row\"") && djson.contains("\"align\":\"center\""));
+    assert_eq!(slate_core::clean_markdown_text("==hi== ~~old~~ **bold**", false), "hi old bold");
+
+    let (s, e, rep, _, _) = slate_core::toggle_inline_wrap_text("hello **world**!", 8, 13, "**");
+    assert_eq!((s, e, rep.as_str()), (6, 15, "world"));
+    assert_eq!(slate_core::smart_enter_continuation("2. second"), Some("3. ".to_owned()));
+    assert_eq!(slate_core::smart_enter_continuation("3. "), None);
+
+    // Pure std::fs vault operations
+    let tmp_vault = std::env::temp_dir().join(format!("slate_vault_fs_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_vault);
+    slate_core::seed_welcome_vault(&tmp_vault).unwrap();
+    let folder = slate_core::create_folder_rel(&tmp_vault, "", "Notes").unwrap();
+    let p = slate_core::create_note_file(&tmp_vault, &folder, "Alpha", "# Alpha\n\n- [ ] UniqueShipToken Android\n").unwrap();
+    let snap = slate_core::scan_vault(&tmp_vault);
+    assert!(snap.folders.iter().any(|f| f.rel_path == "Notes"));
+    assert_eq!(slate_core::filter_notes(&snap, "all", "", "", "UniqueShipToken").len(), 1);
+    assert!(slate_core::toggle_task_in_file(&p, 2).unwrap());
+    slate_core::trash_note_file(&tmp_vault, &p).unwrap();
+    let snap2 = slate_core::scan_vault(&tmp_vault);
+    assert_eq!(slate_core::filter_notes(&snap2, "trash", "", "", "").len(), 1);
+    assert_eq!(slate_core::empty_trash_dir(&tmp_vault).unwrap(), 1);
+    let _ = std::fs::remove_dir_all(&tmp_vault);
+}
+

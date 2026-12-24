@@ -34,6 +34,13 @@ name = "slate-core"
 version = "0.1.0"
 
 [[package]]
+name = "slate-ffi"
+version = "0.1.0"
+dependencies = [
+ "slate-core",
+]
+
+[[package]]
 name = "syn"
 version = "2.0.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"

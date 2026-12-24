@@ -1,0 +1,13 @@
+[package]
+name = "slate-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "slate_jni"
+crate-type = ["cdylib", "rlib"]
+
+# Zero external dependencies: links strictly against slate-core (pure Rust std).
+[dependencies]
+slate-core = { path = "../core" }

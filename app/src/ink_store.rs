@@ -1,43 +1,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use slate_core::Json;
+pub use slate_core::{
+    decode_ink_json, encode_ink_json, InkStroke, InkTool, PaperStyle, INK_PALETTE_RGB as INK_PALETTE,
+};
 
 use crate::vault_store::local_now_parts;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InkTool {
-    Pen,
-    Highlighter,
-    Eraser,
-}
-
-impl Default for InkTool {
-    fn default() -> Self {
-        Self::Pen
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PaperStyle {
-    DotGrid,
-    Ruled,
-    Blank,
-}
-
-impl Default for PaperStyle {
-    fn default() -> Self {
-        Self::DotGrid
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct InkStroke {
-    pub color_rgb: u32,
-    pub width: f32,
-    pub alpha: f32,
-    pub points: Vec<(f32, f32)>,
-}
 
 #[derive(Clone, Debug)]
 pub struct InkCanvasState {
@@ -61,15 +29,6 @@ impl Default for InkCanvasState {
         }
     }
 }
-
-pub const INK_PALETTE: &[u32] = &[
-    0xEDF0F7, // Crisp ink white
-    0x5B9DFF, // Cobalt blue
-    0x3CD19B, // Mint green
-    0xF5BA4A, // Amber gold
-    0xF47891, // Coral rose
-    0xA689FA, // Soft violet
-];
 
 impl InkCanvasState {
     pub fn begin_stroke(&mut self, nx: f32, ny: f32) {
@@ -145,25 +104,7 @@ impl InkCanvasState {
         let ts = slate_core::history_tree::now_ms() % 1000;
         let fname = format!("sketch-{y:04}{m:02}{d:02}-{hh:02}{mm:02}-{ts:03}.ink.json");
         let path = assets.join(&fname);
-
-        let mut arr = Vec::with_capacity(self.strokes.len());
-        for s in &self.strokes {
-            let mut m_obj = Json::obj();
-            m_obj.insert("color".into(), Json::Int(s.color_rgb as i64));
-            m_obj.insert("width".into(), Json::Num(s.width as f64));
-            m_obj.insert("alpha".into(), Json::Num(s.alpha as f64));
-            let pts: Vec<Json> = s
-                .points
-                .iter()
-                .map(|&(x, y)| Json::Arr(vec![Json::Num(x as f64), Json::Num(y as f64)]))
-                .collect();
-            m_obj.insert("pts".into(), Json::Arr(pts));
-            arr.push(Json::Obj(m_obj));
-        }
-        let mut root = Json::obj();
-        root.insert("version".into(), Json::Int(1));
-        root.insert("strokes".into(), Json::Arr(arr));
-        fs::write(&path, Json::Obj(root).to_json_string().as_bytes())
+        fs::write(&path, encode_ink_json(&self.strokes).as_bytes())
             .map_err(|e| format!("write sketch failed: {e}"))?;
         Ok((path, format!("assets/{fname}")))
     }
@@ -174,48 +115,5 @@ pub fn load_ink_strokes(path: &Path) -> Vec<InkStroke> {
     let Ok(raw) = fs::read_to_string(path) else {
         return Vec::new();
     };
-    let Ok(v) = Json::parse(&raw) else {
-        return Vec::new();
-    };
-    let Some(Json::Arr(items)) = v.get("strokes") else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for item in items {
-        let color_rgb = item.get("color").and_then(|x| x.as_u64()).unwrap_or(0x5B9DFF) as u32;
-        let width = item.get("width").and_then(|x| match x {
-            Json::Num(f) => Some(*f as f32),
-            Json::Int(n) => Some(*n as f32),
-            _ => None,
-        }).unwrap_or(2.4);
-        let alpha = item.get("alpha").and_then(|x| match x {
-            Json::Num(f) => Some(*f as f32),
-            Json::Int(n) => Some(*n as f32),
-            _ => None,
-        }).unwrap_or(1.0);
-        let mut points = Vec::new();
-        if let Some(Json::Arr(pts)) = item.get("pts") {
-            for p in pts {
-                if let Json::Arr(pair) = p {
-                    if pair.len() >= 2 {
-                        let x = match &pair[0] {
-                            Json::Num(f) => *f as f32,
-                            Json::Int(n) => *n as f32,
-                            _ => 0.0,
-                        };
-                        let y = match &pair[1] {
-                            Json::Num(f) => *f as f32,
-                            Json::Int(n) => *n as f32,
-                            _ => 0.0,
-                        };
-                        points.push((x, y));
-                    }
-                }
-            }
-        }
-        if !points.is_empty() {
-            out.push(InkStroke { color_rgb, width, alpha, points });
-        }
-    }
-    out
+    decode_ink_json(&raw)
 }

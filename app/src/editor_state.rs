@@ -53,31 +53,9 @@ pub enum EditorPopupKind {
     WikiLink,
 }
 
-#[derive(Clone, Debug)]
-pub struct SlashOption {
-    pub id: &'static str,
-    pub label: &'static str,
-    pub hint: &'static str,
-}
-
-pub const SLASH_OPTIONS: &[SlashOption] = &[
-    SlashOption { id: "h1", label: "Title Heading", hint: "Large" },
-    SlashOption { id: "h2", label: "Section Heading", hint: "Medium" },
-    SlashOption { id: "task", label: "Checklist Item", hint: "To-do" },
-    SlashOption { id: "bullet", label: "Bullet List", hint: "List" },
-    SlashOption { id: "num", label: "Numbered List", hint: "1. 2. 3." },
-    SlashOption { id: "table", label: "Table (3×3)", hint: "Grid" },
-    SlashOption { id: "quote", label: "Quote", hint: "Indent" },
-    SlashOption { id: "code", label: "Code Block", hint: "Monospace" },
-    SlashOption { id: "callout", label: "Callout Box", hint: "Highlight" },
-    SlashOption { id: "divider", label: "Divider Line", hint: "Separator" },
-    SlashOption { id: "image", label: "Insert Photo…", hint: "Image" },
-    SlashOption { id: "sketch", label: "Draw Sketch", hint: "Freehand" },
-    SlashOption { id: "meeting", label: "Meeting Notes Template", hint: "Template" },
-    SlashOption { id: "brief", label: "Project Brief Template", hint: "Template" },
-    SlashOption { id: "today", label: "Today's Date", hint: "Date" },
-    SlashOption { id: "wikilink", label: "Link to Note", hint: "[[Note]]" },
-];
+pub use slate_core::{
+    clean_markdown_text, SlashOptionSpec as SlashOption, SLASH_COMMANDS as SLASH_OPTIONS,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageAction {
@@ -665,97 +643,4 @@ pub fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{bytes} B")
     }
-}
-
-/// Strips inline Markdown tokens (`**bold**`, `*italic*`, `` `code` ``, `[label](url)`,
-/// `[[note]]`) into crisp human-readable text for previews, tasks, and share cards.
-pub fn clean_markdown_text(raw: &str, strip_leading_markers: bool) -> String {
-    let mut s = raw.trim().to_owned();
-    if strip_leading_markers {
-        loop {
-            let trimmed = s.trim_start();
-            if let Some(rest) = trimmed
-                .strip_prefix("- [x] ")
-                .or_else(|| trimmed.strip_prefix("- [X] "))
-                .or_else(|| trimmed.strip_prefix("- [ ] "))
-                .or_else(|| trimmed.strip_prefix("> [!NOTE] "))
-                .or_else(|| trimmed.strip_prefix("> [!TIP] "))
-                .or_else(|| trimmed.strip_prefix("> [!WARNING] "))
-                .or_else(|| trimmed.strip_prefix("> [!CAUTION] "))
-                .or_else(|| trimmed.strip_prefix("- "))
-                .or_else(|| trimmed.strip_prefix("* "))
-                .or_else(|| trimmed.strip_prefix("> "))
-            {
-                s = rest.to_owned();
-                continue;
-            }
-            if trimmed.starts_with('#') {
-                let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-                if hashes > 0 && trimmed.as_bytes().get(hashes) == Some(&b' ') {
-                    s = trimmed[hashes + 1..].to_owned();
-                    continue;
-                }
-            }
-            break;
-        }
-    }
-
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i..].starts_with(b"![") {
-            if let Some(mid) = s[i + 2..].find("](") {
-                if let Some(end) = s[i + 4 + mid..].find(')') {
-                    i += 4 + mid + end + 1;
-                    continue;
-                }
-            }
-        }
-        if bytes[i..].starts_with(b"[[") {
-            if let Some(end) = s[i + 2..].find("]]") {
-                out.push_str(&s[i + 2..i + 2 + end]);
-                i += 4 + end;
-                continue;
-            }
-        }
-        if bytes[i] == b'[' {
-            if let Some(mid) = s[i + 1..].find("](") {
-                let url_start = i + 1 + mid + 2;
-                if let Some(end) = s[url_start..].find(')') {
-                    out.push_str(&s[i + 1..i + 1 + mid]);
-                    i = url_start + end + 1;
-                    continue;
-                }
-            }
-        }
-        if bytes[i..].starts_with(b"**")
-            || bytes[i..].starts_with(b"__")
-            || bytes[i..].starts_with(b"==")
-            || bytes[i..].starts_with(b"~~")
-        {
-            i += 2;
-            continue;
-        }
-        if bytes[i] == b'`' {
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'*'
-            && bytes.get(i + 1).copied().map(|b| b != b' ' && b != b'*').unwrap_or(false)
-        {
-            if let Some(end) = s[i + 1..].find('*') {
-                out.push_str(&s[i + 1..i + 1 + end]);
-                i += 2 + end;
-                continue;
-            }
-        }
-        if let Some(ch) = s[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
