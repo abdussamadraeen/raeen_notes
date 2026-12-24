@@ -104,6 +104,7 @@ pub struct AppSettings {
     pub maximized: bool,
     pub vault_dir: Option<String>,
     pub vault_open: bool,
+    pub page_style: String,
 }
 
 impl Default for AppSettings {
@@ -124,6 +125,7 @@ impl Default for AppSettings {
             maximized: false,
             vault_dir: None,
             vault_open: true,
+            page_style: "blank".to_owned(),
         }
     }
 }
@@ -188,6 +190,9 @@ impl AppSettings {
         if let Some(b) = v.get("vault_open").and_then(|x| x.as_bool()) {
             s.vault_open = b;
         }
+        if let Some(ps) = v.get("page_style").and_then(|x| x.as_str()) {
+            s.page_style = ps.to_owned();
+        }
         s
     }
 
@@ -213,6 +218,7 @@ impl AppSettings {
         if let Some(ref d) = self.vault_dir {
             m.insert("vault_dir".into(), Json::Str(d.clone()));
         }
+        m.insert("page_style".into(), Json::Str(self.page_style.clone()));
         m.insert("vault_open".into(), Json::Bool(self.vault_open));
         let text = Json::Obj(m).to_json_string();
         if let Some(parent) = path.parent() {

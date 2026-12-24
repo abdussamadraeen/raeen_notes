@@ -1644,6 +1644,8 @@ impl ScreenPainter {
                         (2, 11)
                     } else if after_q.starts_with("[!CAUTION] ") {
                         (2, 11)
+                    } else if after_q.starts_with("[!STICKY] ") {
+                        (3, 10)
                     } else if after_q.starts_with("[!NOTE] ") {
                         (1, 8)
                     } else if after_q.starts_with("[!TIP] ") {
@@ -1651,8 +1653,8 @@ impl ScreenPainter {
                     } else {
                         (0, 0)
                     };
-                    let x_sh = if qk > 0 { 28.0 } else { 16.0 };
-                    (BlockKind::Quote { callout: qk }, leading + 2 + extra_tag, x_sh, 0.0, (self.font_size * 1.62).round(), 6.0)
+                    let x_sh = if qk == 3 { 18.0 } else if qk > 0 { 28.0 } else { 16.0 };
+                    (BlockKind::Quote { callout: qk }, leading + 2 + extra_tag, x_sh, 0.0, (self.font_size * if qk == 3 { 2.2 } else { 1.62 }).round(), if qk == 3 { 12.0 } else { 6.0 })
                 } else {
                     (BlockKind::Prose, 0, 0.0, 0.0, (self.font_size * 1.60).round(), 2.0)
                 };
@@ -2437,6 +2439,41 @@ impl ScreenPainter {
                         self.fill_rounded(dc, brush, sx + 1.0, sy + 2.0, sw, sh, 12.0, theme.shadow);
                         self.fill_rounded(dc, brush, sx, sy, sw, sh, 12.0, theme.sheet_bg);
                         self.stroke_rounded(dc, brush, sx, sy, sw, sh, 12.0, theme.border_subtle, 1.0);
+                        // Samsung Notes page templates (Ruled / Grid / Dot Grid)
+                        match ui.page_style.as_str() {
+                            "ruled" => {
+                                let mut ry = sy + 40.0;
+                                while ry < sy + sh - 12.0 {
+                                    self.fill_rect(dc, brush, sx + 22.0, ry, sw - 44.0, 1.0, theme.dot_grid);
+                                    ry += 28.0;
+                                }
+                            }
+                            "grid" => {
+                                let mut ry = sy + 20.0;
+                                while ry < sy + sh - 8.0 {
+                                    self.fill_rect(dc, brush, sx + 12.0, ry, sw - 24.0, 1.0, theme.dot_grid);
+                                    ry += 26.0;
+                                }
+                                let mut rx = sx + 24.0;
+                                while rx < sx + sw - 12.0 {
+                                    self.fill_rect(dc, brush, rx, sy + 12.0, 1.0, sh - 24.0, theme.dot_grid);
+                                    rx += 26.0;
+                                }
+                            }
+                            "dots" => {
+                                brush.SetColor(&theme.dot_grid);
+                                let mut ry = sy + 24.0;
+                                while ry < sy + sh - 10.0 {
+                                    let mut rx = sx + 24.0;
+                                    while rx < sx + sw - 12.0 {
+                                        dc.FillRectangle(&D2D_RECT_F { left: rx, top: ry, right: rx + 1.8, bottom: ry + 1.8 }, brush);
+                                        rx += 24.0;
+                                    }
+                                    ry += 24.0;
+                                }
+                            }
+                            _ => {}
+                        }
                     } else {
                         self.fill_rect(dc, brush, metrics.primary.x, metrics.primary.y, metrics.primary.w, metrics.primary.h, theme.sheet_bg);
                     }
@@ -2981,18 +3018,28 @@ impl ScreenPainter {
                 }
                 _ => {
                     if let BlockKind::Quote { callout } = blk.kind {
-                        let bar_col = if callout == 2 { theme.warn } else { theme.accent };
-                        let wash = if callout == 2 {
-                            D2D1_COLOR_F { a: 0.10, ..theme.warn }
-                        } else if callout == 1 {
-                            theme.accent_soft
+                        if callout == 3 {
+                            // Samsung Notes Sticky Note card with subtle top tape accent!
+                            let sw = pane.text_area_w.min(480.0);
+                            let sh = blk.height.max(46.0);
+                            self.fill_rounded(dc, brush, pane.text_x + 2.0, y + 3.0, sw, sh, 6.0, theme.shadow);
+                            self.fill_rounded(dc, brush, pane.text_x, y, sw, sh, 6.0, hex(0xFFEFA8, 0.96));
+                            self.stroke_rounded(dc, brush, pane.text_x, y, sw, sh, 6.0, hex(0xE8CF6B, 0.90), 1.0);
+                            self.fill_rounded(dc, brush, pane.text_x + sw * 0.5 - 24.0, y - 5.0, 48.0, 10.0, 2.0, hex(0xE68A7E, 0.85));
                         } else {
-                            theme.md_quote_bg
-                        };
-                        self.fill_rounded(dc, brush, pane.text_x, y, pane.text_area_w, blk.height, 8.0, wash);
-                        self.fill_rounded(dc, brush, pane.text_x, y + 4.0, 3.0, blk.height - 8.0, 1.5, bar_col);
-                        if callout > 0 {
-                            draw_icon(dc, brush, rs, if callout == 2 { IconKind::Warn } else { IconKind::Info }, pane.text_x + 15.0, y + blk.height * 0.5, 13.0, bar_col, 1.3);
+                            let bar_col = if callout == 2 { theme.warn } else { theme.accent };
+                            let wash = if callout == 2 {
+                                D2D1_COLOR_F { a: 0.10, ..theme.warn }
+                            } else if callout == 1 {
+                                theme.accent_soft
+                            } else {
+                                theme.md_quote_bg
+                            };
+                            self.fill_rounded(dc, brush, pane.text_x, y, pane.text_area_w, blk.height, 8.0, wash);
+                            self.fill_rounded(dc, brush, pane.text_x, y + 4.0, 3.0, blk.height - 8.0, 1.5, bar_col);
+                            if callout > 0 {
+                                draw_icon(dc, brush, rs, if callout == 2 { IconKind::Warn } else { IconKind::Info }, pane.text_x + 15.0, y + blk.height * 0.5, 13.0, bar_col, 1.3);
+                            }
                         }
                     } else if let BlockKind::Task { done } = blk.kind {
                         let bx = pane.text_x + blk.marker_x_rel;
@@ -3074,6 +3121,8 @@ impl ScreenPainter {
 
                         brush.SetColor(&if matches!(blk.kind, BlockKind::H1 | BlockKind::H2 | BlockKind::H3) {
                             theme.md_heading
+                        } else if matches!(blk.kind, BlockKind::Quote { callout: 3 }) {
+                            hex(0x2B2412, 1.0)
                         } else {
                             theme.text
                         });

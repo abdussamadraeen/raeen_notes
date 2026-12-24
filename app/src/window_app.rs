@@ -199,6 +199,7 @@ pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
         line_numbers: settings.line_numbers,
         markdown_tint: settings.markdown_tint,
         clean_markdown: settings.clean_markdown,
+        page_style: settings.page_style.clone(),
         font_size: settings.font_size,
         active_tab: 0,
         split_mode: SplitMode::None,
@@ -3054,6 +3055,12 @@ impl WindowState {
                     self.request_redraw();
                 }
             }
+            HitRegion::PdfSize(sid) => {
+                if let Some(ref mut pdf) = self.active_tab_mut().pdf {
+                    pdf.stroke_size = sid;
+                }
+                self.request_redraw();
+            }
             HitRegion::PdfUndo => {
                 if let Some(ref mut pdf) = self.active_tab_mut().pdf {
                     let p = pdf.current_page;
@@ -3413,6 +3420,29 @@ impl WindowState {
             "quick_capture" => self.open_quick_capture_from_hotkey(),
             "vault_tasks" => { self.ui.vault.open = true; self.ui.vault.view = VaultView::Tasks; let _ = self.refresh_vault(true); self.request_redraw(); }
             "insert_table" => self.insert_table_template(),
+            "sticky_note" => {
+                let eol = self.active_tab().line_ending.as_str().to_owned();
+                self.insert_user_text(&format!("{eol}> [!STICKY] Note here…{eol}"));
+                self.show_toast("Sticky note added");
+            }
+            "page_style" => {
+                let next = match self.ui.page_style.as_str() {
+                    "blank" => "ruled",
+                    "ruled" => "grid",
+                    "grid" => "dots",
+                    _ => "blank",
+                };
+                self.ui.page_style = next.to_owned();
+                self.settings.page_style = next.to_owned();
+                let label = match next {
+                    "ruled" => "Note style: Ruled",
+                    "grid" => "Note style: Grid",
+                    "dots" => "Note style: Dot Grid",
+                    _ => "Note style: Blank",
+                };
+                self.request_redraw();
+                self.show_toast(label);
+            }
             "tpl_meeting" => self.insert_meeting_template(),
             "tpl_brief" => self.insert_brief_template(),
             "export_pdf" => self.export_active_to_pdf(),
@@ -4583,6 +4613,8 @@ impl WindowState {
                             ContextMenuItem { action_id: "paste", label: "Paste", shortcut: "Ctrl+V", danger: false },
                             ContextMenuItem { action_id: "highlight", label: "Highlight", shortcut: "", danger: false },
                             ContextMenuItem { action_id: "table", label: "Insert Table (3×3)", shortcut: "", danger: false },
+                            ContextMenuItem { action_id: "sticky", label: "Insert Sticky Note", shortcut: "", danger: false },
+                            ContextMenuItem { action_id: "page_style", label: "Note Style (Blank / Ruled / Grid / Dots)", shortcut: "", danger: false },
                             ContextMenuItem { action_id: "export_pdf", label: "Export as PDF…", shortcut: "", danger: false },
                         ],
                     };
@@ -4642,6 +4674,8 @@ impl WindowState {
                 "paste" => self.paste_clipboard(),
                 "highlight" => self.toggle_inline_wrap("=="),
                 "table" => self.insert_table_template(),
+                "sticky" => self.run_command("sticky_note"),
+                "page_style" => self.run_command("page_style"),
                 "export_pdf" => self.export_active_to_pdf(),
                 _ => {}
             },

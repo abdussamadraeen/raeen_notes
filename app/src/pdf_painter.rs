@@ -114,6 +114,22 @@ pub fn pdf_toolbar_buttons(pdf: &PdfTabState, pane: &PaneRect) -> Vec<PdfToolbar
     }
 
     x += 8.0;
+    for (sid, label) in [(0u8, "S"), (1, "M"), (2, "L")] {
+        btns.push(PdfToolbarBtn {
+            x,
+            y: by,
+            w: 24.0,
+            h: bh,
+            region: HitRegion::PdfSize(sid),
+            label,
+            swatch_rgb: None,
+            active: pdf.stroke_size == sid,
+            accent: false,
+        });
+        x += 26.0;
+    }
+
+    x += 8.0;
     for (w, label, reg) in [
         (44.0, "Undo", HitRegion::PdfUndo),
         (44.0, "Clear", HitRegion::PdfClearPage),

@@ -63,6 +63,8 @@ pub struct PdfTabState {
     pub zoom: f32,
     pub tool: PdfTool,
     pub color_rgb: u32,
+    /// 0 = Fine, 1 = Medium, 2 = Thick (Samsung Notes / Paint-style stroke weight).
+    pub stroke_size: u8,
     /// Vector annotation layer indexed by 0-based page number.
     pub annots: HashMap<u32, Vec<PdfAnnot>>,
     pub active_annot: Option<(u32, PdfAnnot)>,
@@ -103,6 +105,7 @@ impl PdfTabState {
             zoom: 1.15,
             tool: PdfTool::Hand,
             color_rgb: 0xDC2626,
+            stroke_size: 1,
             annots: HashMap::new(),
             active_annot: None,
             current_page: 0,
@@ -251,22 +254,24 @@ impl PdfTabState {
                 self.erase_near(page_idx, px_pt, py_pt);
             }
             PdfTool::Pen => {
+                let w = match self.stroke_size { 0 => 1.4, 2 => 4.8, _ => 2.5 };
                 self.active_annot = Some((
                     page_idx,
                     PdfAnnot::Stroke {
                         color_rgb: self.color_rgb,
-                        width_pt: 2.2,
+                        width_pt: w,
                         alpha: 1.0,
                         points: vec![(px_pt, py_pt)],
                     },
                 ));
             }
             PdfTool::Highlight => {
+                let w = match self.stroke_size { 0 => 10.0, 2 => 24.0, _ => 15.0 };
                 self.active_annot = Some((
                     page_idx,
                     PdfAnnot::Stroke {
                         color_rgb: self.color_rgb,
-                        width_pt: 14.0,
+                        width_pt: w,
                         alpha: 0.30,
                         points: vec![(px_pt, py_pt)],
                     },
