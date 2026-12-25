@@ -30,7 +30,7 @@ pub(crate) fn sidebar_dims(ui: &UiSnapshot, width: f32) -> (f32, f32) {
         return (0.0, 0.0);
     }
     let fw = if width >= 760.0 { FOLDERS_W.min(width * 0.22) } else { 0.0 };
-    let lw = if ui.vault.view == VaultView::Tasks {
+    let lw = if ui.vault.view == VaultView::Tasks || ui.vault.gallery_mode {
         0.0
     } else {
         LIST_W.min((width - fw) * 0.42).max(200.0)
@@ -38,12 +38,23 @@ pub(crate) fn sidebar_dims(ui: &UiSnapshot, width: f32) -> (f32, f32) {
     (fw, lw)
 }
 
+fn local_day_from_epoch_ms(ms: i64) -> i64 {
+    // Shift UTC epoch ms by current local wall-clock offset so Today / Yesterday matches OS clock.
+    let now_utc_s = (slate_core::history_tree::now_ms() / 1000) as i64;
+    let (_, _, _, hh, mm) = local_now_parts();
+    let approx_utc_hh = (now_utc_s.div_euclid(3600)) % 24;
+    let approx_utc_mm = (now_utc_s.div_euclid(60)) % 60;
+    let mut diff_mins = (hh as i64 * 60 + mm as i64) - (approx_utc_hh * 60 + approx_utc_mm);
+    if diff_mins > 720 { diff_mins -= 1440; }
+    if diff_mins < -720 { diff_mins += 1440; }
+    (ms.div_euclid(1000) + diff_mins * 60).div_euclid(86_400)
+}
+
 fn note_date_bucket(mtime_ms: i64, now_day: i64) -> (&'static str, &'static str) {
     if mtime_ms <= 0 {
         return ("EARLIER", "");
     }
-    let secs = mtime_ms.div_euclid(1000);
-    let note_day = secs.div_euclid(86_400);
+    let note_day = local_day_from_epoch_ms(mtime_ms);
     let diff = now_day - note_day;
     if diff <= 0 {
         ("TODAY", "Today")
@@ -56,8 +67,8 @@ fn note_date_bucket(mtime_ms: i64, now_day: i64) -> (&'static str, &'static str)
     }
 }
 
-fn current_utc_day() -> i64 {
-    (slate_core::history_tree::now_ms() / 1000 / 86_400) as i64
+fn current_local_day() -> i64 {
+    local_day_from_epoch_ms(slate_core::history_tree::now_ms() as i64)
 }
 
 fn nav_items(ui: &UiSnapshot) -> Vec<(VaultView, IconKind, &'static str, usize)> {
@@ -425,8 +436,16 @@ impl ScreenPainter {
             _ => "All Notes".to_owned(),
         };
         let sub = format!("{} notes", ui.vault.notes.len());
-        self.draw_ui_text(dc, brush, ui_h2, &heading, lx + 14.0, top + 10.0, lx + lw - 48.0, top + 34.0, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
-        self.draw_ui_text(dc, brush, ui_small, &sub, lx + 14.0, top + 31.0, lx + lw - 48.0, top + 48.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
+        self.draw_ui_text(dc, brush, ui_h2, &heading, lx + 14.0, top + 10.0, lx + lw - 78.0, top + 34.0, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
+        self.draw_ui_text(dc, brush, ui_small, &sub, lx + 14.0, top + 31.0, lx + lw - 78.0, top + 48.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
+
+        // Gallery Grid toggle button (left of "+")
+        let gbx = lx + lw - 72.0;
+        let gby = top + 15.0;
+        if ui.hover_region == HitRegion::VaultGalleryToggle {
+            self.fill_rounded(dc, brush, gbx, gby, 26.0, 26.0, 6.0, theme.surface_hover);
+        }
+        draw_icon(dc, brush, rs, IconKind::GridView, gbx + 13.0, gby + 13.0, 14.0, theme.text_secondary, 1.35);
 
         // Clean "+" New Note button
         let nbx = lx + lw - 40.0;
@@ -483,7 +502,7 @@ impl ScreenPainter {
             self.draw_ui_text(dc, brush, ui_small, "Click + to create a note", lx + 16.0, cy + 42.0, lx + lw - 16.0, cy + 62.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_CENTER);
         } else {
             let mut cy = list_top - ui.vault.drawer_scroll;
-            let now_day = current_utc_day();
+            let now_day = current_local_day();
             let mut last_bucket = "";
             let mut printed_pinned = false;
             let card_h = 68.0;
@@ -589,7 +608,7 @@ impl ScreenPainter {
             .filter(|_| !note.encrypted)
             .map(|t| resolve_note_asset(Some(&note.abs_path), vault_root, t));
         let has_thumb = thumb_path.as_ref().map(|p| p.exists()).unwrap_or(false);
-        let right_reserve = if has_thumb { 56.0 } else if hovered { 50.0 } else { 12.0 };
+        let right_reserve = if has_thumb || hovered { 56.0 } else { 12.0 };
 
         let mut tx = x + 12.0;
         if note.encrypted {
@@ -658,13 +677,171 @@ impl ScreenPainter {
             }
         }
 
-        if hovered && !has_thumb {
+        if hovered {
             let bx = x + w - 48.0;
             self.fill_rounded(dc, brush, bx, y + 8.0, 20.0, 20.0, 5.0, theme.overlay_bg);
             draw_icon(dc, brush, rs, if note.pinned { IconKind::PinFilled } else { IconKind::Pin }, bx + 10.0, y + 18.0, 11.0, if note.pinned { theme.warn } else { theme.text_muted }, 1.25);
             self.fill_rounded(dc, brush, bx + 22.0, y + 8.0, 20.0, 20.0, 5.0, theme.overlay_bg);
             draw_icon(dc, brush, rs, if note.trashed { IconKind::Restore } else { IconKind::Trash }, bx + 32.0, y + 18.0, 11.0, if note.trashed { theme.accent } else { theme.text_muted }, 1.25);
         }
+    }
+
+    pub(crate) unsafe fn draw_gallery_workspace(
+        &mut self,
+        dc: &ID2D1DeviceContext,
+        brush: &ID2D1SolidColorBrush,
+        rs: Option<&ID2D1StrokeStyle>,
+        tabs: &[TabDoc],
+        ui: &UiSnapshot,
+        vault_root: &Path,
+        metrics: &LayoutMetrics,
+    ) {
+        let theme = self.theme;
+        let x0 = metrics.vault_w;
+        let w = (metrics.primary.x + metrics.primary.w - x0).max(200.0);
+        let top = metrics.editor_top;
+        let h = metrics.editor_h;
+
+        self.fill_rect(dc, brush, x0, top, w, h, theme.canvas_bg);
+
+        let Some(ref ui_title) = self.ui_title_fmt.clone() else { return };
+        let Some(ref ui_small) = self.ui_small_fmt.clone() else { return };
+        let Some(ref ui_card) = self.ui_card_title_fmt.clone() else { return };
+
+        let heading = match ui.vault.view {
+            VaultView::Trash => "Recently Deleted".to_owned(),
+            VaultView::Pinned => "Pinned".to_owned(),
+            VaultView::Locked => "Locked Notes".to_owned(),
+            VaultView::Folder => ui
+                .vault
+                .active_folder
+                .as_deref()
+                .and_then(|s| s.rsplit('/').next())
+                .unwrap_or("Folder")
+                .to_owned(),
+            _ => "Folders".to_owned(),
+        };
+        let hx = x0 + 28.0;
+        let hy = top + 18.0;
+        self.draw_ui_text(dc, brush, ui_title, &heading, hx, hy, hx + 220.0, hy + 34.0, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
+
+        // Top action pills (Samsung Notes Folder Gallery style: Create note | Import PDF | List View | Search)
+        let mut rx = x0 + w - 28.0;
+        let sw = 170.0f32.min((w * 0.25).max(110.0));
+        rx -= sw;
+        self.fill_rounded(dc, brush, rx, hy + 2.0, sw, 30.0, 15.0, theme.input_bg);
+        self.stroke_rounded(dc, brush, rx, hy + 2.0, sw, 30.0, 15.0, if ui.vault.search_focused { theme.accent } else { theme.border_subtle }, 1.1);
+        draw_icon(dc, brush, rs, IconKind::Search, rx + 14.0, hy + 17.0, 12.5, theme.text_muted, 1.35);
+        let sq = if ui.vault.search_query.is_empty() { "Search" } else { &ui.vault.search_query };
+        self.draw_ui_text(dc, brush, ui_small, sq, rx + 28.0, hy + 2.0, rx + sw - 12.0, hy + 32.0, if ui.vault.search_query.is_empty() { theme.text_muted } else { theme.text }, DWRITE_TEXT_ALIGNMENT_LEADING);
+
+        let vbx = rx - 66.0;
+        if vbx > hx + 180.0 {
+            self.fill_rounded(dc, brush, vbx, hy + 2.0, 56.0, 30.0, 7.0, if ui.hover_region == HitRegion::VaultGalleryToggle { theme.surface_hover } else { theme.input_bg });
+            draw_icon(dc, brush, rs, IconKind::Notes, vbx + 14.0, hy + 17.0, 13.0, theme.text_secondary, 1.3);
+            self.draw_ui_text(dc, brush, ui_small, "List", vbx + 24.0, hy + 2.0, vbx + 52.0, hy + 32.0, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
+        }
+        let ipx = vbx - 102.0;
+        if ipx > hx + 180.0 {
+            self.fill_rounded(dc, brush, ipx, hy + 2.0, 94.0, 30.0, 7.0, if ui.hover_region == HitRegion::VaultImportPdf { theme.surface_hover } else { theme.input_bg });
+            draw_icon(dc, brush, rs, IconKind::FilePdf, ipx + 14.0, hy + 17.0, 13.0, theme.text_secondary, 1.3);
+            self.draw_ui_text(dc, brush, ui_small, "Import PDF", ipx + 24.0, hy + 2.0, ipx + 90.0, hy + 32.0, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
+        }
+        let cnx = ipx - 106.0;
+        if cnx > hx + 150.0 {
+            self.fill_rounded(dc, brush, cnx, hy + 2.0, 98.0, 30.0, 15.0, theme.accent);
+            draw_icon(dc, brush, rs, IconKind::Plus, cnx + 15.0, hy + 17.0, 13.0, hex(0xFFFFFF, 1.0), 1.6);
+            self.draw_ui_text(dc, brush, ui_small, "Create note", cnx + 24.0, hy + 2.0, cnx + 94.0, hy + 32.0, hex(0xFFFFFF, 1.0), DWRITE_TEXT_ALIGNMENT_LEADING);
+        }
+
+        let grid_top = top + 68.0;
+        dc.PushAxisAlignedClip(&D2D_RECT_F { left: x0, top: grid_top, right: x0 + w, bottom: top + h }, D2D1_ANTIALIAS_MODE_ALIASED);
+
+        let card_w = 172.0f32;
+        let thumb_h = 152.0f32;
+        let row_h = 216.0f32;
+        let gap = 20.0f32;
+        let usable_w = (w - 56.0).max(card_w);
+        let cols = ((usable_w + gap) / (card_w + gap)).floor().max(1.0) as usize;
+        let gx0 = hx;
+        let now_day = current_local_day();
+        let active_path = tabs.get(ui.active_tab).and_then(|t| t.path.as_ref());
+        let notes_snap = ui.vault.notes.clone();
+
+        for (idx, note) in notes_snap.iter().enumerate() {
+            let col = idx % cols;
+            let row = idx / cols;
+            let cx = gx0 + col as f32 * (card_w + gap);
+            let cy = grid_top + 10.0 + row as f32 * (row_h + gap) - ui.vault.workspace_scroll;
+            if cy + row_h < grid_top || cy > top + h {
+                continue;
+            }
+            let hovered = ui.vault.hover_card == Some(idx);
+            let is_open = active_path == Some(&note.abs_path);
+
+            self.fill_rounded(dc, brush, cx + 1.0, cy + 3.0, card_w, thumb_h, 14.0, theme.shadow);
+            self.fill_rounded(dc, brush, cx, cy, card_w, thumb_h, 14.0, theme.sheet_bg);
+            self.stroke_rounded(
+                dc,
+                brush,
+                cx,
+                cy,
+                card_w,
+                thumb_h,
+                14.0,
+                if is_open || hovered { theme.accent } else { theme.border_subtle },
+                if is_open || hovered { 1.6 } else { 1.0 },
+            );
+
+            let thumb_path = note
+                .first_image
+                .as_deref()
+                .filter(|_| !note.encrypted)
+                .map(|t| resolve_note_asset(Some(&note.abs_path), vault_root, t));
+            let has_img = if let Some(ref tp) = thumb_path {
+                if let Some((bmp, _, _)) = self.get_or_load_image(dc, tp) {
+                    self.draw_rounded_bitmap(
+                        dc,
+                        &bmp,
+                        D2D_RECT_F { left: cx + 2.0, top: cy + 2.0, right: cx + card_w - 2.0, bottom: cy + thumb_h - 2.0 },
+                        12.0,
+                    );
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if note.encrypted {
+                draw_icon(dc, brush, rs, IconKind::Lock, cx + card_w * 0.5, cy + thumb_h * 0.5, 28.0, theme.accent, 1.5);
+            } else if !has_img {
+                for r in 1..6 {
+                    let ly = cy + r as f32 * 24.0;
+                    self.fill_rect(dc, brush, cx + 14.0, ly, card_w - 28.0, 1.0, theme.dot_grid);
+                }
+                let prev = clean_preview_text(&note.excerpt);
+                self.draw_ui_text(dc, brush, ui_small, if prev.is_empty() { "Empty note" } else { &prev }, cx + 14.0, cy + 16.0, cx + card_w - 14.0, cy + thumb_h - 14.0, theme.text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING);
+            }
+
+            if note.pinned && !hovered {
+                draw_icon(dc, brush, rs, IconKind::PinFilled, cx + 16.0, cy + 16.0, 12.0, theme.warn, 1.2);
+            }
+            if hovered {
+                let bx = cx + card_w - 50.0;
+                self.fill_rounded(dc, brush, bx, cy + 8.0, 20.0, 20.0, 5.0, theme.overlay_bg);
+                draw_icon(dc, brush, rs, if note.pinned { IconKind::PinFilled } else { IconKind::Pin }, bx + 10.0, cy + 18.0, 11.0, if note.pinned { theme.warn } else { theme.text_muted }, 1.25);
+                self.fill_rounded(dc, brush, bx + 22.0, cy + 8.0, 20.0, 20.0, 5.0, theme.overlay_bg);
+                draw_icon(dc, brush, rs, if note.trashed { IconKind::Restore } else { IconKind::Trash }, bx + 32.0, cy + 18.0, 11.0, if note.trashed { theme.accent } else { theme.text_muted }, 1.25);
+            }
+
+            let (_, dlbl) = note_date_bucket(note.mtime_ms, now_day);
+            self.draw_ui_text(dc, brush, ui_card, &note.title, cx + 4.0, cy + thumb_h + 6.0, cx + card_w - 4.0, cy + thumb_h + 30.0, theme.text, DWRITE_TEXT_ALIGNMENT_CENTER);
+            self.draw_ui_text(dc, brush, ui_small, dlbl, cx + 4.0, cy + thumb_h + 30.0, cx + card_w - 4.0, cy + row_h, theme.text_muted, DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+
+        dc.PopAxisAlignedClip();
     }
 
     pub(crate) unsafe fn draw_tasks_workspace(
@@ -879,6 +1056,11 @@ impl ScreenPainter {
         if m.list_w > 20.0 && x >= list_x0 && x < list_x0 + m.list_w {
             let lx = list_x0;
             let lw = m.list_w;
+            let gbx = lx + lw - 72.0;
+            let gby = m.editor_top + 15.0;
+            if x >= gbx - 2.0 && x <= gbx + 28.0 && y >= gby - 2.0 && y <= gby + 28.0 {
+                return Some(HitRegion::VaultGalleryToggle);
+            }
             let nbx = lx + lw - 40.0;
             let nby = m.editor_top + 14.0;
             if x >= nbx - 4.0 && x <= nbx + 32.0 && y >= nby - 4.0 && y <= nby + 32.0 {
@@ -895,7 +1077,7 @@ impl ScreenPainter {
             }
             let list_top = sy + 40.0;
             if y >= list_top {
-                let now_day = current_utc_day();
+                let now_day = current_local_day();
                 let mut cy = list_top - ui.vault.drawer_scroll;
                 let mut last_bucket = "";
                 let mut printed_pinned = false;
@@ -916,8 +1098,7 @@ impl ScreenPainter {
                         }
                     }
                     if y >= cy && y <= cy + card_h {
-                        let has_thumb = note.first_image.is_some() && !note.encrypted;
-                        if !has_thumb && y >= cy + 8.0 && y <= cy + 28.0 && x >= lx + lw - 58.0 {
+                        if y >= cy + 8.0 && y <= cy + 28.0 && x >= lx + lw - 58.0 {
                             if x < lx + lw - 34.0 {
                                 return Some(HitRegion::VaultCardPin(idx));
                             }
@@ -926,6 +1107,50 @@ impl ScreenPainter {
                         return Some(HitRegion::VaultCard(idx));
                     }
                     cy += card_h + gap;
+                }
+            }
+            return Some(HitRegion::OverlayBody);
+        }
+
+        // Gallery Grid Full Canvas (Samsung Notes Folders view)
+        if ui.vault.gallery_mode && ui.vault.view != VaultView::Tasks && x >= m.vault_w {
+            let x0 = m.vault_w;
+            let w = (width - x0).max(200.0);
+            let hy = m.editor_top + 18.0;
+            let rx_end = x0 + w - 28.0;
+            let sw = 170.0f32.min((w * 0.25).max(110.0));
+            let rx = rx_end - sw;
+            if y >= hy + 2.0 && y <= hy + 32.0 {
+                if x >= rx && x <= rx_end { return Some(HitRegion::VaultSearchBox); }
+                let vbx = rx - 66.0;
+                if x >= vbx && x <= vbx + 56.0 { return Some(HitRegion::VaultGalleryToggle); }
+                let ipx = vbx - 102.0;
+                if x >= ipx && x <= ipx + 94.0 { return Some(HitRegion::VaultImportPdf); }
+                let cnx = ipx - 106.0;
+                if x >= cnx && x <= cnx + 98.0 { return Some(HitRegion::VaultNewNote); }
+            }
+            let grid_top = m.editor_top + 68.0;
+            if y >= grid_top {
+                let card_w = 172.0f32;
+                let row_h = 216.0f32;
+                let gap = 20.0f32;
+                let usable_w = (w - 56.0).max(card_w);
+                let cols = ((usable_w + gap) / (card_w + gap)).floor().max(1.0) as usize;
+                let gx0 = x0 + 28.0;
+                for idx in 0..ui.vault.notes.len() {
+                    let col = idx % cols;
+                    let row = idx / cols;
+                    let cx = gx0 + col as f32 * (card_w + gap);
+                    let cy = grid_top + 10.0 + row as f32 * (row_h + gap) - ui.vault.workspace_scroll;
+                    if x >= cx && x <= cx + card_w && y >= cy && y <= cy + row_h {
+                        if y >= cy + 6.0 && y <= cy + 30.0 && x >= cx + card_w - 52.0 {
+                            if x < cx + card_w - 28.0 {
+                                return Some(HitRegion::VaultCardPin(idx));
+                            }
+                            return Some(HitRegion::VaultCardTrash(idx));
+                        }
+                        return Some(HitRegion::VaultCard(idx));
+                    }
                 }
             }
             return Some(HitRegion::OverlayBody);

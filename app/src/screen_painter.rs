@@ -964,6 +964,7 @@ impl ScreenPainter {
         height: f32,
         tabs: &[TabDoc],
         ui: &UiSnapshot,
+        vault_root: &Path,
     ) -> LayoutMetrics {
         let active = &tabs[ui.active_tab.min(tabs.len().saturating_sub(1))];
         let line_h = self.line_height();
@@ -975,7 +976,13 @@ impl ScreenPainter {
         let (folders_w, list_w) = sidebar_dims(ui, (width - vtabs_w).max(200.0));
         let vault_w = vtabs_w + folders_w + list_w;
 
-        let is_tasks_view = ui.vault.open && ui.vault.view == VaultView::Tasks;
+        let is_tasks_view = ui.vault.open && (ui.vault.view == VaultView::Tasks || ui.vault.gallery_mode);
+        let is_locked_meta = ui
+            .vault
+            .active_note_meta
+            .as_ref()
+            .map(|m| m.encrypted)
+            .unwrap_or(false);
         let show_status_bar = !is_tasks_view && (active.view_source || !active.is_markdown);
         let editor_top = TITLEBAR_H;
         let editor_bottom = (height - if show_status_bar { STATUSBAR_H } else { 0.0 }).max(editor_top + 1.0);
@@ -983,7 +990,7 @@ impl ScreenPainter {
         let canvas_w = (width - vault_w).max(160.0);
 
         let is_rich = !is_tasks_view && self.is_rich_clean(active, ui);
-        let action_bar_h = if !is_tasks_view && (active.is_markdown || ui.vault.open) {
+        let action_bar_h = if !is_tasks_view && !is_locked_meta && active.is_markdown {
             ACTION_BAR_H
         } else {
             0.0
@@ -1133,9 +1140,15 @@ impl ScreenPainter {
         let find_h = if ui.overlay == OverlayKind::Replace { 84.0 } else { 44.0 };
         let find_rect = [width - find_w - 18.0, editor_top + 10.0, find_w, find_h];
 
-        // Compute Move-Folder dropdown anchor cleanly
-        let folder_btn_x1 = primary.x + primary.w - 14.0 - 64.0 - 6.0 - 26.0 - 4.0 - 26.0 - 6.0;
-        let folder_btn = [folder_btn_x1 - 104.0, editor_top + 6.0, 104.0, 26.0];
+        // Compute exact action-bar button anchors (fixes misaligned dropdown popovers!)
+        let folder_lbl = crate::note_chrome::active_folder_label(active, vault_root);
+        let (folder_btn, table_btn, insert_btn, style_btn) = crate::note_chrome::layout_action_bar_anchors(
+            vault_w,
+            primary.x + primary.w,
+            editor_top,
+            &folder_lbl,
+            ui.vault.voice_recording,
+        );
 
         LayoutMetrics {
             line_h,
@@ -1167,6 +1180,9 @@ impl ScreenPainter {
             share_btn,
             theme_btn,
             folder_btn,
+            table_btn,
+            insert_btn,
+            style_btn,
             find_rect,
         }
     }
@@ -2370,7 +2386,7 @@ impl ScreenPainter {
         }
 
         // Pre-build RichDocLayout BEFORE compute_metrics so scrollbar thumb size reflects exact pixels!
-        let pre_metrics = self.compute_metrics(width, height, tabs, ui);
+        let pre_metrics = self.compute_metrics(width, height, tabs, ui, vault_root);
         let rich_mode = self.is_rich_clean(&tabs[active_idx], ui);
         let rich_layout_opt = if rich_mode {
             let tab_snap = tabs[active_idx].clone();
@@ -2385,7 +2401,7 @@ impl ScreenPainter {
             None
         };
 
-        let metrics = self.compute_metrics(width, height, tabs, ui);
+        let metrics = self.compute_metrics(width, height, tabs, ui, vault_root);
         self.last_metrics = metrics;
 
         if self.layout_cache.len() > 300 {
@@ -2476,10 +2492,14 @@ impl ScreenPainter {
 
         // Put gpu in local binding for drawing without &mut self conflicts
         self.gpu = Some(gpu);
-        let Some(gpu) = self.gpu.take() else { return };
-        let dc = &gpu.dc;
-        let brush = &gpu.brush;
-        let rs = gpu.round_stroke.as_ref();
+        let Some(g0) = self.gpu.take() else { return };
+        let dc_com = g0.dc.clone();
+        let brush_com = g0.brush.clone();
+        let rs_com = g0.round_stroke.clone();
+        self.gpu = Some(g0);
+        let dc = &dc_com;
+        let brush = &brush_com;
+        let rs = rs_com.as_ref();
 
         let draw_ok = unsafe {
             dc.BeginDraw();
@@ -2495,10 +2515,13 @@ impl ScreenPainter {
             self.fill_rect(dc, brush, 0.0, metrics.editor_top, width, metrics.editor_h, theme.canvas_bg);
             self.fill_rect(dc, brush, 0.0, TITLEBAR_H - 1.0, width, 1.0, theme.border_subtle);
 
-            // 3. Main Workspace (Tasks OR Live Native PDF OR Active Note Writing Page)
+            // 3. Main Workspace (Tasks OR Gallery Grid OR Live Native PDF OR Active Note Writing Page)
             if ui.vault.open && ui.vault.view == VaultView::Tasks {
                 dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                 self.draw_tasks_workspace(dc, brush, rs, ui, &metrics);
+            } else if ui.vault.open && ui.vault.gallery_mode {
+                dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                self.draw_gallery_workspace(dc, brush, rs, tabs, ui, vault_root, &metrics);
             } else if let Some(ref pdf) = active.pdf {
                 dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                 let pdf_pane = metrics.pdf_pane(width);
@@ -2511,8 +2534,17 @@ impl ScreenPainter {
                     tabs[active_idx].scroll_px as f32,
                     &pdf_page_bmps,
                     self.dpi / 96.0,
+                    ui.hover_region,
                 );
             } else {
+                let sheet_col = match ui.sheet_tint.as_str() {
+                    "cream" if !theme.kind.is_dark() => hex(0xFFF9E6, 1.0),
+                    "sky" if !theme.kind.is_dark() => hex(0xEFF6FF, 1.0),
+                    "sage" if !theme.kind.is_dark() => hex(0xECFDF5, 1.0),
+                    "rose" if !theme.kind.is_dark() => hex(0xFFF1F2, 1.0),
+                    "slate" => hex(0x1E222A, 1.0),
+                    _ => theme.sheet_bg,
+                };
                 if let Some(ref doc) = rich_layout_opt {
                     // Elevated enterprise writing sheet when wide enough
                     if metrics.primary.w > metrics.primary.text_area_w + 68.0 {
@@ -2521,7 +2553,7 @@ impl ScreenPainter {
                         let sy = metrics.primary.y + 8.0;
                         let sh = (metrics.primary.h - 14.0).max(40.0);
                         self.fill_rounded(dc, brush, sx + 1.0, sy + 2.0, sw, sh, 12.0, theme.shadow);
-                        self.fill_rounded(dc, brush, sx, sy, sw, sh, 12.0, theme.sheet_bg);
+                        self.fill_rounded(dc, brush, sx, sy, sw, sh, 12.0, sheet_col);
                         self.stroke_rounded(dc, brush, sx, sy, sw, sh, 12.0, theme.border_subtle, 1.0);
                         // Samsung Notes page templates (Ruled / Grid / Dot Grid)
                         match ui.page_style.as_str() {
@@ -2559,9 +2591,9 @@ impl ScreenPainter {
                             _ => {}
                         }
                     } else {
-                        self.fill_rect(dc, brush, metrics.primary.x, metrics.primary.y, metrics.primary.w, metrics.primary.h, theme.sheet_bg);
+                        self.fill_rect(dc, brush, metrics.primary.x, metrics.primary.y, metrics.primary.w, metrics.primary.h, sheet_col);
                     }
-                    if metrics.action_bar_h > 1.0 {
+                    if metrics.action_bar_h > 1.0 && !doc.encrypted {
                         dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                         self.draw_action_bar(dc, brush, rs, &active, ui, vault_root, &metrics);
                     }
@@ -2641,19 +2673,8 @@ impl ScreenPainter {
             }
             if ui.vault.open {
                 dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-                self.gpu = Some(gpu);
-                let g2 = self.gpu.take().unwrap();
-                self.draw_vault_drawer(&g2.dc, &g2.brush, g2.round_stroke.as_ref(), tabs, ui, vault_root, &metrics);
-                self.gpu = Some(g2);
-            } else {
-                self.gpu = Some(gpu);
+                self.draw_vault_drawer(dc, brush, rs, tabs, ui, vault_root, &metrics);
             }
-
-            // Continue using self.gpu safely
-            let g = self.gpu.take().unwrap();
-            let dc = &g.dc;
-            let brush = &g.brush;
-            let rs = g.round_stroke.as_ref();
 
             // 5. Status Bar (only in Source / Code / plain-file mode)
             if metrics.show_status_bar {
@@ -2713,10 +2734,15 @@ impl ScreenPainter {
             }
 
             let end_res = dc.EndDraw(None, None);
-            let pres_res = g.swap_chain.Present(0, DXGI_PRESENT(0));
-            let _ = g.dcomp.Commit();
-            self.gpu = Some(g);
-            end_res.is_ok() && pres_res.is_ok()
+            let pres_ok = if let Some(g) = self.gpu.take() {
+                let pr = g.swap_chain.Present(0, DXGI_PRESENT(0));
+                let _ = g.dcomp.Commit();
+                self.gpu = Some(g);
+                pr.is_ok()
+            } else {
+                false
+            };
+            end_res.is_ok() && pres_ok
         };
 
         if !draw_ok {
@@ -2809,8 +2835,9 @@ impl ScreenPainter {
         // Right controls: Search Pill | Share button | Theme toggle | _ □ ×
         let [cx_p, cy_p, cw_p, ch_p] = metrics.cmd_pill;
         if cw_p > 0.0 {
-            self.fill_rounded(dc, brush, cx_p, cy_p, cw_p, ch_p, 7.0, theme.input_bg);
-            self.stroke_rounded(dc, brush, cx_p, cy_p, cw_p, ch_p, 7.0, theme.border_subtle, 1.0);
+            let cmd_hov = ui.hover_region == HitRegion::TitleCommandPill;
+            self.fill_rounded(dc, brush, cx_p, cy_p, cw_p, ch_p, 7.0, if cmd_hov { theme.surface_hover } else { theme.input_bg });
+            self.stroke_rounded(dc, brush, cx_p, cy_p, cw_p, ch_p, 7.0, if cmd_hov { theme.border } else { theme.border_subtle }, 1.0);
             draw_icon(dc, brush, rs, IconKind::Search, cx_p + 13.0, cy_p + ch_p * 0.5, 12.0, theme.text_muted, 1.3);
             if let Some(ref sfmt) = self.ui_small_fmt {
                 self.draw_ui_text(dc, brush, sfmt, "Search or commands…", cx_p + 25.0, cy_p, cx_p + cw_p - 44.0, cy_p + ch_p, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -2819,16 +2846,19 @@ impl ScreenPainter {
         }
 
         let [sx, sy, sw, sh] = metrics.share_btn;
-        self.fill_rounded(dc, brush, sx, sy, sw, sh, 7.0, theme.surface_bg);
-        self.stroke_rounded(dc, brush, sx, sy, sw, sh, 7.0, theme.border_subtle, 1.0);
+        let s_open = ui.popover == PopoverKind::ShareMenu;
+        let s_hov = ui.hover_region == HitRegion::TitleShareBtn;
+        self.fill_rounded(dc, brush, sx, sy, sw, sh, 7.0, if s_open { theme.accent_soft } else if s_hov { theme.surface_hover } else { theme.surface_bg });
+        self.stroke_rounded(dc, brush, sx, sy, sw, sh, 7.0, if s_open { theme.accent } else { theme.border_subtle }, 1.0);
         draw_icon(dc, brush, rs, IconKind::Share, sx + 14.0, sy + sh * 0.5, 12.5, theme.accent, 1.35);
         if let Some(ref sfmt) = self.ui_small_fmt {
-            self.draw_ui_text(dc, brush, sfmt, "Share", sx + 23.0, sy, sx + sw - 6.0, sy + sh, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
+            self.draw_ui_text(dc, brush, sfmt, "Share", sx + 23.0, sy, sx + sw - 6.0, sy + sh, if s_open { theme.accent } else { theme.text }, DWRITE_TEXT_ALIGNMENT_LEADING);
         }
 
         let [tx, ty, tw, th] = metrics.theme_btn;
         let t_open = ui.popover == PopoverKind::ThemeMenu;
-        self.fill_rounded(dc, brush, tx, ty, tw, th, 7.0, if t_open { theme.accent_soft } else { theme.surface_bg });
+        let t_hov = ui.hover_region == HitRegion::TitleThemeBtn;
+        self.fill_rounded(dc, brush, tx, ty, tw, th, 7.0, if t_open { theme.accent_soft } else if t_hov { theme.surface_hover } else { theme.surface_bg });
         self.stroke_rounded(dc, brush, tx, ty, tw, th, 7.0, if t_open { theme.accent } else { theme.border_subtle }, 1.0);
         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         brush.SetColor(&theme.accent);
@@ -3016,6 +3046,9 @@ impl ScreenPainter {
                         self.fill_rect(dc, brush, pane.text_x, y, pane.text_area_w, blk.height, theme.table_header_bg);
                         self.fill_rect(dc, brush, pane.text_x, y, pane.text_area_w, 1.0, theme.border_subtle);
                     } else {
+                        if i % 2 == 1 {
+                            self.fill_rect(dc, brush, pane.text_x, y, pane.text_area_w, blk.height, D2D1_COLOR_F { a: theme.table_header_bg.a * 0.42, ..theme.table_header_bg });
+                        }
                         self.fill_rect(dc, brush, pane.text_x, y + blk.height - 1.0, pane.text_area_w, 1.0, theme.border_subtle);
                     }
                     self.fill_rect(dc, brush, pane.text_x, y, 1.0, blk.height, theme.border_subtle);
@@ -3184,7 +3217,15 @@ impl ScreenPainter {
                     } else if matches!(blk.kind, BlockKind::Bullet) {
                         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                         brush.SetColor(&theme.accent);
-                        dc.FillEllipse(&D2D1_ELLIPSE { point: pt(pane.text_x + blk.marker_x_rel + 6.0, y + self.font_size * 0.8), radiusX: 2.6, radiusY: 2.6 }, brush);
+                        let b_level = (blk.marker_x_rel / 14.0).round() as usize;
+                        let bc = pt(pane.text_x + blk.marker_x_rel + 6.0, y + self.font_size * 0.8);
+                        if b_level == 0 {
+                            dc.FillEllipse(&D2D1_ELLIPSE { point: bc, radiusX: 2.7, radiusY: 2.7 }, brush);
+                        } else if b_level == 1 {
+                            dc.DrawEllipse(&D2D1_ELLIPSE { point: bc, radiusX: 2.5, radiusY: 2.5 }, brush, 1.3, None);
+                        } else {
+                            dc.FillRectangle(&D2D_RECT_F { left: bc.X - 2.3, top: bc.Y - 2.3, right: bc.X + 2.3, bottom: bc.Y + 2.3 }, brush);
+                        }
                         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
                     } else if let BlockKind::Numbered { num } = blk.kind {
                         if let Some(ref sfmt) = self.ui_bold_fmt {
@@ -3613,8 +3654,19 @@ impl ScreenPainter {
         let q_w = w - 148.0;
         let q_x = x + 8.0;
         let q_y = y + 8.0;
+        let not_found = !ui.find.query.is_empty() && ui.find.matches.is_empty();
         self.fill_rounded(dc, brush, q_x, q_y, q_w, 28.0, 5.0, theme.input_bg);
-        self.stroke_rounded(dc, brush, q_x, q_y, q_w, 28.0, 5.0, if !ui.find.focus_replace { theme.accent } else { theme.border }, 1.0);
+        self.stroke_rounded(
+            dc,
+            brush,
+            q_x,
+            q_y,
+            q_w,
+            28.0,
+            5.0,
+            if not_found { theme.danger } else if !ui.find.focus_replace { theme.accent } else { theme.border },
+            1.1,
+        );
         let q_disp = if ui.find.query.is_empty() { "Find" } else { &ui.find.query };
         self.draw_ui_text(dc, brush, fmt, q_disp, q_x + 8.0, q_y, q_x + q_w - 50.0, q_y + 28.0, if ui.find.query.is_empty() { theme.text_muted } else { theme.text }, DWRITE_TEXT_ALIGNMENT_LEADING);
 

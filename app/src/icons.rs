@@ -11,6 +11,7 @@ use crate::screen_painter::pt;
 pub(crate) enum IconKind {
     Sidebar,
     VerticalTabs,
+    GridView,
     Notes,
     Folder,
     FolderPlus,
@@ -117,6 +118,12 @@ pub(crate) unsafe fn draw_icon(
             dc.DrawRoundedRectangle(&rrect(1.8, 2.2, 12.4, 3.0, 1.2), brush, stroke_w, round_stroke);
             dc.DrawRoundedRectangle(&rrect(1.8, 6.5, 9.6, 3.0, 1.2), brush, stroke_w, round_stroke);
             dc.DrawRoundedRectangle(&rrect(1.8, 10.8, 11.2, 3.0, 1.2), brush, stroke_w, round_stroke);
+        }
+        IconKind::GridView => {
+            dc.DrawRoundedRectangle(&rrect(2.2, 2.2, 4.8, 4.8, 1.2), brush, stroke_w, round_stroke);
+            dc.DrawRoundedRectangle(&rrect(9.0, 2.2, 4.8, 4.8, 1.2), brush, stroke_w, round_stroke);
+            dc.DrawRoundedRectangle(&rrect(2.2, 9.0, 4.8, 4.8, 1.2), brush, stroke_w, round_stroke);
+            dc.DrawRoundedRectangle(&rrect(9.0, 9.0, 4.8, 4.8, 1.2), brush, stroke_w, round_stroke);
         }
         IconKind::Notes | IconKind::FileText => {
             dc.DrawRoundedRectangle(&rrect(3.0, 2.0, 10.0, 12.0, 2.0), brush, stroke_w, round_stroke);

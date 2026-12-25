@@ -35,6 +35,8 @@ pub enum PopoverKind {
     MoveFolder,
     ThemeMenu,
     TablePicker,
+    InsertMenu,
+    NoteStyle,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -124,6 +126,7 @@ pub struct ContextMenuState {
 #[derive(Clone, Debug, Default)]
 pub struct VaultUiState {
     pub open: bool,
+    pub gallery_mode: bool,
     pub view: VaultView,
     pub active_folder: Option<String>,
     pub folders: Vec<VaultFolder>,
@@ -393,6 +396,7 @@ pub struct UiSnapshot {
     pub markdown_tint: bool,
     pub clean_markdown: bool,
     pub page_style: String,
+    pub sheet_tint: String,
     pub font_size: f32,
     pub active_tab: usize,
     pub vertical_tabs: bool,
@@ -412,6 +416,7 @@ pub struct UiSnapshot {
     pub hover_status: Option<StatusAction>,
     pub overlay: OverlayKind,
     pub popover: PopoverKind,
+    pub hover_region: HitRegion,
     pub table_pick: (usize, usize),
     pub hover_tooltip: Option<(&'static str, f32, f32)>,
     pub editing_caption_line: Option<usize>,
@@ -478,6 +483,8 @@ pub enum HitRegion {
     OverlayBody,
     // Pane 1: Folders & Navigation
     VaultNavView(VaultView),
+    VaultGalleryToggle,
+    VaultImportPdf,
     VaultFolderRow(usize),
     VaultFolderNew,
     VaultFolderRename(usize),
@@ -505,13 +512,12 @@ pub enum HitRegion {
     FmtNumbered,
     FmtChecklist,
     FmtQuote,
-    FmtSticky,
     FmtTable,
     FmtDivider,
-    FmtPhoto,
-    FmtPdf,
-    FmtSketch,
-    FmtVoice,
+    FmtInsertBtn,
+    InsertOption(u8),
+    StyleTemplate(u8),
+    StyleTint(u8),
     FmtNoteStyle,
     FmtFolderBtn,
     FmtPinBtn,
@@ -602,6 +608,9 @@ pub struct LayoutMetrics {
     pub share_btn: [f32; 4],
     pub theme_btn: [f32; 4],
     pub folder_btn: [f32; 4],
+    pub table_btn: [f32; 4],
+    pub insert_btn: [f32; 4],
+    pub style_btn: [f32; 4],
     pub find_rect: [f32; 4],
 }
 
@@ -652,6 +661,9 @@ impl Default for LayoutMetrics {
             share_btn: [0.0; 4],
             theme_btn: [0.0; 4],
             folder_btn: [0.0; 4],
+            table_btn: [0.0; 4],
+            insert_btn: [0.0; 4],
+            style_btn: [0.0; 4],
             find_rect: [0.0; 4],
         }
     }

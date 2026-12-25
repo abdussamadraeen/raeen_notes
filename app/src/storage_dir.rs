@@ -106,6 +106,7 @@ pub struct AppSettings {
     pub vault_open: bool,
     pub vertical_tabs: bool,
     pub page_style: String,
+    pub sheet_tint: String,
 }
 
 impl Default for AppSettings {
@@ -128,6 +129,7 @@ impl Default for AppSettings {
             vault_open: true,
             vertical_tabs: false,
             page_style: "blank".to_owned(),
+            sheet_tint: "default".to_owned(),
         }
     }
 }
@@ -198,6 +200,9 @@ impl AppSettings {
         if let Some(ps) = v.get("page_style").and_then(|x| x.as_str()) {
             s.page_style = ps.to_owned();
         }
+        if let Some(st) = v.get("sheet_tint").and_then(|x| x.as_str()) {
+            s.sheet_tint = st.to_owned();
+        }
         s
     }
 
@@ -224,6 +229,7 @@ impl AppSettings {
             m.insert("vault_dir".into(), Json::Str(d.clone()));
         }
         m.insert("page_style".into(), Json::Str(self.page_style.clone()));
+        m.insert("sheet_tint".into(), Json::Str(self.sheet_tint.clone()));
         m.insert("vault_open".into(), Json::Bool(self.vault_open));
         m.insert("vertical_tabs".into(), Json::Bool(self.vertical_tabs));
         let text = Json::Obj(m).to_json_string();

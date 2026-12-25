@@ -161,18 +161,17 @@ pub fn pdf_toolbar_buttons(pdf: &PdfTabState, pane: &PaneRect) -> Vec<PdfToolbar
         x += w + 3.0;
     }
 
-    // Right-aligned navigation, zoom, OCR & Save PDF
-    let mut rx = pane.x + pane.w - 12.0;
+    // Right-aligned navigation, page/zoom status pill (PdfCraft view_rail pattern), OCR & Save PDF
+    let mut rx = pane.x + pane.w - 10.0;
     for (w, label, reg, is_accent) in [
-        (76.0, "Save PDF", HitRegion::PdfSaveAnnotated, true),
-        (46.0, "OCR", HitRegion::PdfOcrPage, false),
-        (28.0, "+", HitRegion::PdfZoomIn, false),
-        (28.0, "-", HitRegion::PdfZoomOut, false),
-        (28.0, ">", HitRegion::PdfNextPage, false),
-        (28.0, "<", HitRegion::PdfPrevPage, false),
+        (70.0, "Save PDF", HitRegion::PdfSaveAnnotated, true),
+        (42.0, "OCR", HitRegion::PdfOcrPage, false),
+        (24.0, "+", HitRegion::PdfZoomIn, false),
+        (24.0, "-", HitRegion::PdfZoomOut, false),
+        (24.0, ">", HitRegion::PdfNextPage, false),
     ] {
         rx -= w;
-        if rx > x + 60.0 {
+        if rx > x + 6.0 {
             btns.push(PdfToolbarBtn {
                 x: rx,
                 y: by,
@@ -185,7 +184,24 @@ pub fn pdf_toolbar_buttons(pdf: &PdfTabState, pane: &PaneRect) -> Vec<PdfToolbar
                 accent: is_accent,
             });
         }
-        rx -= 5.0;
+        rx -= 3.0;
+    }
+    // Compact non-overlapping Page X/Y · Zoom% readout between `<` and `>`
+    let pill_w = 88.0;
+    if rx - pill_w - 28.0 > x + 4.0 {
+        rx -= pill_w + 3.0;
+        let prev_x = rx - 27.0;
+        btns.push(PdfToolbarBtn {
+            x: prev_x,
+            y: by,
+            w: 24.0,
+            h: bh,
+            region: HitRegion::PdfPrevPage,
+            label: "<",
+            swatch_rgb: None,
+            active: false,
+            accent: false,
+        });
     }
     btns
 }
@@ -279,6 +295,7 @@ impl ScreenPainter {
         scroll_y: f32,
         page_bmps: &[(u32, ID2D1Bitmap1)],
         dpi_scale: f32,
+        hover_region: HitRegion,
     ) {
         let theme = self.theme;
         // 1. Canvas backdrop
@@ -389,14 +406,19 @@ impl ScreenPainter {
         self.fill_rect(dc, brush, pane.x, pane.y + PDF_TOOLBAR_H - 1.0, pane.w, 1.0, theme.border_subtle);
 
         let btns = pdf_toolbar_buttons(pdf, pane);
+        let mut next_btn_x = None;
+        let mut prev_btn_x1 = None;
         for b in &btns {
+            if b.region == HitRegion::PdfNextPage { next_btn_x = Some(b.x); }
+            if b.region == HitRegion::PdfPrevPage { prev_btn_x1 = Some(b.x + b.w); }
+            let is_hov = hover_region == b.region;
             if let Some(rgb) = b.swatch_rgb {
                 dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 let cx = b.x + b.w * 0.5;
                 let cy = b.y + b.h * 0.5;
-                if b.active {
-                    brush.SetColor(&theme.text);
-                    dc.DrawEllipse(&D2D1_ELLIPSE { point: pt(cx, cy), radiusX: 9.5, radiusY: 9.5 }, brush, 1.6, None);
+                if b.active || is_hov {
+                    brush.SetColor(&if b.active { theme.text } else { theme.text_muted });
+                    dc.DrawEllipse(&D2D1_ELLIPSE { point: pt(cx, cy), radiusX: 9.5, radiusY: 9.5 }, brush, 1.5, None);
                 }
                 brush.SetColor(&hex(rgb, 1.0));
                 dc.FillEllipse(&D2D1_ELLIPSE { point: pt(cx, cy), radiusX: 6.8, radiusY: 6.8 }, brush);
@@ -406,6 +428,8 @@ impl ScreenPainter {
                     theme.accent
                 } else if b.active {
                     theme.accent_soft
+                } else if is_hov {
+                    theme.surface_hover
                 } else {
                     theme.input_bg
                 };
@@ -413,6 +437,8 @@ impl ScreenPainter {
                     hex(0xFFFFFF, 1.0)
                 } else if b.active {
                     theme.accent
+                } else if is_hov {
+                    theme.text
                 } else {
                     theme.text_secondary
                 };
@@ -426,21 +452,23 @@ impl ScreenPainter {
             }
         }
 
-        // Center page & zoom pill readout
-        if let Some(ref sfmt) = self.ui_micro_fmt {
-            let status = format!("Page {} / {}  •  {}%", pdf.current_page + 1, pdf.page_count, (pdf.zoom * 100.0).round() as i32);
-            self.draw_ui_text(
-                dc,
-                brush,
-                sfmt,
-                &status,
-                pane.x + pane.w * 0.5 - 80.0,
-                pane.y + 7.0,
-                pane.x + pane.w * 0.5 + 80.0,
-                pane.y + 37.0,
-                theme.text_muted,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-            );
+        // Non-overlapping Page / Zoom status pill cleanly placed between < and >
+        if let (Some(lx), Some(rx), Some(sfmt)) = (prev_btn_x1, next_btn_x, self.ui_micro_fmt.as_ref()) {
+            if rx > lx + 40.0 {
+                let status = format!("{}/{} · {}%", pdf.current_page + 1, pdf.page_count, (pdf.zoom * 100.0).round() as i32);
+                self.draw_ui_text(
+                    dc,
+                    brush,
+                    sfmt,
+                    &status,
+                    lx + 2.0,
+                    pane.y + 7.0,
+                    rx - 2.0,
+                    pane.y + 37.0,
+                    theme.text_muted,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                );
+            }
         }
     }
 }

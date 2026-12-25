@@ -231,6 +231,7 @@ pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
         markdown_tint: settings.markdown_tint,
         clean_markdown: settings.clean_markdown,
         page_style: settings.page_style.clone(),
+        sheet_tint: settings.sheet_tint.clone(),
         font_size: settings.font_size,
         active_tab: 0,
         vertical_tabs: settings.vertical_tabs,
@@ -250,6 +251,7 @@ pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
         hover_status: None,
         overlay: OverlayKind::None,
         popover: PopoverKind::None,
+        hover_region: HitRegion::None,
         table_pick: (3, 3),
         hover_tooltip: None,
         editing_caption_line: None,
@@ -724,6 +726,27 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let idx = st.editing_tab_idx();
                 st.tabs[idx].scroll_x = (st.tabs[idx].scroll_x + lines_delta * 24.0).max(0.0);
                 st.request_redraw();
+            } else if yd < 38.0 {
+                // Notepad++ TabBarPlus mouse-wheel ergonomics: Ctrl+Wheel switches tabs, Wheel scrolls overflowing tabs!
+                if ctrl_down() && st.tabs.len() > 1 {
+                    if delta < 0.0 {
+                        st.ui.active_tab = (st.ui.active_tab + 1) % st.tabs.len();
+                    } else {
+                        st.ui.active_tab = (st.ui.active_tab + st.tabs.len() - 1) % st.tabs.len();
+                    }
+                    st.ensure_tab_visible_in_strip(st.ui.active_tab);
+                    st.painter.invalidate_cache();
+                    st.refresh_active_note_meta();
+                    st.sync_window_title();
+                    st.request_redraw();
+                } else if m.show_tabs {
+                    if delta < 0.0 && st.ui.tab_scroll_idx + 1 < st.tabs.len() {
+                        st.ui.tab_scroll_idx += 1;
+                    } else if delta > 0.0 && st.ui.tab_scroll_idx > 0 {
+                        st.ui.tab_scroll_idx -= 1;
+                    }
+                    st.request_redraw();
+                }
             } else if st.ui.vertical_tabs && xd < m.vtabs_w {
                 let max_vt = (st.tabs.len() as f32 * 34.0 - 200.0).max(0.0);
                 st.ui.vtabs_scroll = (st.ui.vtabs_scroll + lines_delta * 34.0).clamp(0.0, max_vt);
@@ -736,8 +759,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let max_scroll = (st.ui.vault.notes.len() as f32 * 76.0 - 200.0).max(0.0);
                 st.ui.vault.drawer_scroll = (st.ui.vault.drawer_scroll + lines_delta * 38.0).clamp(0.0, max_scroll);
                 st.request_redraw();
-            } else if st.ui.vault.open && st.ui.vault.view == VaultView::Tasks {
-                let max_scroll = (st.ui.vault.tasks.len() as f32 * 46.0 - 200.0).max(0.0);
+            } else if st.ui.vault.open && (st.ui.vault.view == VaultView::Tasks || st.ui.vault.gallery_mode) {
+                let max_scroll = if st.ui.vault.gallery_mode {
+                    (st.ui.vault.notes.len() as f32 * 120.0).max(0.0)
+                } else {
+                    (st.ui.vault.tasks.len() as f32 * 46.0 - 200.0).max(0.0)
+                };
                 st.ui.vault.workspace_scroll = (st.ui.vault.workspace_scroll + lines_delta * 38.0).clamp(0.0, max_scroll);
                 st.request_redraw();
             } else if st.active_tab().pdf.is_some() {
@@ -870,7 +897,7 @@ impl WindowState {
             return;
         }
         for _ in 0..self.tabs.len() {
-            let m = self.painter.compute_metrics(self.ui.width, self.ui.height, &self.tabs, &self.ui);
+            let m = self.painter.compute_metrics(self.ui.width, self.ui.height, &self.tabs, &self.ui, &self.vault.vault_root);
             let drawn = m.tab_count_drawn.max(1);
             let last_drawn = self.ui.tab_scroll_idx + drawn - 1;
             if idx <= last_drawn || self.ui.tab_scroll_idx + 1 >= self.tabs.len() { break; }
@@ -1140,7 +1167,7 @@ impl WindowState {
         let prev = (
             (self.ui.hover_tab, self.ui.hover_tab_close, self.ui.hover_new_tab, self.ui.hover_tab_nav, self.ui.hover_caption, self.ui.hover_scroll),
             (self.ui.hover_status, self.ui.vault.hover_card, self.ui.vault.hover_folder, self.ui.vault.hover_nav),
-            (self.ui.table_pick, self.ui.hover_tooltip.map(|t| t.0)),
+            (self.ui.table_pick, self.ui.hover_tooltip.map(|t| t.0), self.ui.hover_region),
         );
         self.ui.hover_tab = None;
         self.ui.hover_tab_close = None;
@@ -1152,7 +1179,18 @@ impl WindowState {
         self.ui.vault.hover_card = None;
         self.ui.vault.hover_folder = None;
         self.ui.vault.hover_nav = None;
-        self.ui.hover_tooltip = crate::note_chrome::chrome_tooltip(hit)
+        let effective_hit = if matches!(hit, HitRegion::EditorPane(_)) && self.active_tab().pdf.is_some() {
+            let pdf_pane = self.painter.last_metrics.pdf_pane(self.ui.width);
+            self.active_tab()
+                .pdf
+                .as_ref()
+                .and_then(|p| crate::pdf_painter::hit_test_pdf_toolbar(x, y, p, &pdf_pane))
+                .unwrap_or(hit)
+        } else {
+            hit
+        };
+        self.ui.hover_region = effective_hit;
+        self.ui.hover_tooltip = crate::note_chrome::chrome_tooltip(effective_hit)
             .map(|lbl| (lbl, x, if y < 40.0 { 44.0 } else { y + 20.0 }));
 
         let cursor_id = match hit {
@@ -1193,7 +1231,7 @@ impl WindowState {
         let next = (
             (self.ui.hover_tab, self.ui.hover_tab_close, self.ui.hover_new_tab, self.ui.hover_tab_nav, self.ui.hover_caption, self.ui.hover_scroll),
             (self.ui.hover_status, self.ui.vault.hover_card, self.ui.vault.hover_folder, self.ui.vault.hover_nav),
-            (self.ui.table_pick, self.ui.hover_tooltip.map(|t| t.0)),
+            (self.ui.table_pick, self.ui.hover_tooltip.map(|t| t.0), self.ui.hover_region),
         );
         if prev != next { self.request_redraw(); }
     }
@@ -1219,7 +1257,12 @@ impl WindowState {
                     | HitRegion::TitleThemeBtn
                     | HitRegion::FmtFolderBtn
                     | HitRegion::FmtTable
+                    | HitRegion::FmtInsertBtn
+                    | HitRegion::FmtNoteStyle
                     | HitRegion::TableGridPick(_, _)
+                    | HitRegion::InsertOption(_)
+                    | HitRegion::StyleTemplate(_)
+                    | HitRegion::StyleTint(_)
                     | HitRegion::ShareExportPdf
                     | HitRegion::ShareCopyImage
                     | HitRegion::ShareSaveImage
@@ -2122,6 +2165,9 @@ impl WindowState {
             let tr = lt.trim_start();
             let is_list = tr.starts_with("- ")
                 || tr.starts_with("* ")
+                || tr.starts_with("- [ ] ")
+                || tr.starts_with("- [x] ")
+                || tr.starts_with("- [X] ")
                 || slate_core::parse_numbered_prefix(tr).is_some();
             if is_list {
                 let ls = self.active_tab().engine.line_start_byte(line);
@@ -4199,7 +4245,6 @@ impl WindowState {
             HitRegion::FmtNumbered => self.toggle_line_prefix("1. "),
             HitRegion::FmtChecklist => self.toggle_line_prefix("- [ ] "),
             HitRegion::FmtQuote => self.toggle_line_prefix("> "),
-            HitRegion::FmtSticky => self.run_command("sticky_note"),
             HitRegion::FmtTable => {
                 self.ui.popover = if self.ui.popover == PopoverKind::TablePicker {
                     PopoverKind::None
@@ -4220,11 +4265,49 @@ impl WindowState {
                 let eol = self.active_tab().line_ending.as_str().to_owned();
                 self.insert_user_text(&format!("{eol}---{eol}"));
             }
-            HitRegion::FmtPhoto => self.dialog_pick_image(),
-            HitRegion::FmtPdf => self.dialog_import_pdf(),
-            HitRegion::FmtSketch => self.run_command("open_sketch"),
-            HitRegion::FmtNoteStyle => self.run_command("page_style"),
-            HitRegion::FmtVoice => self.toggle_voice_memo(),
+            HitRegion::FmtInsertBtn => {
+                self.ui.popover = if self.ui.popover == PopoverKind::InsertMenu {
+                    PopoverKind::None
+                } else {
+                    PopoverKind::InsertMenu
+                };
+                self.request_redraw();
+            }
+            HitRegion::InsertOption(idx) => {
+                self.ui.popover = PopoverKind::None;
+                match idx {
+                    0 => self.dialog_import_pdf(),
+                    1 => self.toggle_voice_memo(),
+                    2 => self.dialog_pick_image(),
+                    3 => self.run_command("open_sketch"),
+                    4 => self.run_command("sticky_note"),
+                    5 => {
+                        self.ui.popover = PopoverKind::TablePicker;
+                        self.request_redraw();
+                    }
+                    _ => {}
+                }
+            }
+            HitRegion::FmtNoteStyle => {
+                self.ui.popover = if self.ui.popover == PopoverKind::NoteStyle {
+                    PopoverKind::None
+                } else {
+                    PopoverKind::NoteStyle
+                };
+                self.request_redraw();
+            }
+            HitRegion::StyleTemplate(idx) => {
+                let ps = match idx { 1 => "ruled", 2 => "grid", 3 => "dots", _ => "blank" };
+                self.ui.page_style = ps.to_owned();
+                self.settings.page_style = ps.to_owned();
+                self.request_redraw();
+            }
+            HitRegion::StyleTint(idx) => {
+                let st = match idx { 1 => "cream", 2 => "sky", 3 => "sage", 4 => "rose", 5 => "slate", _ => "default" };
+                self.ui.sheet_tint = st.to_owned();
+                self.settings.sheet_tint = st.to_owned();
+                self.request_redraw();
+            }
             HitRegion::FmtPinBtn => {
                 let pinned = self.ui.vault.active_note_meta.as_ref().map(|m| m.pinned).unwrap_or(false);
                 self.set_active_note_frontmatter("pinned", if pinned { None } else { Some("true") });
@@ -4232,7 +4315,17 @@ impl WindowState {
             HitRegion::FmtLockBtn => self.open_lock_modal(),
             HitRegion::FmtSourceBtn => self.toggle_source_mode(),
             // Folders & Notes Sidebars
-            HitRegion::VaultNewNote => self.create_new_vault_note(),
+            HitRegion::VaultNewNote => {
+                self.ui.vault.gallery_mode = false;
+                self.create_new_vault_note();
+            }
+            HitRegion::VaultImportPdf => self.dialog_import_pdf(),
+            HitRegion::VaultGalleryToggle => {
+                self.ui.vault.gallery_mode = !self.ui.vault.gallery_mode;
+                self.ui.vault.workspace_scroll = 0.0;
+                self.painter.invalidate_cache();
+                self.request_redraw();
+            }
             HitRegion::VaultNavView(v) => {
                 self.ui.vault.view = v;
                 if v != VaultView::Folder { self.ui.vault.active_folder = None; }
@@ -4299,7 +4392,10 @@ impl WindowState {
                 }
             }
             HitRegion::VaultCard(idx) => {
-                if let Some(n) = self.ui.vault.notes.get(idx).cloned() { self.open_vault_note(&n.abs_path); }
+                if let Some(n) = self.ui.vault.notes.get(idx).cloned() {
+                    self.ui.vault.gallery_mode = false;
+                    self.open_vault_note(&n.abs_path);
+                }
             }
             HitRegion::VaultCardPin(idx) => {
                 if let Some(n) = self.ui.vault.notes.get(idx).cloned() {
