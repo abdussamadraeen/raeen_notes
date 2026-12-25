@@ -250,6 +250,9 @@ pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
         hover_status: None,
         overlay: OverlayKind::None,
         popover: PopoverKind::None,
+        table_pick: (3, 3),
+        hover_tooltip: None,
+        editing_caption_line: None,
         overlay_input: String::new(),
         palette_selected: 0,
         find: Default::default(),
@@ -1137,6 +1140,7 @@ impl WindowState {
         let prev = (
             (self.ui.hover_tab, self.ui.hover_tab_close, self.ui.hover_new_tab, self.ui.hover_tab_nav, self.ui.hover_caption, self.ui.hover_scroll),
             (self.ui.hover_status, self.ui.vault.hover_card, self.ui.vault.hover_folder, self.ui.vault.hover_nav),
+            (self.ui.table_pick, self.ui.hover_tooltip.map(|t| t.0)),
         );
         self.ui.hover_tab = None;
         self.ui.hover_tab_close = None;
@@ -1148,8 +1152,14 @@ impl WindowState {
         self.ui.vault.hover_card = None;
         self.ui.vault.hover_folder = None;
         self.ui.vault.hover_nav = None;
+        self.ui.hover_tooltip = crate::note_chrome::chrome_tooltip(hit)
+            .map(|lbl| (lbl, x, if y < 40.0 { 44.0 } else { y + 20.0 }));
 
         let cursor_id = match hit {
+            HitRegion::TableGridPick(c, r) => {
+                self.ui.table_pick = (c, r);
+                IDC_HAND
+            }
             HitRegion::Tab(i) => { self.ui.hover_tab = Some(i); IDC_ARROW }
             HitRegion::TabClose(i) => { self.ui.hover_tab = Some(i); self.ui.hover_tab_close = Some(i); IDC_ARROW }
             HitRegion::NewTab => { self.ui.hover_new_tab = true; IDC_ARROW }
@@ -1183,6 +1193,7 @@ impl WindowState {
         let next = (
             (self.ui.hover_tab, self.ui.hover_tab_close, self.ui.hover_new_tab, self.ui.hover_tab_nav, self.ui.hover_caption, self.ui.hover_scroll),
             (self.ui.hover_status, self.ui.vault.hover_card, self.ui.vault.hover_folder, self.ui.vault.hover_nav),
+            (self.ui.table_pick, self.ui.hover_tooltip.map(|t| t.0)),
         );
         if prev != next { self.request_redraw(); }
     }
@@ -1207,6 +1218,8 @@ impl WindowState {
                 HitRegion::TitleShareBtn
                     | HitRegion::TitleThemeBtn
                     | HitRegion::FmtFolderBtn
+                    | HitRegion::FmtTable
+                    | HitRegion::TableGridPick(_, _)
                     | HitRegion::ShareExportPdf
                     | HitRegion::ShareCopyImage
                     | HitRegion::ShareSaveImage
@@ -1230,6 +1243,7 @@ impl WindowState {
                     | HitRegion::NewTab
                     | HitRegion::TabScrollLeft
                     | HitRegion::VaultToggleBtn
+                    | HitRegion::VertTabsToggleBtn
                     | HitRegion::VaultNavView(_)
                     | HitRegion::VaultFolderRow(_)
                     | HitRegion::VaultCard(_)
@@ -1755,7 +1769,7 @@ impl WindowState {
                     _ => return false,
                 }
             }
-            OverlayKind::QuickCapture | OverlayKind::LockNote | OverlayKind::UnlockNote | OverlayKind::NewFolder | OverlayKind::RenameFolder => match vk {
+            OverlayKind::QuickCapture | OverlayKind::LockNote | OverlayKind::UnlockNote | OverlayKind::NewFolder | OverlayKind::RenameFolder | OverlayKind::ImageCaption => match vk {
                 VK_RETURN => { self.submit_modal_input(); return true; }
                 VK_BACK => { self.ui.overlay_input.pop(); self.request_redraw(); return true; }
                 _ => return false,
@@ -1842,7 +1856,7 @@ impl WindowState {
                 self.ui.palette_selected = 0;
                 self.request_redraw();
             }
-            OverlayKind::QuickCapture | OverlayKind::LockNote | OverlayKind::UnlockNote | OverlayKind::NewFolder | OverlayKind::RenameFolder => {
+            OverlayKind::QuickCapture | OverlayKind::LockNote | OverlayKind::UnlockNote | OverlayKind::NewFolder | OverlayKind::RenameFolder | OverlayKind::ImageCaption => {
                 self.ui.overlay_input.push(ch);
                 self.request_redraw();
             }
@@ -2000,6 +2014,18 @@ impl WindowState {
 
     fn insert_newline(&mut self) {
         if self.active_tab().read_only { return; }
+        // If caret sits right before closing `**`, `*`, `==`, `~~`, or `` ` ``,
+        // jump past the closing marker BEFORE inserting newline so `**bold\n**` never splits!
+        if !self.active_tab().has_selection() && self.active_tab().is_markdown {
+            let tab = self.active_tab_mut();
+            let (line_i, col_b) = tab.engine.byte_to_line_col(tab.cursor);
+            let lt = tab.engine.line_text(line_i);
+            let adv = slate_core::inline_close_advance(&lt, col_b);
+            if adv > 0 {
+                tab.cursor = (tab.cursor + adv).min(tab.engine.len_bytes());
+                tab.anchor = tab.cursor;
+            }
+        }
         let (eol, action) = {
             let tab = self.active_tab();
             let eol = tab.line_ending.as_str();
@@ -2087,6 +2113,36 @@ impl WindowState {
                         return;
                     }
                 }
+            }
+        }
+        // MS Word–style Tab / Shift+Tab indentation for Markdown list items
+        if !self.active_tab().has_selection() && self.active_tab().is_markdown {
+            let (line, _) = self.active_tab().engine.byte_to_line_col(self.active_tab().cursor);
+            let lt = self.active_tab().engine.line_text(line);
+            let tr = lt.trim_start();
+            let is_list = tr.starts_with("- ")
+                || tr.starts_with("* ")
+                || slate_core::parse_numbered_prefix(tr).is_some();
+            if is_list {
+                let ls = self.active_tab().engine.line_start_byte(line);
+                let tab = self.active_tab_mut();
+                if shift {
+                    let lead = lt.bytes().take_while(|&b| b == b' ').count().min(2);
+                    if lead > 0 {
+                        tab.engine.delete_range(ls, ls + lead);
+                        tab.cursor = tab.cursor.saturating_sub(lead).max(ls);
+                        tab.anchor = tab.cursor;
+                    }
+                } else {
+                    tab.engine.insert(ls, "  ");
+                    tab.cursor += 2;
+                    tab.anchor = tab.cursor;
+                }
+                tab.revision += 1;
+                tab.history.record(tab.engine.clone(), tab.cursor, tab.anchor, "Indent List", CoalesceKind::None);
+                self.arm_wal_timer();
+                self.request_redraw();
+                return;
             }
         }
         let unit = if self.settings.use_spaces { " ".repeat(self.settings.tab_size) } else { "\t".to_owned() };
@@ -2520,7 +2576,7 @@ impl WindowState {
                 self.ui.overlay_input.push_str(&digits);
                 self.request_redraw();
             }
-            OverlayKind::QuickCapture | OverlayKind::NewFolder | OverlayKind::RenameFolder => {
+            OverlayKind::QuickCapture | OverlayKind::NewFolder | OverlayKind::RenameFolder | OverlayKind::ImageCaption => {
                 self.ui.overlay_input.push_str(&txt.replace(['\r', '\n'], " "));
                 self.request_redraw();
             }
@@ -3994,6 +4050,32 @@ impl WindowState {
                 }
                 self.request_redraw();
             }
+            OverlayKind::ImageCaption => {
+                self.ui.overlay = OverlayKind::None;
+                self.ui.overlay_input.clear();
+                if let Some(li) = self.ui.editing_caption_line.take() {
+                    let tab = self.active_tab_mut();
+                    if li < tab.engine.line_count() {
+                        let lt = tab.engine.line_text(li);
+                        if let Some((alt_raw, target)) = parse_media_embed(lt.trim()) {
+                            let mut attrs = parse_media_attrs(alt_raw);
+                            attrs.alt = text;
+                            let new_line = format_media_embed(&attrs, target);
+                            let ls = tab.engine.line_start_byte(li);
+                            let le = tab.engine.line_end_byte(li, false);
+                            let end = tab.engine.replace(ls, le, &new_line);
+                            tab.cursor = end;
+                            tab.anchor = end;
+                            tab.revision += 1;
+                            tab.history.record(tab.engine.clone(), end, end, "Edit Caption", CoalesceKind::None);
+                            self.arm_wal_timer();
+                            self.painter.invalidate_cache();
+                            self.show_toast("Caption updated");
+                        }
+                    }
+                }
+                self.request_redraw();
+            }
             OverlayKind::QuickCapture => {
                 if text.is_empty() {
                     self.ui.overlay = OverlayKind::None;
@@ -4118,7 +4200,22 @@ impl WindowState {
             HitRegion::FmtChecklist => self.toggle_line_prefix("- [ ] "),
             HitRegion::FmtQuote => self.toggle_line_prefix("> "),
             HitRegion::FmtSticky => self.run_command("sticky_note"),
-            HitRegion::FmtTable => self.insert_table_template(),
+            HitRegion::FmtTable => {
+                self.ui.popover = if self.ui.popover == PopoverKind::TablePicker {
+                    PopoverKind::None
+                } else {
+                    PopoverKind::TablePicker
+                };
+                self.request_redraw();
+            }
+            HitRegion::TableGridPick(cols, rows) => {
+                self.ui.popover = PopoverKind::None;
+                let eol = self.active_tab().line_ending.as_str().to_owned();
+                let raw_tbl = slate_core::build_markdown_table(cols, rows);
+                let tbl = if eol == "\n" { raw_tbl } else { raw_tbl.replace('\n', &eol) };
+                self.insert_user_text(&format!("{eol}{tbl}"));
+                self.show_toast(format!("Inserted {cols}×{rows} Table"));
+            }
             HitRegion::FmtDivider => {
                 let eol = self.active_tab().line_ending.as_str().to_owned();
                 self.insert_user_text(&format!("{eol}---{eol}"));
@@ -4648,6 +4745,40 @@ impl WindowState {
         self.ui.popover = PopoverKind::None;
         let hit = self.painter.hit_test_chrome(x, y, self.ui.width, self.ui.height, &self.tabs, &self.ui, &self.vault.vault_root);
         match hit {
+            HitRegion::DragBar | HitRegion::Tab(_) | HitRegion::TabClose(_) | HitRegion::VaultToggleBtn | HitRegion::VertTabsToggleBtn => {
+                let tab_opt = match hit {
+                    HitRegion::Tab(i) | HitRegion::TabClose(i) => Some(i),
+                    _ => None,
+                };
+                let mut items = vec![
+                    ContextMenuItem { action_id: "new_tab", label: "New Note Tab", shortcut: "Ctrl+N", danger: false },
+                ];
+                if tab_opt.is_some() {
+                    items.push(ContextMenuItem { action_id: "close_tab", label: "Close Tab", shortcut: "Ctrl+W", danger: false });
+                }
+                items.push(ContextMenuItem {
+                    action_id: "toggle_vtabs",
+                    label: if self.ui.vertical_tabs { "Turn off vertical tabs" } else { "Turn on vertical tabs" },
+                    shortcut: "Ctrl+Alt+V",
+                    danger: false,
+                });
+                items.push(ContextMenuItem {
+                    action_id: "toggle_vault",
+                    label: if self.ui.vault.open { "Hide folders sidebar" } else { "Show folders sidebar" },
+                    shortcut: "Ctrl+\\",
+                    danger: false,
+                });
+                items.push(ContextMenuItem { action_id: "toggle_source", label: "Toggle Source / Clean", shortcut: "Ctrl+Alt+M", danger: false });
+                items.push(ContextMenuItem { action_id: "cycle_theme", label: "Switch Theme", shortcut: "Ctrl+Shift+T", danger: false });
+                items.push(ContextMenuItem { action_id: "save", label: "Save", shortcut: "Ctrl+S", danger: false });
+                self.ui.context_menu = ContextMenuState {
+                    open: true,
+                    x,
+                    y,
+                    kind: ContextMenuKind::TitleBar(tab_opt),
+                    items,
+                };
+            }
             HitRegion::VaultCard(idx) | HitRegion::VaultCardPin(idx) | HitRegion::VaultCardTrash(idx) => {
                 let Some(n) = self.ui.vault.notes.get(idx) else { return };
                 self.ui.context_menu = ContextMenuState {
@@ -4680,15 +4811,23 @@ impl WindowState {
             }
             HitRegion::EditorPane(0) => {
                 let mut img_line = None;
+                let mut tbl_hit = None;
                 if self.is_rich_active() {
-                    let tab_copy = self.active_tab().clone();
-                    let ui_copy = self.ui.clone();
-                    let vr = self.vault.vault_root.clone();
-                    if let Some(RichHitResult::Image { line_idx, .. }) =
-                        self.painter.hit_test_rich_doc(x, y, &tab_copy, &ui_copy, &vr)
-                    {
-                        self.ui.selected_media_line = Some(line_idx);
-                        img_line = Some(line_idx);
+                    let idx = self.editing_tab_idx();
+                    match self.painter.hit_test_rich_doc(x, y, &self.tabs[idx], &self.ui, &self.vault.vault_root) {
+                        Some(RichHitResult::Image { line_idx, .. }) => {
+                            self.ui.selected_media_line = Some(line_idx);
+                            img_line = Some(line_idx);
+                        }
+                        Some(RichHitResult::TextByte { byte_pos }) => {
+                            let (li, col_b) = self.tabs[idx].engine.byte_to_line_col(byte_pos);
+                            let lt = self.tabs[idx].engine.line_text(li);
+                            if lt.trim_start().starts_with('|') {
+                                let col_i = lt[..col_b.min(lt.len())].matches('|').count().saturating_sub(1);
+                                tbl_hit = Some((li, col_i));
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 if let Some(li) = img_line {
@@ -4698,15 +4837,31 @@ impl WindowState {
                         y,
                         kind: ContextMenuKind::ImageLine(li),
                         items: vec![
+                            ContextMenuItem { action_id: "caption", label: "Edit Caption…", shortcut: "", danger: false },
+                            ContextMenuItem { action_id: "fullscreen", label: "Open Fullscreen", shortcut: "", danger: false },
                             ContextMenuItem { action_id: "size_s", label: "Size: Small (260px)", shortcut: "", danger: false },
                             ContextMenuItem { action_id: "size_m", label: "Size: Medium (440px)", shortcut: "", danger: false },
                             ContextMenuItem { action_id: "size_l", label: "Size: Large (640px)", shortcut: "", danger: false },
+                            ContextMenuItem { action_id: "size_full", label: "Size: Full Width", shortcut: "", danger: false },
                             ContextMenuItem { action_id: "align_left", label: "Align Left", shortcut: "", danger: false },
                             ContextMenuItem { action_id: "align_center", label: "Align Center", shortcut: "", danger: false },
                             ContextMenuItem { action_id: "ocr_img", label: "Copy Text (OCR)", shortcut: "", danger: false },
                             ContextMenuItem { action_id: "copy_img", label: "Copy Image", shortcut: "Ctrl+C", danger: false },
                             ContextMenuItem { action_id: "save_img", label: "Save Image As…", shortcut: "", danger: false },
                             ContextMenuItem { action_id: "delete_img", label: "Delete Image", shortcut: "Del", danger: true },
+                        ],
+                    };
+                } else if let Some((ti, col_i)) = tbl_hit {
+                    self.ui.context_menu = ContextMenuState {
+                        open: true,
+                        x,
+                        y,
+                        kind: ContextMenuKind::TableLine(ti, col_i),
+                        items: vec![
+                            ContextMenuItem { action_id: "add_row", label: "Insert Row Below", shortcut: "", danger: false },
+                            ContextMenuItem { action_id: "add_col", label: "Insert Column Right", shortcut: "", danger: false },
+                            ContextMenuItem { action_id: "del_row", label: "Delete Row", shortcut: "", danger: true },
+                            ContextMenuItem { action_id: "del_col", label: "Delete Column", shortcut: "", danger: true },
                         ],
                     };
                 } else {
@@ -4719,8 +4874,10 @@ impl WindowState {
                             ContextMenuItem { action_id: "cut", label: "Cut", shortcut: "Ctrl+X", danger: false },
                             ContextMenuItem { action_id: "copy", label: "Copy", shortcut: "Ctrl+C", danger: false },
                             ContextMenuItem { action_id: "paste", label: "Paste", shortcut: "Ctrl+V", danger: false },
+                            ContextMenuItem { action_id: "bold", label: "Bold", shortcut: "Ctrl+B", danger: false },
+                            ContextMenuItem { action_id: "italic", label: "Italic", shortcut: "Ctrl+I", danger: false },
                             ContextMenuItem { action_id: "highlight", label: "Highlight", shortcut: "", danger: false },
-                            ContextMenuItem { action_id: "table", label: "Insert Table (3×3)", shortcut: "", danger: false },
+                            ContextMenuItem { action_id: "table", label: "Insert Table…", shortcut: "", danger: false },
                             ContextMenuItem { action_id: "sticky", label: "Insert Sticky Note", shortcut: "", danger: false },
                             ContextMenuItem { action_id: "page_style", label: "Note Style (Blank / Ruled / Grid / Dots)", shortcut: "", danger: false },
                             ContextMenuItem { action_id: "export_pdf", label: "Export as PDF…", shortcut: "", danger: false },
@@ -4765,9 +4922,12 @@ impl WindowState {
                 _ => {}
             },
             ContextMenuKind::ImageLine(li) => match item.action_id {
+                "caption" => self.apply_image_action(li, ImageAction::EditCaption),
+                "fullscreen" => self.apply_image_action(li, ImageAction::OpenFullscreen),
                 "size_s" => self.apply_image_action(li, ImageAction::Small),
                 "size_m" => self.apply_image_action(li, ImageAction::Medium),
                 "size_l" => self.apply_image_action(li, ImageAction::Large),
+                "size_full" => self.apply_image_action(li, ImageAction::Full),
                 "align_left" => self.apply_image_action(li, ImageAction::AlignLeft),
                 "align_center" => self.apply_image_action(li, ImageAction::AlignCenter),
                 "ocr_img" => self.apply_image_action(li, ImageAction::Ocr),
@@ -4776,12 +4936,52 @@ impl WindowState {
                 "delete_img" => self.apply_image_action(li, ImageAction::Delete),
                 _ => {}
             },
+            ContextMenuKind::TableLine(li, col_i) => {
+                let op = item.action_id;
+                let eol = self.active_tab().line_ending.as_str().to_owned();
+                let all_lines: Vec<String> = (0..self.active_tab().engine.line_count())
+                    .map(|i| self.active_tab().engine.line_text(i))
+                    .collect();
+                if let Some((b_start, b_end, new_lines)) =
+                    slate_core::table_modify_row_col(&all_lines, li, col_i, op)
+                {
+                    let tab = self.active_tab_mut();
+                    let bs = tab.engine.line_start_byte(b_start);
+                    let be = tab.engine.line_end_byte(b_end - 1, false);
+                    let rep = new_lines.join(&eol);
+                    let end = tab.engine.replace(bs, be, &rep);
+                    tab.cursor = bs.min(end);
+                    tab.anchor = tab.cursor;
+                    tab.revision += 1;
+                    tab.history.record(tab.engine.clone(), tab.cursor, tab.anchor, "Edit Table", CoalesceKind::None);
+                    self.arm_wal_timer();
+                    self.painter.invalidate_cache();
+                    self.request_redraw();
+                } else {
+                    self.show_toast("Cannot remove last/separator row");
+                }
+            }
+            ContextMenuKind::TitleBar(tab_opt) => match item.action_id {
+                "new_tab" => self.new_tab(false),
+                "close_tab" => self.close_tab(tab_opt.unwrap_or(self.ui.active_tab)),
+                "toggle_vtabs" => self.toggle_vertical_tabs(),
+                "toggle_vault" => self.toggle_vault(),
+                "toggle_source" => self.toggle_source_mode(),
+                "cycle_theme" => self.set_theme(self.theme_kind.next()),
+                "save" => { self.save_active(); }
+                _ => {}
+            },
             ContextMenuKind::Editor => match item.action_id {
                 "cut" => self.cut_selection(),
                 "copy" => self.copy_selection(),
                 "paste" => self.paste_clipboard(),
+                "bold" => self.toggle_inline_wrap("**"),
+                "italic" => self.toggle_inline_wrap("*"),
                 "highlight" => self.toggle_inline_wrap("=="),
-                "table" => self.insert_table_template(),
+                "table" => {
+                    self.ui.popover = PopoverKind::TablePicker;
+                    self.request_redraw();
+                }
                 "sticky" => self.run_command("sticky_note"),
                 "page_style" => self.run_command("page_style"),
                 "export_pdf" => self.export_active_to_pdf(),
@@ -4858,6 +5058,33 @@ impl WindowState {
 
     fn apply_image_action(&mut self, line_idx: usize, action: ImageAction) {
         match action {
+            ImageAction::EditCaption => {
+                let tab = self.active_tab();
+                let cur_alt = if line_idx < tab.engine.line_count() {
+                    let lt = tab.engine.line_text(line_idx);
+                    parse_media_embed(lt.trim())
+                        .map(|(a, _)| parse_media_attrs(a).alt)
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                self.ui.editing_caption_line = Some(line_idx);
+                self.ui.overlay_input = cur_alt;
+                self.ui.overlay = OverlayKind::ImageCaption;
+                self.request_redraw();
+            }
+            ImageAction::OpenFullscreen => {
+                let tab = self.active_tab();
+                if line_idx < tab.engine.line_count() {
+                    let lt = tab.engine.line_text(line_idx);
+                    if let Some((_a, target)) = parse_media_embed(lt.trim()) {
+                        let abs = resolve_note_asset(tab.path.as_deref(), &self.vault.vault_root, target);
+                        self.ui.vault.lightbox_path = Some(abs);
+                        self.ui.overlay = OverlayKind::ImageLightbox;
+                        self.request_redraw();
+                    }
+                }
+            }
             ImageAction::Small => self.commit_image_attrs(line_idx, Some(260), None),
             ImageAction::Medium => self.commit_image_attrs(line_idx, Some(440), None),
             ImageAction::Large => self.commit_image_attrs(line_idx, Some(640), None),

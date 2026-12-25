@@ -827,6 +827,194 @@ pub fn smart_enter_continuation(line: &str) -> Option<String> {
     Some(ws)
 }
 
+/// Detects whether `col_b` sits inside balanced `**bold**`, `*italic*`, or `==highlight==`
+/// (including empty `**|**`, `*|*`, or `==|==` immediately after toggling formatting).
+pub fn inline_styles_at_cursor(line: &str, col_b: usize) -> (bool, bool, bool) {
+    let c = col_b.min(line.len());
+    let has_enclosing = |marker: &str| -> bool {
+        let mlen = marker.len();
+        let bytes = line.as_bytes();
+        let mbytes = marker.as_bytes();
+        let mut i = 0usize;
+        while i + mlen <= bytes.len() {
+            let matches_marker = bytes[i..].starts_with(mbytes)
+                && (marker != "*"
+                    || (!bytes[i..].starts_with(b"**")
+                        && (i == 0 || bytes[i - 1] != b'*')));
+            if matches_marker {
+                let inner_start = i + mlen;
+                if let Some(rel) = line[inner_start..].find(marker) {
+                    let close_start = inner_start + rel;
+                    let valid_close = marker != "*"
+                        || (!bytes[close_start..].starts_with(b"**")
+                            && (close_start == 0 || bytes[close_start - 1] != b'*'));
+                    if valid_close {
+                        let close_end = close_start + mlen;
+                        if c >= inner_start && c <= close_start {
+                            return true;
+                        }
+                        i = close_end;
+                        continue;
+                    }
+                }
+            }
+            if let Some(ch) = line[i..].chars().next() {
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        false
+    };
+    (has_enclosing("**"), has_enclosing("*"), has_enclosing("=="))
+}
+
+/// When pressing Enter right before closing inline markers (`**`, `==`, `~~`, `*`, `` ` ``),
+/// returns how many bytes to jump past them so Enter never splits `**bold\n**` across lines!
+pub fn inline_close_advance(line: &str, col_b: usize) -> usize {
+    let mut cur = col_b.min(line.len());
+    let start = cur;
+    for _ in 0..4 {
+        let rest = &line[cur..];
+        let before = &line[..cur];
+        if rest.starts_with("**") && before.contains("**") {
+            cur += 2;
+        } else if rest.starts_with("==") && before.contains("==") {
+            cur += 2;
+        } else if rest.starts_with("~~") && before.contains("~~") {
+            cur += 2;
+        } else if rest.starts_with('*')
+            && !rest.starts_with("**")
+            && before.bytes().any(|b| b == b'*')
+        {
+            cur += 1;
+        } else if rest.starts_with('`') && before.contains('`') {
+            cur += 1;
+        } else {
+            break;
+        }
+    }
+    cur - start
+}
+
+/// Generates a clean Markdown table with `cols × rows` (`rows` includes the header row).
+pub fn build_markdown_table(cols: usize, rows: usize) -> String {
+    let c = cols.clamp(1, 12);
+    let r = rows.clamp(1, 20);
+    let mut out = String::new();
+    out.push('|');
+    for i in 1..=c {
+        out.push_str(&format!(" Col {i} |"));
+    }
+    out.push('\n');
+    out.push('|');
+    for _ in 0..c {
+        out.push_str(" --- |");
+    }
+    out.push('\n');
+    for _ in 1..r {
+        out.push('|');
+        for _ in 0..c {
+            out.push_str("     |");
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn parse_table_cells(line: &str) -> Vec<String> {
+    let tr = line.trim();
+    let inner = tr.strip_prefix('|').unwrap_or(tr);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    inner.split('|').map(|s| s.trim().to_owned()).collect()
+}
+
+fn format_table_row(cells: &[String]) -> String {
+    let mut out = String::from("|");
+    for cell in cells {
+        if cell.is_empty() {
+            out.push_str("     |");
+        } else {
+            out.push(' ');
+            out.push_str(cell);
+            out.push_str(" |");
+        }
+    }
+    out
+}
+
+/// Applies MS Word–style table mutations (`"add_row"`, `"add_col"`, `"del_row"`, `"del_col"`)
+/// on the contiguous Markdown table containing `target_line`.
+/// Returns `(block_start_line, block_end_exclusive, new_lines)`.
+pub fn table_modify_row_col(
+    all_lines: &[String],
+    target_line: usize,
+    target_col: usize,
+    op: &str,
+) -> Option<(usize, usize, Vec<String>)> {
+    if target_line >= all_lines.len() || !all_lines[target_line].trim_start().starts_with('|') {
+        return None;
+    }
+    let mut start = target_line;
+    while start > 0 && all_lines[start - 1].trim_start().starts_with('|') {
+        start -= 1;
+    }
+    let mut end = target_line + 1;
+    while end < all_lines.len() && all_lines[end].trim_start().starts_with('|') {
+        end += 1;
+    }
+    let mut rows: Vec<Vec<String>> = all_lines[start..end]
+        .iter()
+        .map(|l| parse_table_cells(l))
+        .collect();
+    let col_count = rows.iter().map(Vec::len).max().unwrap_or(0).max(1);
+    for r in &mut rows {
+        r.resize(col_count, String::new());
+    }
+    let rel = target_line - start;
+    match op {
+        "add_row" => {
+            let insert_at = if rel == 0 && rows.len() >= 2 && is_table_separator(&all_lines[start + 1]) {
+                2
+            } else {
+                (rel + 1).min(rows.len())
+            };
+            rows.insert(insert_at, vec![String::new(); col_count]);
+        }
+        "del_row" => {
+            if rows.len() <= 2 || (rel == 1 && is_table_separator(&all_lines[target_line])) {
+                return None;
+            }
+            rows.remove(rel);
+        }
+        "add_col" => {
+            let ins = (target_col + 1).min(col_count);
+            for (ri, r) in rows.iter_mut().enumerate() {
+                let val = if ri == 1 && is_table_separator(&all_lines[start + 1]) {
+                    "---".to_owned()
+                } else if ri == 0 {
+                    format!("Col {}", col_count + 1)
+                } else {
+                    String::new()
+                };
+                r.insert(ins, val);
+            }
+        }
+        "del_col" => {
+            if col_count <= 1 {
+                return None;
+            }
+            let rm = target_col.min(col_count - 1);
+            for r in &mut rows {
+                r.remove(rm);
+            }
+        }
+        _ => return None,
+    }
+    let new_lines: Vec<String> = rows.iter().map(|r| format_table_row(r)).collect();
+    Some((start, end, new_lines))
+}
+
 pub fn rich_doc_to_json(doc: &RichDocument) -> String {
     let blocks_arr: Vec<Json> = doc
         .blocks

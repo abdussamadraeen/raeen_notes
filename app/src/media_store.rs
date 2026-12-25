@@ -218,6 +218,26 @@ pub fn decode_image_pbgra(path: &Path) -> Result<(Vec<u8>, u32, u32), String> {
     }
 }
 
+/// Decodes an embedded PNG/JPEG byte slice completely in memory into premultiplied 32bpp BGRA
+/// (used for the embedded Raeen Notes titlebar logo with zero disk I/O).
+pub fn decode_image_bytes_pbgra(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
+    unsafe {
+        let wic = wic_factory()?;
+        let stream = wic.CreateStream().map_err(|e| format!("create WIC stream: {e}"))?;
+        stream
+            .InitializeFromMemory(bytes)
+            .map_err(|e| format!("init WIC stream: {e}"))?;
+        let istream: windows::Win32::System::Com::IStream =
+            windows::core::Interface::cast(&stream).map_err(|e| format!("{e}"))?;
+        let decoder = wic
+            .CreateDecoderFromStream(&istream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+            .map_err(|e| format!("decode embedded image: {e}"))?;
+        let frame = decoder.GetFrame(0).map_err(|e| format!("{e}"))?;
+        let src: IWICBitmapSource = windows::core::Interface::cast(&frame).map_err(|e| format!("{e}"))?;
+        wic_decode_source_pbgra(&wic, &src)
+    }
+}
+
 /// Saves any WIC-decoded image asset (`src`) cleanly as a real PNG file at `dst`.
 pub fn save_image_as_png(src: &Path, dst: &Path) -> Result<(), String> {
     let src_ext = src.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();

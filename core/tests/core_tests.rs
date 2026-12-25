@@ -594,5 +594,24 @@ fn shared_themes_commands_ink_rich_doc_and_vault_fs() {
     for i in 1..=8 { rect_pts.push((10.0, 74.0 - i as f32 * 8.0)); }
     let snapped_rect = slate_core::recognize_and_snap_shape(&rect_pts).expect("rect should snap");
     assert_eq!(snapped_rect.len(), 5);
+
+    // Inline active detection + Enter skipping past closing ** / * / ==
+    assert_eq!(slate_core::inline_styles_at_cursor("**hi nice to meet you**", 10), (true, false, false));
+    assert_eq!(slate_core::inline_styles_at_cursor("****", 2), (true, false, false));
+    assert_eq!(slate_core::inline_styles_at_cursor("*ital*", 3), (false, true, false));
+    assert_eq!(slate_core::inline_styles_at_cursor("==hi==", 3), (false, false, true));
+    assert_eq!(slate_core::inline_close_advance("**hi nice to meet you**", 21), 2);
+    assert_eq!(slate_core::inline_close_advance("*ital*", 5), 1);
+
+    // MS Word–style Markdown table builder & row/col mutations
+    let tbl = slate_core::build_markdown_table(4, 3);
+    let tbl_lines: Vec<String> = tbl.lines().map(str::to_owned).collect();
+    assert_eq!(tbl_lines.len(), 4); // header + sep + 2 body rows
+    let (_, _, added_col) = slate_core::table_modify_row_col(&tbl_lines, 0, 1, "add_col").unwrap();
+    assert!(added_col[0].matches('|').count() == 6); // 5 cols
+    let (_, _, added_row) = slate_core::table_modify_row_col(&tbl_lines, 2, 0, "add_row").unwrap();
+    assert_eq!(added_row.len(), 5);
+    let (_, _, del_col) = slate_core::table_modify_row_col(&tbl_lines, 0, 0, "del_col").unwrap();
+    assert!(del_col[0].matches('|').count() == 4); // 3 cols
 }
 

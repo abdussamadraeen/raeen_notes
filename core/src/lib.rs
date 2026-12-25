@@ -38,10 +38,11 @@ pub use macro_recorder::{MacroOp, MacroRecorder};
 pub use merge_diff::{merge_three_way, MergeResult};
 pub use mindmap::{parse_outline_tree, MindMapEdge, MindMapLayout, MindMapNode};
 pub use rich_doc::{
-    clean_markdown_text, is_table_separator, parse_numbered_prefix, parse_rich_doc,
-    rich_doc_to_json, rich_link_at_line_byte, smart_enter_continuation, split_table_cell_ranges,
-    strip_inline_rich, toggle_inline_wrap_text, RichBlock, RichBlockKind, RichDocument, RichSpan,
-    RichSpanStyle, RichTableCell, StrippedRichText,
+    build_markdown_table, clean_markdown_text, inline_close_advance, inline_styles_at_cursor,
+    is_table_separator, parse_numbered_prefix, parse_rich_doc, rich_doc_to_json,
+    rich_link_at_line_byte, smart_enter_continuation, split_table_cell_ranges, strip_inline_rich,
+    table_modify_row_col, toggle_inline_wrap_text, RichBlock, RichBlockKind, RichDocument,
+    RichSpan, RichSpanStyle, RichTableCell, StrippedRichText,
 };
 pub use safety_log::{crc32c, crc32c_update, path_hash_hex, LogOp, RecoveredDoc, SafetyLog};
 pub use syntax_hint::{highlight_markdown_line, SpanKind, StyleSpan};

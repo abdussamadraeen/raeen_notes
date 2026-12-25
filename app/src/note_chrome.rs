@@ -199,6 +199,9 @@ fn layout_action_buttons(
 struct LineActiveFlags {
     h1: bool,
     h2: bool,
+    bold: bool,
+    italic: bool,
+    highlight: bool,
     bullet: bool,
     numbered: bool,
     task: bool,
@@ -211,7 +214,7 @@ fn current_line_active_flags(tab: &TabDoc) -> LineActiveFlags {
     if tab.view_source || tab.pdf.is_some() {
         return f;
     }
-    let (l, _) = tab.engine.byte_to_line_col(tab.cursor);
+    let (l, col_b) = tab.engine.byte_to_line_col(tab.cursor);
     let lt = tab.engine.line_text(l);
     let tr = lt.trim_start();
     if tr.starts_with("# ") {
@@ -229,7 +232,42 @@ fn current_line_active_flags(tab: &TabDoc) -> LineActiveFlags {
     } else if tr.starts_with("> ") {
         f.quote = true;
     }
+    let (b, i, hi) = slate_core::inline_styles_at_cursor(&lt, col_b);
+    f.bold = b;
+    f.italic = i;
+    f.highlight = hi;
     f
+}
+
+pub(crate) fn chrome_tooltip(reg: HitRegion) -> Option<&'static str> {
+    Some(match reg {
+        HitRegion::VaultToggleBtn => "Folders (Ctrl+\\)",
+        HitRegion::VertTabsToggleBtn => "Vertical Tabs (Ctrl+Alt+V)",
+        HitRegion::FmtH1 => "Heading 1",
+        HitRegion::FmtH2 => "Heading 2",
+        HitRegion::FmtBold => "Bold (Ctrl+B)",
+        HitRegion::FmtItalic => "Italic (Ctrl+I)",
+        HitRegion::FmtHighlight => "Highlight",
+        HitRegion::FmtBullet => "Bullet List",
+        HitRegion::FmtNumbered => "Numbered List",
+        HitRegion::FmtChecklist => "Checklist",
+        HitRegion::FmtQuote => "Quote Block",
+        HitRegion::FmtTable => "Insert Table…",
+        HitRegion::FmtDivider => "Horizontal Line",
+        HitRegion::FmtPhoto => "Insert Photo…",
+        HitRegion::FmtPdf => "Open / Import PDF…",
+        HitRegion::FmtSketch => "Draw Sketch",
+        HitRegion::FmtSticky => "Sticky Note",
+        HitRegion::FmtNoteStyle => "Page Style",
+        HitRegion::FmtVoice => "Voice Recording",
+        HitRegion::FmtPinBtn => "Pin Note",
+        HitRegion::FmtLockBtn => "Lock / Unlock",
+        HitRegion::FmtFolderBtn => "Move to Folder",
+        HitRegion::FmtSourceBtn => "Clean / Source (Ctrl+Alt+M)",
+        HitRegion::TitleShareBtn => "Share / Export",
+        HitRegion::TitleThemeBtn => "Switch Theme",
+        _ => return None,
+    })
 }
 
 #[allow(unsafe_op_in_unsafe_fn)]
@@ -405,11 +443,15 @@ impl ScreenPainter {
                     let is_active = match b.region {
                         HitRegion::FmtH1 => active_flags.h1,
                         HitRegion::FmtH2 => active_flags.h2,
+                        HitRegion::FmtBold => active_flags.bold,
+                        HitRegion::FmtItalic => active_flags.italic,
+                        HitRegion::FmtHighlight => active_flags.highlight,
                         HitRegion::FmtBullet => active_flags.bullet,
                         HitRegion::FmtNumbered => active_flags.numbered,
                         HitRegion::FmtChecklist => active_flags.task,
                         HitRegion::FmtQuote => active_flags.quote,
                         HitRegion::FmtSticky => active_flags.sticky,
+                        HitRegion::FmtTable => ui.popover == PopoverKind::TablePicker,
                         HitRegion::FmtNoteStyle => ui.page_style != "blank",
                         _ => false,
                     };
@@ -590,6 +632,39 @@ impl ScreenPainter {
                     );
                     if active {
                         draw_icon(dc, brush, rs, IconKind::Check, px + pw - 20.0, ry + row_h * 0.5, 11.5, theme.accent, 1.7);
+                    }
+                }
+            }
+            PopoverKind::TablePicker => {
+                // MS Word–style interactive N×M table grid picker (8 cols × 6 rows)
+                let (sel_c, sel_r) = (ui.table_pick.0.clamp(1, 8), ui.table_pick.1.clamp(1, 6));
+                let cell = 22.0;
+                let gap = 4.0;
+                let pw = 24.0 + 8.0 * cell + 7.0 * gap;
+                let ph = 38.0 + 6.0 * cell + 5.0 * gap + 14.0;
+                let px = (metrics.vault_w + 260.0).clamp(12.0, (ui.width - pw - 12.0).max(12.0));
+                let py = metrics.editor_top + metrics.action_bar_h + 4.0;
+
+                self.fill_rounded(dc, brush, px + 2.0, py + 8.0, pw, ph, 12.0, theme.shadow);
+                self.fill_rounded(dc, brush, px, py, pw, ph, 12.0, theme.overlay_bg);
+                self.stroke_rounded(dc, brush, px, py, pw, ph, 12.0, theme.overlay_border, 1.0);
+                let title = format!("{sel_c}×{sel_r} Table");
+                self.draw_ui_text(dc, brush, ui_bold, &title, px + 12.0, py + 8.0, px + pw - 12.0, py + 28.0, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
+
+                let gx0 = px + 12.0;
+                let gy0 = py + 34.0;
+                for r in 1..=6usize {
+                    for c in 1..=8usize {
+                        let cx = gx0 + (c - 1) as f32 * (cell + gap);
+                        let cy = gy0 + (r - 1) as f32 * (cell + gap);
+                        let lit = c <= sel_c && r <= sel_r;
+                        if lit {
+                            self.fill_rounded(dc, brush, cx, cy, cell, cell, 3.0, theme.accent_soft);
+                            self.stroke_rounded(dc, brush, cx, cy, cell, cell, 3.0, theme.accent, 1.4);
+                        } else {
+                            self.fill_rounded(dc, brush, cx, cy, cell, cell, 3.0, theme.input_bg);
+                            self.stroke_rounded(dc, brush, cx, cy, cell, cell, 3.0, theme.border, 0.9);
+                        }
                     }
                 }
             }
@@ -872,6 +947,14 @@ impl ScreenPainter {
                 "Rename",
                 false,
             ),
+            OverlayKind::ImageCaption => (
+                IconKind::Image,
+                "Image Caption",
+                "Describe or title this image…",
+                "Shown cleanly with your image in notes & PDFs",
+                "Save",
+                false,
+            ),
             _ => (
                 IconKind::FileText,
                 "Quick Note",
@@ -1147,6 +1230,26 @@ impl ScreenPainter {
                         let slot = ((y - (py + 30.0)) / row_h).floor() as usize;
                         if slot < themes.len() {
                             return Some(HitRegion::ThemeOption(slot));
+                        }
+                    }
+                    return Some(HitRegion::OverlayBody);
+                }
+            }
+            PopoverKind::TablePicker => {
+                let cell = 22.0;
+                let gap = 4.0;
+                let pw = 24.0 + 8.0 * cell + 7.0 * gap;
+                let ph = 38.0 + 6.0 * cell + 5.0 * gap + 14.0;
+                let px = (m.vault_w + 260.0).clamp(12.0, (width - pw - 12.0).max(12.0));
+                let py = m.editor_top + m.action_bar_h + 4.0;
+                if x >= px && x <= px + pw && y >= py && y <= py + ph {
+                    let gx0 = px + 12.0;
+                    let gy0 = py + 34.0;
+                    if x >= gx0 && y >= gy0 {
+                        let c = ((x - gx0) / (cell + gap)).floor() as usize + 1;
+                        let r = ((y - gy0) / (cell + gap)).floor() as usize + 1;
+                        if (1..=8).contains(&c) && (1..=6).contains(&r) {
+                            return Some(HitRegion::TableGridPick(c, r));
                         }
                     }
                     return Some(HitRegion::OverlayBody);

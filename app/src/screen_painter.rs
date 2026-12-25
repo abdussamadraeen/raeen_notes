@@ -61,7 +61,8 @@ use crate::editor_state::{
 use crate::icons::{draw_icon, IconKind};
 use crate::ink_store::{load_ink_strokes, InkStroke};
 use crate::media_store::{
-    decode_image_pbgra, is_supported_image_ext, is_table_separator, parse_numbered_prefix,
+    decode_image_bytes_pbgra, decode_image_pbgra, is_supported_image_ext, is_table_separator,
+    parse_numbered_prefix,
     resolve_note_asset,
 };
 use crate::note_chrome::{active_folder_label, ACTION_BAR_H};
@@ -557,6 +558,7 @@ pub struct ScreenPainter {
     layout_cache: HashMap<LayoutKey, (IDWriteTextLayout, Vec<u16>, bool)>,
     pub(crate) rich_doc: Option<RichDocLayout>,
     image_cache: HashMap<PathBuf, Option<(ID2D1Bitmap1, u32, u32)>>,
+    app_logo: Option<(ID2D1Bitmap1, u32, u32)>,
     sketch_cache: HashMap<PathBuf, Vec<InkStroke>>,
     pdf_page_cache: HashMap<(String, u32, u32), (ID2D1Bitmap1, u32, u32)>,
     pub last_metrics: LayoutMetrics,
@@ -612,6 +614,7 @@ impl ScreenPainter {
             layout_cache: HashMap::new(),
             rich_doc: None,
             image_cache: HashMap::new(),
+            app_logo: None,
             sketch_cache: HashMap::new(),
             pdf_page_cache: HashMap::new(),
             last_metrics: LayoutMetrics::default(),
@@ -2394,6 +2397,28 @@ impl ScreenPainter {
         let theme = self.theme;
         let active = tabs[active_idx].clone();
 
+        // Decode embedded 3D Raeen Notes squircle logo ONCE into GPU memory (zero disk I/O).
+        if self.app_logo.is_none() {
+            const LOGO_PNG: &[u8] = include_bytes!("../../assets/icons/slate_warm.png");
+            if let Ok((px, w, h)) = decode_image_bytes_pbgra(LOGO_PNG) {
+                let props = D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    bitmapOptions: windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS(0),
+                    ..Default::default()
+                };
+                if let Ok(bmp) = unsafe {
+                    dc.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(px.as_ptr() as *const _), w * 4, &props)
+                } {
+                    self.app_logo = Some((bmp, w, h));
+                }
+            }
+        }
+
         // Preload any images/sketches referenced in visible rich blocks BEFORE begin-draw if needed
         let mut loaded_images: Vec<Option<(ID2D1Bitmap1, u32, u32)>> = Vec::new();
         let mut loaded_sketches: Vec<Option<Vec<InkStroke>>> = Vec::new();
@@ -2652,7 +2677,8 @@ impl ScreenPainter {
                 | OverlayKind::LockNote
                 | OverlayKind::UnlockNote
                 | OverlayKind::NewFolder
-                | OverlayKind::RenameFolder => self.draw_modal_input_card(dc, brush, rs, width, ui),
+                | OverlayKind::RenameFolder
+                | OverlayKind::ImageCaption => self.draw_modal_input_card(dc, brush, rs, width, ui),
                 OverlayKind::SketchModal => self.draw_sketch_modal(dc, brush, rs, width, height, ui),
                 OverlayKind::ImageLightbox => {
                     self.draw_image_lightbox_bitmap(dc, brush, width, height, lightbox_bmp.as_ref());
@@ -2661,6 +2687,21 @@ impl ScreenPainter {
 
             self.draw_popover(dc, brush, rs, ui, &metrics);
             self.draw_inline_popup(dc, brush, rs, width, height, ui);
+
+            if let Some((tip, tx, ty)) = ui.hover_tooltip {
+                if ui.overlay == OverlayKind::None && ui.popover == PopoverKind::None && !ui.context_menu.open {
+                    if let Some(ref sfmt) = self.ui_micro_fmt {
+                        let tw = (tip.chars().count() as f32 * 6.5 + 18.0).clamp(52.0, 220.0);
+                        let th = 22.0;
+                        let px = (tx - tw * 0.5).clamp(8.0, (width - tw - 8.0).max(8.0));
+                        let py = ty.clamp(38.0, (height - th - 8.0).max(38.0));
+                        self.fill_rounded(dc, brush, px + 1.0, py + 2.0, tw, th, 6.0, theme.shadow);
+                        self.fill_rounded(dc, brush, px, py, tw, th, 6.0, theme.overlay_bg);
+                        self.stroke_rounded(dc, brush, px, py, tw, th, 6.0, theme.overlay_border, 1.0);
+                        self.draw_ui_text(dc, brush, sfmt, tip, px + 6.0, py, px + tw - 6.0, py + th, theme.text, DWRITE_TEXT_ALIGNMENT_CENTER);
+                    }
+                }
+            }
 
             if let Some((ref msg, alpha)) = ui.toast {
                 self.draw_toast(dc, brush, width, height, msg, alpha);
@@ -2681,6 +2722,7 @@ impl ScreenPainter {
         if !draw_ok {
             self.gpu = None;
             self.image_cache.clear();
+            self.app_logo = None;
             self.pdf_page_cache.clear();
             self.layout_cache.clear();
             self.rich_doc = None;
@@ -2699,6 +2741,16 @@ impl ScreenPainter {
         metrics: &LayoutMetrics,
     ) {
         let theme = self.theme;
+        if let Some((ref logo_bmp, _, _)) = self.app_logo {
+            dc.DrawBitmap(
+                logo_bmp,
+                Some(&D2D_RECT_F { left: 10.0, top: 8.0, right: 32.0, bottom: 30.0 }),
+                1.0,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                None,
+                None,
+            );
+        }
         self.draw_vault_toggle_button(dc, brush, rs, ui);
 
         if metrics.show_tabs {
@@ -2750,7 +2802,7 @@ impl ScreenPainter {
             let crumb = format!("{folder}  ›  {clean_name}");
             let r_limit = if metrics.cmd_pill[2] > 0.0 { metrics.cmd_pill[0] - 16.0 } else { metrics.share_btn[0] - 16.0 };
             if let Some(ref fmt) = self.ui_bold_fmt {
-                self.draw_ui_text(dc, brush, fmt, &crumb, 78.0, 0.0, r_limit.max(120.0), TITLEBAR_H, theme.text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING);
+                self.draw_ui_text(dc, brush, fmt, &crumb, 104.0, 0.0, r_limit.max(120.0), TITLEBAR_H, theme.text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING);
             }
         }
 

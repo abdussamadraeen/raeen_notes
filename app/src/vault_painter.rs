@@ -18,7 +18,8 @@ use crate::vault_store::{local_now_parts, VaultNoteSummary};
 
 pub(crate) const FOLDERS_W: f32 = 176.0;
 pub(crate) const LIST_W: f32 = 228.0;
-pub(crate) const VAULT_TOGGLE_W: f32 = 68.0;
+/// Reserves room for the 22px Raeen Notes logo + Folders toggle + Vertical Tabs toggle.
+pub(crate) const VAULT_TOGGLE_W: f32 = 96.0;
 
 pub(crate) fn clean_preview_text(raw: &str) -> String {
     crate::editor_state::clean_markdown_text(raw, true)
@@ -87,7 +88,7 @@ impl ScreenPainter {
         ui: &UiSnapshot,
     ) {
         let theme = self.theme;
-        let (x, y, w, h) = (8.0, 6.0, 26.0, 26.0);
+        let (x, y, w, h) = (38.0, 6.0, 26.0, 26.0);
         if ui.vault.open {
             self.fill_rounded(dc, brush, x, y, w, h, 6.0, theme.accent_soft);
         } else if ui.hover_tab_nav == Some(-2) {
@@ -105,7 +106,7 @@ impl ScreenPainter {
             1.35,
         );
 
-        let (vx, vy, vw, vh) = (40.0, 6.0, 26.0, 26.0);
+        let (vx, vy, vw, vh) = (68.0, 6.0, 26.0, 26.0);
         if ui.vertical_tabs {
             self.fill_rounded(dc, brush, vx, vy, vw, vh, 6.0, theme.accent_soft);
         } else if ui.hover_tab_nav == Some(-3) {
@@ -170,8 +171,9 @@ impl ScreenPainter {
         draw_icon(dc, brush, rs, IconKind::Plus, nbx + 11.0, nby + 11.0, 12.5, theme.accent, 1.5);
 
         let list_top = top + 40.0;
+        let footer_h = 38.0;
         dc.PushAxisAlignedClip(
-            &D2D_RECT_F { left: 0.0, top: list_top, right: vw - 1.0, bottom },
+            &D2D_RECT_F { left: 0.0, top: list_top, right: vw - 1.0, bottom: bottom - footer_h },
             D2D1_ANTIALIAS_MODE_ALIASED,
         );
 
@@ -234,6 +236,16 @@ impl ScreenPainter {
             ry += step;
         }
         dc.PopAxisAlignedClip();
+
+        // Edge-style pinned "+ New tab   Ctrl+N" footer row
+        let fy = bottom - footer_h;
+        self.fill_rect(dc, brush, 8.0, fy, vw - 16.0, 1.0, theme.border_subtle);
+        if ui.hover_new_tab {
+            self.fill_rounded(dc, brush, 8.0, fy + 5.0, vw - 16.0, 28.0, 7.0, theme.surface_hover);
+        }
+        draw_icon(dc, brush, rs, IconKind::Plus, 22.0, fy + 19.0, 13.0, theme.text_secondary, 1.4);
+        self.draw_ui_text(dc, brush, ui_small, "New tab", 34.0, fy + 5.0, vw - 52.0, fy + 33.0, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
+        self.draw_ui_text(dc, brush, ui_micro, "Ctrl+N", vw - 52.0, fy + 5.0, vw - 14.0, fy + 33.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
     }
 
     pub(crate) unsafe fn draw_vault_drawer(
@@ -747,10 +759,10 @@ impl ScreenPainter {
     ) -> Option<HitRegion> {
         let m = self.last_metrics;
         if y < m.editor_top {
-            if x >= 4.0 && x < 37.0 {
+            if x >= 36.0 && x < 66.0 {
                 return Some(HitRegion::VaultToggleBtn);
             }
-            if x >= 37.0 && x <= 70.0 {
+            if x >= 66.0 && x <= 96.0 {
                 return Some(HitRegion::VertTabsToggleBtn);
             }
             if m.cmd_pill[2] > 0.0
@@ -786,11 +798,14 @@ impl ScreenPainter {
         // Pane 0: Edge-style Vertical Tabs Rail (works whether Folders drawer is open or collapsed)
         if m.vtabs_w > 20.0 && x < m.vtabs_w {
             let vw = m.vtabs_w;
+            if y >= m.editor_bottom - 38.0 {
+                return Some(HitRegion::NewTab);
+            }
             if x >= vw - 34.0 && y >= m.editor_top + 6.0 && y <= m.editor_top + 36.0 {
                 return Some(HitRegion::NewTab);
             }
             let list_top = m.editor_top + 40.0;
-            if y >= list_top {
+            if y >= list_top && y < m.editor_bottom - 38.0 {
                 let ry_off = y - list_top + ui.vtabs_scroll;
                 let idx = (ry_off / 34.0).floor() as isize;
                 if idx >= 0 && (idx as usize) < tab_count && (ry_off % 34.0) <= 32.0 {

@@ -22,6 +22,7 @@ pub enum OverlayKind {
     UnlockNote,
     NewFolder,
     RenameFolder,
+    ImageCaption,
     SketchModal,
     ImageLightbox,
 }
@@ -33,6 +34,7 @@ pub enum PopoverKind {
     ShareMenu,
     MoveFolder,
     ThemeMenu,
+    TablePicker,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -60,12 +62,14 @@ pub use slate_core::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageAction {
+    EditCaption,
     Small,
     Medium,
     Large,
     Full,
     AlignLeft,
     AlignCenter,
+    OpenFullscreen,
     Copy,
     Ocr,
     SaveAs,
@@ -90,6 +94,8 @@ pub enum ContextMenuKind {
     FolderRow(usize),
     Editor,
     ImageLine(usize),
+    TableLine(usize, usize),
+    TitleBar(Option<usize>),
 }
 
 impl Default for ContextMenuKind {
@@ -406,6 +412,9 @@ pub struct UiSnapshot {
     pub hover_status: Option<StatusAction>,
     pub overlay: OverlayKind,
     pub popover: PopoverKind,
+    pub table_pick: (usize, usize),
+    pub hover_tooltip: Option<(&'static str, f32, f32)>,
+    pub editing_caption_line: Option<usize>,
     pub overlay_input: String,
     pub palette_selected: usize,
     pub find: FindState,
@@ -510,6 +519,7 @@ pub enum HitRegion {
     FmtSourceBtn,
     // Popovers, Context Menu & Modals
     ThemeOption(usize),
+    TableGridPick(usize, usize),
     ShareExportPdf,
     ShareCopyImage,
     ShareSaveImage,
