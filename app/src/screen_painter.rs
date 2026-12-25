@@ -8,8 +8,8 @@ use slate_core::{
 use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN,
-    D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW,
+    D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1,
@@ -1208,11 +1208,25 @@ impl ScreenPainter {
             if let Ok(sink) = geom.Open() {
                 let p0 = pt(origin_x + points[0].0 * scale_x, origin_y + points[0].1 * scale_y);
                 sink.BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
-                let rest: Vec<_> = points[1..]
-                    .iter()
-                    .map(|&(px, py)| pt(origin_x + px * scale_x, origin_y + py * scale_y))
-                    .collect();
-                sink.AddLines(&rest);
+                if points.len() >= 3 {
+                    // Catmull-Rom cubic Bézier smoothing (same curve math as PdfCraft / Acrobat!)
+                    let cubics = slate_core::catmull_rom_cubics(points);
+                    let segs: Vec<D2D1_BEZIER_SEGMENT> = cubics
+                        .into_iter()
+                        .map(|[c1, c2, end]| D2D1_BEZIER_SEGMENT {
+                            point1: pt(origin_x + c1.0 * scale_x, origin_y + c1.1 * scale_y),
+                            point2: pt(origin_x + c2.0 * scale_x, origin_y + c2.1 * scale_y),
+                            point3: pt(origin_x + end.0 * scale_x, origin_y + end.1 * scale_y),
+                        })
+                        .collect();
+                    sink.AddBeziers(&segs);
+                } else {
+                    let rest: Vec<_> = points[1..]
+                        .iter()
+                        .map(|&(px, py)| pt(origin_x + px * scale_x, origin_y + py * scale_y))
+                        .collect();
+                    sink.AddLines(&rest);
+                }
                 sink.EndFigure(D2D1_FIGURE_END_OPEN);
                 if sink.Close().is_ok() {
                     dc.DrawGeometry(&geom, brush, stroke_w, rs);
@@ -2736,7 +2750,7 @@ impl ScreenPainter {
             let crumb = format!("{folder}  ›  {clean_name}");
             let r_limit = if metrics.cmd_pill[2] > 0.0 { metrics.cmd_pill[0] - 16.0 } else { metrics.share_btn[0] - 16.0 };
             if let Some(ref fmt) = self.ui_bold_fmt {
-                self.draw_ui_text(dc, brush, fmt, &crumb, 74.0, 0.0, r_limit.max(120.0), TITLEBAR_H, theme.text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING);
+                self.draw_ui_text(dc, brush, fmt, &crumb, 78.0, 0.0, r_limit.max(120.0), TITLEBAR_H, theme.text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING);
             }
         }
 
@@ -3067,13 +3081,30 @@ impl ScreenPainter {
                 _ => {
                     if let BlockKind::Quote { callout } = blk.kind {
                         if callout == 3 {
-                            // Samsung Notes Sticky Note card with subtle top tape accent!
+                            // Samsung Notes Sticky Note card with translucent tilted coral masking tape!
                             let sw = pane.text_area_w.min(480.0);
-                            let sh = blk.height.max(46.0);
-                            self.fill_rounded(dc, brush, pane.text_x + 2.0, y + 3.0, sw, sh, 6.0, theme.shadow);
-                            self.fill_rounded(dc, brush, pane.text_x, y, sw, sh, 6.0, hex(0xFFEFA8, 0.96));
-                            self.stroke_rounded(dc, brush, pane.text_x, y, sw, sh, 6.0, hex(0xE8CF6B, 0.90), 1.0);
-                            self.fill_rounded(dc, brush, pane.text_x + sw * 0.5 - 24.0, y - 5.0, 48.0, 10.0, 2.0, hex(0xE68A7E, 0.85));
+                            let sh = blk.height.max(48.0);
+                            self.fill_rounded(dc, brush, pane.text_x + 2.0, y + 4.0, sw, sh, 6.0, theme.shadow);
+                            self.fill_rounded(dc, brush, pane.text_x, y, sw, sh, 6.0, hex(0xFFEFA8, 0.97));
+                            self.stroke_rounded(dc, brush, pane.text_x, y, sw, sh, 6.0, hex(0xE8CF6B, 0.85), 1.0);
+                            // Bottom subtle drag/resize grip pill
+                            self.fill_rounded(dc, brush, pane.text_x + sw * 0.5 - 12.0, y + sh - 5.5, 24.0, 3.0, 1.5, hex(0x9C8940, 0.45));
+                            // Tilted translucent coral masking tape across top center
+                            let prev_xform = {
+                                let mut m = windows_numerics::Matrix3x2::identity();
+                                dc.GetTransform(&mut m);
+                                m
+                            };
+                            let tcx = pane.text_x + sw * 0.5;
+                            let tcy = y;
+                            let tape_xform = windows_numerics::Matrix3x2::rotation((-8.0f32).to_radians())
+                                * windows_numerics::Matrix3x2::translation(tcx, tcy)
+                                * prev_xform;
+                            dc.SetTransform(&tape_xform);
+                            dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                            self.fill_rounded(dc, brush, -24.0, -6.0, 48.0, 12.0, 1.5, hex(0xE68A7E, 0.78));
+                            dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                            dc.SetTransform(&prev_xform);
                         } else {
                             let bar_col = if callout == 2 { theme.warn } else { theme.accent };
                             let wash = if callout == 2 {

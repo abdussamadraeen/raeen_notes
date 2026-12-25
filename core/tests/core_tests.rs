@@ -561,5 +561,38 @@ fn shared_themes_commands_ink_rich_doc_and_vault_fs() {
     assert_eq!(slate_core::filter_notes(&snap2, "trash", "", "", "").len(), 1);
     assert_eq!(slate_core::empty_trash_dir(&tmp_vault).unwrap(), 1);
     let _ = std::fs::remove_dir_all(&tmp_vault);
+
+    // Xournal++ / PdfCraft ink geometry: smooth Catmull-Rom, segment eraser & shape recognition
+    assert!(slate_core::stroke_hits_point(&[(0.0, 0.0), (100.0, 0.0)], 50.0, 3.0, 5.0));
+    assert!(!slate_core::stroke_hits_point(&[(0.0, 0.0), (100.0, 0.0)], 50.0, 20.0, 5.0));
+    let cubics = slate_core::catmull_rom_cubics(&[(0.0, 0.0), (10.0, 10.0), (20.0, 0.0), (30.0, 10.0)]);
+    assert_eq!(cubics.len(), 3);
+    assert_eq!(cubics[2][2], (30.0, 10.0));
+
+    // Nearly-horizontal freehand line snaps dead-flat
+    let line_pts: Vec<(f32, f32)> = (0..=10).map(|i| (i as f32 * 10.0, 50.0 + (i as f32 * 0.4))).collect();
+    let snapped_line = slate_core::recognize_and_snap_shape(&line_pts).expect("line should snap");
+    assert_eq!(snapped_line.len(), 2);
+    assert!((snapped_line[0].1 - snapped_line[1].1).abs() < 0.01);
+
+    // Rough hand-drawn circle snaps to smooth 49-point closed circle
+    let circle_pts: Vec<(f32, f32)> = (0..=36)
+        .map(|i| {
+            let a = std::f32::consts::TAU * i as f32 / 36.0;
+            let jitter = if i % 2 == 0 { 1.8 } else { -1.8 };
+            (100.0 + (40.0 + jitter) * a.cos(), 100.0 + (40.0 + jitter) * a.sin())
+        })
+        .collect();
+    let snapped_circle = slate_core::recognize_and_snap_shape(&circle_pts).expect("circle should snap");
+    assert_eq!(snapped_circle.len(), 49);
+
+    // Rough rectangle snaps to 5-point closed axis-aligned box
+    let mut rect_pts = Vec::new();
+    for i in 0..=8 { rect_pts.push((10.0 + i as f32 * 10.0, 10.0)); }
+    for i in 1..=8 { rect_pts.push((90.0, 10.0 + i as f32 * 8.0)); }
+    for i in 1..=8 { rect_pts.push((90.0 - i as f32 * 10.0, 74.0)); }
+    for i in 1..=8 { rect_pts.push((10.0, 74.0 - i as f32 * 8.0)); }
+    let snapped_rect = slate_core::recognize_and_snap_shape(&rect_pts).expect("rect should snap");
+    assert_eq!(snapped_rect.len(), 5);
 }
 

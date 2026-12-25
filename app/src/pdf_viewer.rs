@@ -65,8 +65,11 @@ pub struct PdfTabState {
     pub color_rgb: u32,
     /// 0 = Fine, 1 = Medium, 2 = Thick (Samsung Notes / Paint-style stroke weight).
     pub stroke_size: u8,
+    /// Xournal++ freehand shape snapping (lines, circles, rectangles).
+    pub auto_shape: bool,
     /// Vector annotation layer indexed by 0-based page number.
     pub annots: HashMap<u32, Vec<PdfAnnot>>,
+    pub redo_stack: HashMap<u32, Vec<PdfAnnot>>,
     pub active_annot: Option<(u32, PdfAnnot)>,
     pub current_page: u32,
     pub dirty_annots: bool,
@@ -106,7 +109,9 @@ impl PdfTabState {
             tool: PdfTool::Hand,
             color_rgb: 0xDC2626,
             stroke_size: 1,
+            auto_shape: true,
             annots: HashMap::new(),
+            redo_stack: HashMap::new(),
             active_annot: None,
             current_page: 0,
             dirty_annots: false,
@@ -322,7 +327,14 @@ impl PdfTabState {
     }
 
     pub fn end_draw(&mut self) {
-        if let Some((pg, annot)) = self.active_annot.take() {
+        if let Some((pg, mut annot)) = self.active_annot.take() {
+            if let PdfAnnot::Stroke { ref mut points, .. } = annot {
+                if self.tool == PdfTool::Pen && self.auto_shape && points.len() >= 5 {
+                    if let Some(snapped) = slate_core::recognize_and_snap_shape(points) {
+                        *points = snapped;
+                    }
+                }
+            }
             let valid = match &annot {
                 PdfAnnot::Stroke { points, .. } => !points.is_empty(),
                 PdfAnnot::Rect { x0, y0, x1, y1, .. } => {
@@ -330,6 +342,7 @@ impl PdfTabState {
                 }
             };
             if valid {
+                self.redo_stack.remove(&pg);
                 self.annots.entry(pg).or_default().push(annot);
                 self.dirty_annots = true;
                 self.save_sidecar_annots();
@@ -339,12 +352,11 @@ impl PdfTabState {
 
     fn erase_near(&mut self, page_idx: u32, px_pt: f32, py_pt: f32) {
         if let Some(list) = self.annots.get_mut(&page_idx) {
-            let r2 = 14.0 * 14.0;
             let before = list.len();
             list.retain(|a| match a {
-                PdfAnnot::Stroke { points, .. } => !points
-                    .iter()
-                    .any(|&(x, y)| (x - px_pt).powi(2) + (y - py_pt).powi(2) <= r2),
+                PdfAnnot::Stroke { points, .. } => {
+                    !slate_core::stroke_hits_point(points, px_pt, py_pt, 12.0)
+                }
                 PdfAnnot::Rect { x0, y0, x1, y1, .. } => {
                     let (minx, maxx) = (x0.min(*x1) - 6.0, x0.max(*x1) + 6.0);
                     let (miny, maxy) = (y0.min(*y1) - 6.0, y0.max(*y1) + 6.0);
@@ -360,7 +372,18 @@ impl PdfTabState {
 
     pub fn undo_page(&mut self, page_idx: u32) {
         if let Some(list) = self.annots.get_mut(&page_idx) {
-            if list.pop().is_some() {
+            if let Some(popped) = list.pop() {
+                self.redo_stack.entry(page_idx).or_default().push(popped);
+                self.dirty_annots = true;
+                self.save_sidecar_annots();
+            }
+        }
+    }
+
+    pub fn redo_page(&mut self, page_idx: u32) {
+        if let Some(stack) = self.redo_stack.get_mut(&page_idx) {
+            if let Some(item) = stack.pop() {
+                self.annots.entry(page_idx).or_default().push(item);
                 self.dirty_annots = true;
                 self.save_sidecar_annots();
             }
@@ -368,6 +391,7 @@ impl PdfTabState {
     }
 
     pub fn clear_page(&mut self, page_idx: u32) {
+        self.redo_stack.remove(&page_idx);
         if self.annots.remove(&page_idx).is_some() {
             self.dirty_annots = true;
             self.save_sidecar_annots();
@@ -536,37 +560,106 @@ pub fn save_annotated_pdf_incremental(
         let mut annot_refs_str = extract_existing_annots(&orig_page_dict);
 
         for a in items {
-            let aid = next_id;
-            next_id += 1;
-            let offset = out.len();
-            let obj_str = match a {
+            let (annot_obj_str, ap_stream_obj) = match a {
                 PdfAnnot::Stroke {
                     color_rgb,
                     width_pt,
                     alpha,
                     points,
                 } => {
+                    // Convert points to PDF bottom-left user space & include Catmull-Rom
+                    // cubic control points in tight `/Rect` (modeled after PdfCraft `ink_bounds`).
+                    let pdf_pts: Vec<(f32, f32)> = points
+                        .iter()
+                        .map(|&(x, y_top)| (x, (ph - y_top).clamp(0.0, ph)))
+                        .collect();
+                    let cubics = if pdf_pts.len() >= 3 {
+                        slate_core::catmull_rom_cubics(&pdf_pts)
+                    } else {
+                        Vec::new()
+                    };
                     let (mut minx, mut miny, mut maxx, mut maxy) =
                         (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
                     let mut list = String::new();
-                    for &(x, y_top) in points {
-                        let y = (ph - y_top).clamp(0.0, ph);
+                    for &(x, y) in &pdf_pts {
                         minx = minx.min(x);
                         maxx = maxx.max(x);
                         miny = miny.min(y);
                         maxy = maxy.max(y);
                         list.push_str(&format!("{x:.2} {y:.2} "));
                     }
+                    for [c1, c2, end] in &cubics {
+                        for &(x, y) in &[*c1, *c2, *end] {
+                            minx = minx.min(x);
+                            maxx = maxx.max(x);
+                            miny = miny.min(y);
+                            maxy = maxy.max(y);
+                        }
+                    }
                     let pad = width_pt * 0.6 + 2.0;
-                    let (r, g, b) = rgb_f32(*color_rgb);
-                    format!(
-                        "{aid} 0 obj\n<< /Type /Annot /Subtype /Ink /Rect [{:.2} {:.2} {:.2} {:.2}] /InkList [[{}]] /C [{r:.3} {g:.3} {b:.3}] /CA {alpha:.2} /BS << /W {width_pt:.2} /S /S >> /F 4 >>\nendobj\n",
+                    let rect = [
                         (minx - pad).max(0.0),
                         (miny - pad).max(0.0),
                         maxx + pad,
                         maxy + pad,
+                    ];
+                    let (r, g, b) = rgb_f32(*color_rgb);
+                    let is_hi = *alpha < 0.99;
+
+                    // PdfCraft-style Form XObject appearance stream `/AP /N` with smooth `c` Béziers
+                    // and `/ExtGState /GS0` (`BM /Multiply` for highlighters so text stays crisp!).
+                    let mut stream = String::new();
+                    if is_hi {
+                        stream.push_str("q /GS0 gs ");
+                    } else {
+                        stream.push_str("q ");
+                    }
+                    stream.push_str(&format!("{r:.3} {g:.3} {b:.3} RG {width_pt:.2} w 1 J 1 j\n"));
+                    if let Some(&(fx, fy)) = pdf_pts.first() {
+                        stream.push_str(&format!("{fx:.2} {fy:.2} m\n"));
+                        match pdf_pts.as_slice() {
+                            [_] => stream.push_str(&format!("{:.2} {fy:.2} l\n", fx + 0.01)),
+                            [_, (ex, ey)] => stream.push_str(&format!("{ex:.2} {ey:.2} l\n")),
+                            _ => {
+                                for [c1, c2, end] in &cubics {
+                                    stream.push_str(&format!(
+                                        "{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c\n",
+                                        c1.0, c1.1, c2.0, c2.1, end.0, end.1
+                                    ));
+                                }
+                            }
+                        }
+                        stream.push_str("S\nQ\n");
+                    }
+                    let ap_id = next_id;
+                    next_id += 1;
+                    let resources = if is_hi {
+                        format!(
+                            "<< /ExtGState << /GS0 << /Type /ExtGState /BM /Multiply /CA {alpha:.2} /ca {alpha:.2} >> >> >>"
+                        )
+                    } else {
+                        "<< >>".to_owned()
+                    };
+                    let ap_obj = format!(
+                        "{ap_id} 0 obj\n<< /Type /XObject /Subtype /Form /FormType 1 /BBox [{:.2} {:.2} {:.2} {:.2}] /Resources {resources} /Length {} >>\nstream\n{stream}endstream\nendobj\n",
+                        rect[0],
+                        rect[1],
+                        rect[2],
+                        rect[3],
+                        stream.len()
+                    );
+                    let intent = if is_hi { " /IT /HighlightInk" } else { "" };
+                    let aid = next_id;
+                    next_id += 1;
+                    let annot_obj = format!(
+                        "{aid} 0 obj\n<< /Type /Annot /Subtype /Ink{intent} /Rect [{:.2} {:.2} {:.2} {:.2}] /InkList [[{}]] /C [{r:.3} {g:.3} {b:.3}] /CA {alpha:.2} /BS << /W {width_pt:.2} /S /S >> /AP << /N {ap_id} 0 R >> /F 4 >>\nendobj\n",
+                        rect[0],
+                        rect[1],
+                        rect[2],
+                        rect[3],
                         list.trim_end()
-                    )
+                    );
+                    ((aid, annot_obj), (ap_id, ap_obj))
                 }
                 PdfAnnot::Rect {
                     color_rgb,
@@ -581,20 +674,49 @@ pub fn save_annotated_pdf_incremental(
                     let rx = x0.max(*x1);
                     let by = (ph - y0.max(*y1)).clamp(0.0, ph);
                     let ty = (ph - y0.min(*y1)).clamp(0.0, ph);
+                    let rw = (rx - lx).max(1.0);
+                    let rh = (ty - by).max(1.0);
                     let (r, g, b) = rgb_f32(*color_rgb);
+                    let pad = 2.0;
+                    let rect = [(lx - pad).max(0.0), (by - pad).max(0.0), rx + pad, ty + pad];
+
+                    let op = if *filled { "B" } else { "S" };
+                    let stream = format!(
+                        "q /GS0 gs {r:.3} {g:.3} {b:.3} RG {r:.3} {g:.3} {b:.3} rg 1.5 w {lx:.2} {by:.2} {rw:.2} {rh:.2} re {op}\nQ\n"
+                    );
+                    let ap_id = next_id;
+                    next_id += 1;
+                    let stroke_ca = (*alpha + 0.55).min(1.0);
+                    let ap_obj = format!(
+                        "{ap_id} 0 obj\n<< /Type /XObject /Subtype /Form /FormType 1 /BBox [{:.2} {:.2} {:.2} {:.2}] /Resources << /ExtGState << /GS0 << /Type /ExtGState /CA {stroke_ca:.2} /ca {alpha:.2} >> >> >> /Length {} >>\nstream\n{stream}endstream\nendobj\n",
+                        rect[0],
+                        rect[1],
+                        rect[2],
+                        rect[3],
+                        stream.len()
+                    );
                     let ic = if *filled {
                         format!(" /IC [{r:.3} {g:.3} {b:.3}]")
                     } else {
                         String::new()
                     };
-                    format!(
-                        "{aid} 0 obj\n<< /Type /Annot /Subtype /Square /Rect [{lx:.2} {by:.2} {rx:.2} {ty:.2}] /C [{r:.3} {g:.3} {b:.3}]{ic} /CA {alpha:.2} /BS << /W 1.5 /S /S >> /F 4 >>\nendobj\n"
-                    )
+                    let aid = next_id;
+                    next_id += 1;
+                    let annot_obj = format!(
+                        "{aid} 0 obj\n<< /Type /Annot /Subtype /Square /Rect [{:.2} {:.2} {:.2} {:.2}] /C [{r:.3} {g:.3} {b:.3}]{ic} /CA {stroke_ca:.2} /BS << /W 1.5 /S /S >> /AP << /N {ap_id} 0 R >> /F 4 >>\nendobj\n",
+                        rect[0], rect[1], rect[2], rect[3]
+                    );
+                    ((aid, annot_obj), (ap_id, ap_obj))
                 }
             };
-            out.extend_from_slice(obj_str.as_bytes());
-            new_objs.push((aid, offset));
-            annot_refs_str.push(format!("{aid} 0 R"));
+            let ap_off = out.len();
+            out.extend_from_slice(ap_stream_obj.1.as_bytes());
+            new_objs.push((ap_stream_obj.0, ap_off));
+
+            let a_off = out.len();
+            out.extend_from_slice(annot_obj_str.1.as_bytes());
+            new_objs.push((annot_obj_str.0, a_off));
+            annot_refs_str.push(format!("{} 0 R", annot_obj_str.0));
             total_written += 1;
         }
 
@@ -814,22 +936,34 @@ mod tests {
         let mut annots = HashMap::new();
         annots.insert(
             0u32,
-            vec![PdfAnnot::Stroke {
-                color_rgb: 0xDC2626,
-                width_pt: 2.5,
-                alpha: 1.0,
-                points: vec![(100.0, 100.0), (220.0, 140.0)],
-            }],
+            vec![
+                PdfAnnot::Stroke {
+                    color_rgb: 0xDC2626,
+                    width_pt: 2.5,
+                    alpha: 1.0,
+                    points: vec![(100.0, 100.0), (160.0, 118.0), (220.0, 140.0)],
+                },
+                PdfAnnot::Stroke {
+                    color_rgb: 0xF59E0B,
+                    width_pt: 14.0,
+                    alpha: 0.30,
+                    points: vec![(80.0, 200.0), (180.0, 200.0), (260.0, 204.0)],
+                },
+            ],
         );
         let n = save_annotated_pdf_incremental(&src, &dst, &[(612.0, 792.0)], &annots).unwrap();
-        assert_eq!(n, 1);
+        assert_eq!(n, 2);
 
         let saved = fs::read(&dst).unwrap();
         assert!(saved.starts_with(base_pdf), "original bytes must be untouched");
         let saved_s = String::from_utf8_lossy(&saved);
         assert!(saved_s.contains("/Subtype /Ink"));
+        assert!(saved_s.contains("/AP << /N "));
+        assert!(saved_s.contains("/BM /Multiply"));
+        assert!(saved_s.contains("/IT /HighlightInk"));
+        assert!(saved_s.contains(" c\n"), "smooth Catmull-Rom cubic Bezier operator missing");
         assert!(saved_s.contains("/Prev 190"));
-        assert!(saved_s.contains("/Annots [4 0 R]"));
+        assert!(saved_s.contains("/Annots [5 0 R 7 0 R]"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

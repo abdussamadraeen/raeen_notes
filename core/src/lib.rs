@@ -29,7 +29,9 @@ pub use diff_engine::{diff_engines, myers_line_diff, DiffKind, DiffRow};
 pub use display_map::{detect_fold_region, DisplayMap, FoldKind, FoldRegion};
 pub use history_tree::{CoalesceKind, HistoryEntry, HistoryNode, HistoryTree};
 pub use ink_model::{
-    decode_ink_json, encode_ink_json, InkStroke, InkTool, PaperStyle, INK_PALETTE_RGB,
+    catmull_rom_cubics, decode_ink_json, encode_ink_json, point_to_segment_dist_sq,
+    recognize_and_snap_shape, stroke_hits_point, InkStroke, InkTool, PaperStyle, StrokeInertia,
+    INK_PALETTE_RGB,
 };
 pub use json_mini::Json;
 pub use macro_recorder::{MacroOp, MacroRecorder};

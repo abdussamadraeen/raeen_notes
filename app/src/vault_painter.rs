@@ -18,7 +18,7 @@ use crate::vault_store::{local_now_parts, VaultNoteSummary};
 
 pub(crate) const FOLDERS_W: f32 = 176.0;
 pub(crate) const LIST_W: f32 = 228.0;
-pub(crate) const VAULT_TOGGLE_W: f32 = 64.0;
+pub(crate) const VAULT_TOGGLE_W: f32 = 68.0;
 
 pub(crate) fn clean_preview_text(raw: &str) -> String {
     crate::editor_state::clean_markdown_text(raw, true)
@@ -105,7 +105,7 @@ impl ScreenPainter {
             1.35,
         );
 
-        let (vx, vy, vw, vh) = (38.0, 6.0, 26.0, 26.0);
+        let (vx, vy, vw, vh) = (40.0, 6.0, 26.0, 26.0);
         if ui.vertical_tabs {
             self.fill_rounded(dc, brush, vx, vy, vw, vh, 6.0, theme.accent_soft);
         } else if ui.hover_tab_nav == Some(-3) {
@@ -747,10 +747,10 @@ impl ScreenPainter {
     ) -> Option<HitRegion> {
         let m = self.last_metrics;
         if y < m.editor_top {
-            if x >= 4.0 && x < 36.0 {
+            if x >= 4.0 && x < 37.0 {
                 return Some(HitRegion::VaultToggleBtn);
             }
-            if x >= 36.0 && x <= 68.0 {
+            if x >= 37.0 && x <= 70.0 {
                 return Some(HitRegion::VertTabsToggleBtn);
             }
             if m.cmd_pill[2] > 0.0

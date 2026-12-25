@@ -3115,10 +3115,25 @@ impl WindowState {
                 }
                 self.request_redraw();
             }
+            HitRegion::PdfShapeToggle => {
+                let mut on = true;
+                if let Some(ref mut pdf) = self.active_tab_mut().pdf {
+                    pdf.auto_shape = !pdf.auto_shape;
+                    on = pdf.auto_shape;
+                }
+                self.show_toast(if on { "Auto-shape snap ON" } else { "Auto-shape snap OFF" });
+            }
             HitRegion::PdfUndo => {
                 if let Some(ref mut pdf) = self.active_tab_mut().pdf {
                     let p = pdf.current_page;
                     pdf.undo_page(p);
+                }
+                self.request_redraw();
+            }
+            HitRegion::PdfRedo => {
+                if let Some(ref mut pdf) = self.active_tab_mut().pdf {
+                    let p = pdf.current_page;
+                    pdf.redo_page(p);
                 }
                 self.request_redraw();
             }
@@ -4249,6 +4264,14 @@ impl WindowState {
                 self.ui.vault.ink.tool = match t { 1 => InkTool::Highlighter, 2 => InkTool::Eraser, _ => InkTool::Pen };
                 self.request_redraw();
             }
+            HitRegion::VaultInkSize(s) => {
+                self.ui.vault.ink.stroke_size = s.min(2);
+                self.request_redraw();
+            }
+            HitRegion::VaultInkShapeToggle => {
+                self.ui.vault.ink.auto_shape = !self.ui.vault.ink.auto_shape;
+                self.request_redraw();
+            }
             HitRegion::VaultInkColor(ci) => {
                 if let Some(&rgb) = INK_PALETTE.get(ci) {
                     self.ui.vault.ink.color_rgb = rgb;
@@ -4259,12 +4282,14 @@ impl WindowState {
             HitRegion::VaultInkPaper => {
                 self.ui.vault.ink.paper = match self.ui.vault.ink.paper {
                     PaperStyle::DotGrid => PaperStyle::Ruled,
-                    PaperStyle::Ruled => PaperStyle::Blank,
+                    PaperStyle::Ruled => PaperStyle::Grid,
+                    PaperStyle::Grid => PaperStyle::Blank,
                     PaperStyle::Blank => PaperStyle::DotGrid,
                 };
                 self.request_redraw();
             }
             HitRegion::VaultInkUndo => { self.ui.vault.ink.undo(); self.request_redraw(); }
+            HitRegion::VaultInkRedo => { self.ui.vault.ink.redo(); self.request_redraw(); }
             HitRegion::VaultInkClear => { self.ui.vault.ink.clear(); self.request_redraw(); }
             HitRegion::VaultInkCancel => {
                 self.ui.overlay = OverlayKind::None;

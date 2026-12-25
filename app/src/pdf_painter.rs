@@ -129,10 +129,23 @@ pub fn pdf_toolbar_buttons(pdf: &PdfTabState, pane: &PaneRect) -> Vec<PdfToolbar
         x += 26.0;
     }
 
-    x += 8.0;
+    x += 6.0;
+    btns.push(PdfToolbarBtn {
+        x,
+        y: by,
+        w: 42.0,
+        h: bh,
+        region: HitRegion::PdfShapeToggle,
+        label: "Snap",
+        swatch_rgb: None,
+        active: pdf.auto_shape,
+        accent: false,
+    });
+    x += 46.0;
     for (w, label, reg) in [
-        (44.0, "Undo", HitRegion::PdfUndo),
-        (44.0, "Clear", HitRegion::PdfClearPage),
+        (40.0, "Undo", HitRegion::PdfUndo),
+        (40.0, "Redo", HitRegion::PdfRedo),
+        (40.0, "Clear", HitRegion::PdfClearPage),
     ] {
         btns.push(PdfToolbarBtn {
             x,
@@ -145,7 +158,7 @@ pub fn pdf_toolbar_buttons(pdf: &PdfTabState, pane: &PaneRect) -> Vec<PdfToolbar
             active: false,
             accent: false,
         });
-        x += w + 4.0;
+        x += w + 3.0;
     }
 
     // Right-aligned navigation, zoom, OCR & Save PDF

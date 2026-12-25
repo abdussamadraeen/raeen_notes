@@ -670,10 +670,12 @@ impl ScreenPainter {
         let paper_name = match ui.vault.ink.paper {
             PaperStyle::DotGrid => "Dot Grid",
             PaperStyle::Ruled => "Ruled",
+            PaperStyle::Grid => "Grid",
             PaperStyle::Blank => "Blank",
         };
-        let subtitle = format!("{tool_name}  •  {paper_name}  •  {} strokes", ui.vault.ink.strokes.len());
-        self.draw_ui_text(dc, brush, ui_small, &subtitle, mx + mw - 280.0, my + 16.0, mx + mw - 22.0, my + 38.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
+        let snap_lbl = if ui.vault.ink.auto_shape { "  •  Snap ON" } else { "" };
+        let subtitle = format!("{tool_name}  •  {paper_name}{snap_lbl}  •  {} strokes", ui.vault.ink.strokes.len());
+        self.draw_ui_text(dc, brush, ui_small, &subtitle, mx + mw - 340.0, my + 16.0, mx + mw - 22.0, my + 38.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
 
         // Paper area with subtle elevation
         self.fill_rounded(dc, brush, cx + 1.0, cy + 2.0, cw, ch, 10.0, theme.shadow);
@@ -700,6 +702,18 @@ impl ScreenPainter {
                     ry += 28.0;
                 }
             }
+            PaperStyle::Grid => {
+                let mut ry = cy + 20.0;
+                while ry < cy + ch - 8.0 {
+                    self.fill_rect(dc, brush, cx + 12.0, ry, cw - 24.0, 1.0, theme.dot_grid);
+                    ry += 24.0;
+                }
+                let mut rx = cx + 20.0;
+                while rx < cx + cw - 8.0 {
+                    self.fill_rect(dc, brush, rx, cy + 12.0, 1.0, ch - 24.0, theme.dot_grid);
+                    rx += 24.0;
+                }
+            }
             PaperStyle::Blank => {}
         }
 
@@ -711,48 +725,60 @@ impl ScreenPainter {
         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
         dc.PopAxisAlignedClip();
 
-        // Bottom dock inside modal
+        // Bottom dock inside modal (Samsung Notes Drawing Studio + Xournal++ Auto-Shape!)
         let dy = my + mh - 54.0;
-        let mut tx = mx + 20.0;
+        let mut tx = mx + 18.0;
         for (idx, icon) in [(0u8, IconKind::Sketch), (1, IconKind::Bold), (2, IconKind::Eraser)] {
             let active = ui.vault.ink.tool as u8 == idx;
-            self.fill_rounded(dc, brush, tx, dy + 6.0, 30.0, 30.0, 7.0, if active { theme.accent_soft } else { theme.input_bg });
-            draw_icon(dc, brush, rs, icon, tx + 15.0, dy + 21.0, 14.0, if active { theme.accent } else { theme.text_secondary }, 1.3);
-            tx += 34.0;
+            self.fill_rounded(dc, brush, tx, dy + 6.0, 28.0, 30.0, 7.0, if active { theme.accent_soft } else { theme.input_bg });
+            draw_icon(dc, brush, rs, icon, tx + 14.0, dy + 21.0, 13.5, if active { theme.accent } else { theme.text_secondary }, 1.3);
+            tx += 31.0;
         }
-        tx += 8.0;
+        tx += 6.0;
+        for (sid, lbl) in [(0u8, "S"), (1, "M"), (2, "L")] {
+            let active = ui.vault.ink.stroke_size == sid;
+            self.fill_rounded(dc, brush, tx, dy + 7.0, 22.0, 28.0, 6.0, if active { theme.accent_soft } else { theme.input_bg });
+            self.draw_ui_text(dc, brush, ui_small, lbl, tx, dy + 7.0, tx + 22.0, dy + 35.0, if active { theme.accent } else { theme.text_secondary }, DWRITE_TEXT_ALIGNMENT_CENTER);
+            tx += 24.0;
+        }
+        tx += 6.0;
         for &rgb in INK_PALETTE {
             let active = ui.vault.ink.color_rgb == rgb;
-            let cxd = tx + 10.0;
+            let cxd = tx + 9.0;
             let cyd = dy + 21.0;
             dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             if active {
                 brush.SetColor(&theme.text);
-                dc.DrawEllipse(&D2D1_ELLIPSE { point: pt(cxd, cyd), radiusX: 9.0, radiusY: 9.0 }, brush, 1.3, None);
+                dc.DrawEllipse(&D2D1_ELLIPSE { point: pt(cxd, cyd), radiusX: 8.5, radiusY: 8.5 }, brush, 1.4, None);
             }
             brush.SetColor(&hex(rgb, 1.0));
-            dc.FillEllipse(&D2D1_ELLIPSE { point: pt(cxd, cyd), radiusX: 6.0, radiusY: 6.0 }, brush);
+            dc.FillEllipse(&D2D1_ELLIPSE { point: pt(cxd, cyd), radiusX: 5.8, radiusY: 5.8 }, brush);
             dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
-            tx += 23.0;
+            tx += 20.0;
         }
-        tx += 10.0;
-        for (bw, lbl, ico) in [(48.0, "Paper", None), (30.0, "", Some(IconKind::Undo)), (44.0, "Clear", None)] {
+        tx += 6.0;
+        let snap_bg = if ui.vault.ink.auto_shape { theme.accent_soft } else { theme.input_bg };
+        let snap_fg = if ui.vault.ink.auto_shape { theme.accent } else { theme.text_secondary };
+        self.fill_rounded(dc, brush, tx, dy + 7.0, 42.0, 28.0, 7.0, snap_bg);
+        self.draw_ui_text(dc, brush, ui_small, "Snap", tx, dy + 7.0, tx + 42.0, dy + 35.0, snap_fg, DWRITE_TEXT_ALIGNMENT_CENTER);
+        tx += 46.0;
+        for (bw, lbl, ico) in [(44.0, "Paper", None), (28.0, "", Some(IconKind::Undo)), (38.0, "Redo", None), (40.0, "Clear", None)] {
             self.fill_rounded(dc, brush, tx, dy + 7.0, bw, 28.0, 7.0, theme.input_bg);
             if let Some(ic) = ico {
-                draw_icon(dc, brush, rs, ic, tx + 15.0, dy + 21.0, 13.0, theme.text_secondary, 1.3);
+                draw_icon(dc, brush, rs, ic, tx + bw * 0.5, dy + 21.0, 12.5, theme.text_secondary, 1.3);
             } else {
                 self.draw_ui_text(dc, brush, ui_small, lbl, tx, dy + 7.0, tx + bw, dy + 35.0, theme.text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER);
             }
-            tx += bw + 6.0;
+            tx += bw + 4.0;
         }
 
         // Right-aligned Cancel + Insert Sketch
-        let ins_x = mx + mw - 108.0;
-        let can_x = ins_x - 66.0;
-        self.fill_rounded(dc, brush, can_x, dy + 7.0, 58.0, 28.0, 7.0, theme.input_bg);
-        self.draw_ui_text(dc, brush, ui_small, "Cancel", can_x, dy + 7.0, can_x + 58.0, dy + 35.0, theme.text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER);
-        self.fill_rounded(dc, brush, ins_x, dy + 7.0, 90.0, 28.0, 14.0, theme.accent);
-        self.draw_ui_text(dc, brush, ui_small, "Insert", ins_x, dy + 7.0, ins_x + 90.0, dy + 35.0, hex(0xFFFFFF, 1.0), DWRITE_TEXT_ALIGNMENT_CENTER);
+        let ins_x = mx + mw - 102.0;
+        let can_x = ins_x - 62.0;
+        self.fill_rounded(dc, brush, can_x, dy + 7.0, 56.0, 28.0, 7.0, theme.input_bg);
+        self.draw_ui_text(dc, brush, ui_small, "Cancel", can_x, dy + 7.0, can_x + 56.0, dy + 35.0, theme.text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER);
+        self.fill_rounded(dc, brush, ins_x, dy + 7.0, 84.0, 28.0, 14.0, theme.accent);
+        self.draw_ui_text(dc, brush, ui_small, "Insert", ins_x, dy + 7.0, ins_x + 84.0, dy + 35.0, hex(0xFFFFFF, 1.0), DWRITE_TEXT_ALIGNMENT_CENTER);
     }
 
     pub(crate) unsafe fn draw_image_lightbox_bitmap(
@@ -973,38 +999,53 @@ impl ScreenPainter {
             if x >= mx && x <= mx + mw && y >= my && y <= my + mh {
                 let dy = my + mh - 54.0;
                 if y >= dy && y <= dy + 42.0 {
-                    let ins_x = mx + mw - 108.0;
-                    let can_x = ins_x - 66.0;
-                    if x >= ins_x && x <= ins_x + 90.0 {
+                    let ins_x = mx + mw - 102.0;
+                    let can_x = ins_x - 62.0;
+                    if x >= ins_x && x <= ins_x + 84.0 {
                         return Some(HitRegion::VaultInkEmbed);
                     }
-                    if x >= can_x && x <= can_x + 58.0 {
+                    if x >= can_x && x <= can_x + 56.0 {
                         return Some(HitRegion::VaultInkCancel);
                     }
-                    let mut tx = mx + 20.0;
+                    let mut tx = mx + 18.0;
                     for t in 0u8..3 {
-                        if x >= tx && x <= tx + 30.0 {
+                        if x >= tx && x <= tx + 28.0 {
                             return Some(HitRegion::VaultInkTool(t));
                         }
-                        tx += 34.0;
+                        tx += 31.0;
                     }
-                    tx += 8.0;
-                    for ci in 0..INK_PALETTE.len() {
+                    tx += 6.0;
+                    for s in 0u8..3 {
                         if x >= tx && x <= tx + 22.0 {
+                            return Some(HitRegion::VaultInkSize(s));
+                        }
+                        tx += 24.0;
+                    }
+                    tx += 6.0;
+                    for ci in 0..INK_PALETTE.len() {
+                        if x >= tx && x <= tx + 19.0 {
                             return Some(HitRegion::VaultInkColor(ci));
                         }
-                        tx += 23.0;
+                        tx += 20.0;
                     }
-                    tx += 10.0;
-                    if x >= tx && x <= tx + 48.0 {
+                    tx += 6.0;
+                    if x >= tx && x <= tx + 42.0 {
+                        return Some(HitRegion::VaultInkShapeToggle);
+                    }
+                    tx += 46.0;
+                    if x >= tx && x <= tx + 44.0 {
                         return Some(HitRegion::VaultInkPaper);
                     }
-                    tx += 54.0;
-                    if x >= tx && x <= tx + 30.0 {
+                    tx += 48.0;
+                    if x >= tx && x <= tx + 28.0 {
                         return Some(HitRegion::VaultInkUndo);
                     }
-                    tx += 36.0;
-                    if x >= tx && x <= tx + 44.0 {
+                    tx += 32.0;
+                    if x >= tx && x <= tx + 38.0 {
+                        return Some(HitRegion::VaultInkRedo);
+                    }
+                    tx += 42.0;
+                    if x >= tx && x <= tx + 40.0 {
                         return Some(HitRegion::VaultInkClear);
                     }
                 }
