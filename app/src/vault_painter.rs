@@ -234,14 +234,15 @@ impl ScreenPainter {
                 );
                 let cx = vw - 19.0;
                 let cy = ry + row_h * 0.5;
-                if hovered || active {
-                    let close_col = if ui.hover_tab_close == Some(idx) { theme.text } else { theme.text_muted };
-                    self.draw_x_icon(dc, brush, cx, cy, 3.6, close_col, 1.2);
-                } else if tab.is_dirty() {
+                let dirty = tab.is_dirty();
+                if dirty && ui.hover_tab_close != Some(idx) {
                     dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                     brush.SetColor(&theme.accent);
-                    dc.FillEllipse(&windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE { point: crate::screen_painter::pt(cx, cy), radiusX: 2.8, radiusY: 2.8 }, brush);
+                    dc.FillEllipse(&windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE { point: crate::screen_painter::pt(cx, cy), radiusX: 3.0, radiusY: 3.0 }, brush);
                     dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                } else if hovered || active || ui.hover_tab_close == Some(idx) {
+                    let close_col = if ui.hover_tab_close == Some(idx) { theme.text } else { theme.text_muted };
+                    self.draw_x_icon(dc, brush, cx, cy, 3.6, close_col, 1.2);
                 }
             }
             ry += step;

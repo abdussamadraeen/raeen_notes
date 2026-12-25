@@ -5,9 +5,11 @@ use std::thread;
 use std::time::Instant;
 
 use slate_core::{
-    find_all, format_media_embed, next_grapheme, next_word, parse_media_attrs, parse_media_embed,
-    parse_note_metadata, parse_task_prefix, prev_grapheme, prev_word, set_frontmatter_field,
-    toggle_task_line, word_range_at, CardColor, CoalesceKind, DisplayMap, HistoryTree, Json,
+    auto_pair_action, extract_outline_headings, find_all, find_all_with_word, format_media_embed,
+    fuzzy_match_utf16, next_grapheme, next_word, parse_media_attrs, parse_media_embed,
+    parse_note_metadata, parse_task_prefix, preserve_case_replacement, prev_grapheme, prev_word,
+    replace_all_with_options, set_frontmatter_field, should_delete_empty_pair, toggle_task_line,
+    word_range_at, AutoPairOutcome, CardColor, CoalesceKind, DisplayMap, HistoryTree, Json,
     LineEnding, MediaAlign, SafetyLog, SearchOptions, TextEngine,
 };
 use windows::core::{w, PCWSTR};
@@ -1374,23 +1376,16 @@ impl WindowState {
             HitRegion::FindQueryInput => { self.ui.find.focus_replace = false; self.request_redraw(); }
             HitRegion::FindReplaceInput => { self.ui.find.focus_replace = true; self.request_redraw(); }
             HitRegion::FindCase => { self.ui.find.case_sensitive = !self.ui.find.case_sensitive; self.update_find_matches(); self.request_redraw(); }
+            HitRegion::FindWord => { self.ui.find.whole_word = !self.ui.find.whole_word; self.update_find_matches(); self.request_redraw(); }
             HitRegion::FindRegex => { self.ui.find.regex = !self.ui.find.regex; self.update_find_matches(); self.request_redraw(); }
+            HitRegion::FindPreserveCase => { self.ui.find.preserve_case = !self.ui.find.preserve_case; self.request_redraw(); }
             HitRegion::FindPrev => self.step_match(false),
             HitRegion::FindNext => self.step_match(true),
             HitRegion::FindClose => { self.ui.overlay = OverlayKind::None; self.request_redraw(); }
             HitRegion::FindReplaceOne => self.replace_current_match(),
             HitRegion::FindReplaceAll => self.replace_all_matches(),
             HitRegion::PaletteRow(idx) => {
-                if self.ui.overlay == OverlayKind::TabSwitcher {
-                    self.activate_filtered_tab(idx);
-                } else {
-                    let items = filter_palette(&self.ui.overlay_input);
-                    if let Some(item) = items.get(idx) {
-                        let cmd = item.id;
-                        self.ui.overlay = OverlayKind::None;
-                        self.run_command(cmd);
-                    }
-                }
+                self.activate_palette_or_outline_row(idx);
             }
             HitRegion::Splitter => {
                 self.dragging_splitter = true;
@@ -1654,6 +1649,15 @@ impl WindowState {
                 _ => {}
             }
         }
+        if alt && !ctrl && !shift && matches!(self.ui.overlay, OverlayKind::Find | OverlayKind::Replace) {
+            match vk.0 {
+                0x43 /* C */ => { self.ui.find.case_sensitive = !self.ui.find.case_sensitive; self.update_find_matches(); self.request_redraw(); return true; }
+                0x57 /* W */ => { self.ui.find.whole_word = !self.ui.find.whole_word; self.update_find_matches(); self.request_redraw(); return true; }
+                0x52 /* R */ => { self.ui.find.regex = !self.ui.find.regex; self.update_find_matches(); self.request_redraw(); return true; }
+                0x50 /* P */ => { self.ui.find.preserve_case = !self.ui.find.preserve_case; self.request_redraw(); return true; }
+                _ => {}
+            }
+        }
         if alt && !ctrl && !shift {
             match vk {
                 VK_UP => { self.move_current_line(false); return true; }
@@ -1685,7 +1689,10 @@ impl WindowState {
                     }
                     return true;
                 }
-                0x4F /* O */ => { self.dialog_open(); return true; }
+                0x4F /* O */ => {
+                    if shift { self.open_overlay(OverlayKind::Outline); } else { self.dialog_open(); }
+                    return true;
+                }
                 0x53 /* S */ => { if shift { self.dialog_save_as(); } else { self.save_active(); } return true; }
                 0x57 /* W */ => { self.close_tab(self.ui.active_tab); return true; }
                 0x41 /* A */ if shift => { self.open_overlay(OverlayKind::TabSwitcher); return true; }
@@ -1788,24 +1795,13 @@ impl WindowState {
                 VK_BACK => { self.ui.overlay_input.pop(); self.request_redraw(); return true; }
                 _ => return false,
             },
-            OverlayKind::Palette | OverlayKind::TabSwitcher => {
-                let is_tabs = self.ui.overlay == OverlayKind::TabSwitcher;
-                let count = if is_tabs {
-                    let q = self.ui.overlay_input.trim().to_ascii_lowercase();
-                    self.tabs.iter().filter(|t| q.is_empty() || t.title.to_ascii_lowercase().contains(&q)).count()
-                } else {
-                    filter_palette(&self.ui.overlay_input).len()
-                };
+            OverlayKind::Palette | OverlayKind::Outline | OverlayKind::TabSwitcher => {
+                let count = self.palette_or_outline_count();
                 match vk {
                     VK_DOWN => { if count > 0 { self.ui.palette_selected = (self.ui.palette_selected + 1) % count; self.request_redraw(); } return true; }
                     VK_UP => { if count > 0 { self.ui.palette_selected = (self.ui.palette_selected + count - 1) % count; self.request_redraw(); } return true; }
                     VK_RETURN => {
-                        if is_tabs { self.activate_filtered_tab(self.ui.palette_selected); }
-                        else if let Some(item) = filter_palette(&self.ui.overlay_input).get(self.ui.palette_selected) {
-                            let id = item.id;
-                            self.ui.overlay = OverlayKind::None;
-                            self.run_command(id);
-                        }
+                        self.activate_palette_or_outline_row(self.ui.palette_selected);
                         return true;
                     }
                     VK_BACK => { self.ui.overlay_input.pop(); self.ui.palette_selected = 0; self.request_redraw(); return true; }
@@ -1894,7 +1890,7 @@ impl WindowState {
                 self.request_redraw();
             }
             OverlayKind::GoToLine => { if ch.is_ascii_digit() { self.ui.overlay_input.push(ch); self.request_redraw(); } }
-            OverlayKind::Palette | OverlayKind::TabSwitcher => {
+            OverlayKind::Palette | OverlayKind::Outline | OverlayKind::TabSwitcher => {
                 self.ui.overlay_input.push(ch);
                 self.ui.palette_selected = 0;
                 self.request_redraw();
@@ -1915,6 +1911,9 @@ impl WindowState {
                     self.ui.vault.drawer_scroll = 0.0;
                     let _ = self.refresh_vault(false);
                     self.request_redraw();
+                    return;
+                }
+                if self.try_auto_pair_char(ch) {
                     return;
                 }
                 let mut buf = [0u8; 4];
@@ -2052,7 +2051,110 @@ impl WindowState {
                 }
             }
         }
+        // Helix Backspace: delete empty pair (`(|)`, `"|"`) in one stroke
+        if !word && !self.active_tab().read_only && !self.active_tab().has_selection() && self.active_tab().extra_carets.is_empty() {
+            let pair_bounds = {
+                let tab = self.active_tab();
+                let (l, col_b) = tab.engine.byte_to_line_col(tab.cursor);
+                let lt = tab.engine.line_text(l);
+                if col_b <= lt.len() && lt.is_char_boundary(col_b) && should_delete_empty_pair(&lt[..col_b], &lt[col_b..]) {
+                    let prev_c = lt[..col_b].chars().next_back().unwrap();
+                    let next_c = lt[col_b..].chars().next().unwrap();
+                    let ls = tab.engine.line_start_byte(l);
+                    Some((ls + col_b - prev_c.len_utf8(), ls + col_b + next_c.len_utf8()))
+                } else {
+                    None
+                }
+            };
+            if let Some((ds, de)) = pair_bounds {
+                let tab_m = self.active_tab_mut();
+                tab_m.engine.delete_range(ds, de);
+                tab_m.cursor = ds;
+                tab_m.anchor = ds;
+                tab_m.revision += 1;
+                tab_m.history.record(tab_m.engine.clone(), ds, ds, "Delete pair", CoalesceKind::None);
+                self.ensure_caret_visible();
+                self.reset_caret_blink();
+                self.arm_wal_timer();
+                self.sync_window_title();
+                self.request_redraw();
+                return;
+            }
+        }
         self.delete_direction(false, word);
+    }
+
+    fn try_auto_pair_char(&mut self, ch: char) -> bool {
+        if self.active_tab().read_only || !self.active_tab().extra_carets.is_empty() {
+            return false;
+        }
+        let is_md = self.active_tab().is_markdown;
+        let sel = self.active_tab().selection_range();
+        let outcome = {
+            let tab = self.active_tab();
+            if sel.is_some() {
+                auto_pair_action("", "", true, is_md, ch)
+            } else {
+                let (l, col_b) = tab.engine.byte_to_line_col(tab.cursor);
+                let lt = tab.engine.line_text(l);
+                if col_b <= lt.len() && lt.is_char_boundary(col_b) {
+                    auto_pair_action(&lt[..col_b], &lt[col_b..], false, is_md, ch)
+                } else {
+                    AutoPairOutcome::None
+                }
+            }
+        };
+        match outcome {
+            AutoPairOutcome::None => false,
+            AutoPairOutcome::SkipClose => {
+                let tab = self.active_tab_mut();
+                let next = (tab.cursor + ch.len_utf8()).min(tab.engine.len_bytes());
+                tab.cursor = next;
+                tab.anchor = next;
+                tab.preferred_x = None;
+                self.ensure_caret_visible();
+                self.reset_caret_blink();
+                self.request_redraw();
+                true
+            }
+            AutoPairOutcome::InsertPair(open, close) => {
+                let pair_s = format!("{open}{close}");
+                let open_len = open.len_utf8();
+                let tab = self.active_tab_mut();
+                let pos = tab.cursor;
+                tab.engine.insert(pos, &pair_s);
+                tab.cursor = pos + open_len;
+                tab.anchor = tab.cursor;
+                tab.preferred_x = None;
+                tab.revision += 1;
+                tab.history.record(tab.engine.clone(), tab.cursor, tab.anchor, "Auto-pair", CoalesceKind::None);
+                self.ensure_caret_visible();
+                self.reset_caret_blink();
+                self.arm_wal_timer();
+                self.sync_window_title();
+                self.request_redraw();
+                true
+            }
+            AutoPairOutcome::WrapSelection(open, close) => {
+                let Some((s, e)) = sel else { return false };
+                let tab = self.active_tab_mut();
+                let inner = tab.engine.slice_to_string(s, e);
+                let wrapped = format!("{open}{inner}{close}");
+                tab.engine.replace(s, e, &wrapped);
+                let open_len = open.len_utf8();
+                tab.anchor = s + open_len;
+                tab.cursor = s + open_len + inner.len();
+                tab.preferred_x = None;
+                tab.revision += 1;
+                tab.history.record(tab.engine.clone(), tab.cursor, tab.anchor, "Wrap selection", CoalesceKind::None);
+                self.ensure_caret_visible();
+                self.reset_caret_blink();
+                self.arm_wal_timer();
+                self.sync_window_title();
+                self.request_redraw();
+                true
+            }
+        }
     }
 
     fn insert_newline(&mut self) {
@@ -2505,23 +2607,65 @@ impl WindowState {
     fn move_current_line(&mut self, down: bool) {
         if self.active_tab().read_only { return; }
         let tab = self.active_tab_mut();
-        let (line, col_b) = tab.engine.byte_to_line_col(tab.cursor);
         let lines = tab.engine.line_count();
-        if (!down && line == 0) || (down && line + 1 >= lines) { return; }
-        let (a, b) = if down { (line, line + 1) } else { (line - 1, line) };
-        let ta = tab.engine.line_text(a);
-        let tb = tab.engine.line_text(b);
-        let sa = tab.engine.line_start_byte(a);
-        let eb = tab.engine.line_end_byte(b, false);
-        let eol = tab.line_ending.as_str();
-        let swapped = format!("{tb}{eol}{ta}");
-        tab.engine.replace(sa, eb, &swapped);
-        let new_line = if down { line + 1 } else { line - 1 };
-        let new_pos = tab.engine.line_start_byte(new_line) + col_b.min(tab.engine.line_text(new_line).len());
-        tab.cursor = new_pos;
-        tab.anchor = new_pos;
+        let (sl, el, has_sel, orig_s, orig_e, cursor_is_end) = if let Some((s, e)) = tab.selection_range() {
+            let (sl, _) = tab.engine.byte_to_line_col(s);
+            let (mut el, ec) = tab.engine.byte_to_line_col(e);
+            if el > sl && ec == 0 {
+                el -= 1;
+            }
+            (sl, el, true, s, e, tab.cursor >= tab.anchor)
+        } else {
+            let (line, _) = tab.engine.byte_to_line_col(tab.cursor);
+            (line, line, false, tab.cursor, tab.cursor, true)
+        };
+        if (!down && sl == 0) || (down && el + 1 >= lines) { return; }
+
+        let eol = tab.line_ending.as_str().to_owned();
+        if down {
+            let sa = tab.engine.line_start_byte(sl);
+            let blk_end = tab.engine.line_end_byte(el, false);
+            let blk = tab.engine.slice_to_string(sa, blk_end);
+            let below = tab.engine.line_text(el + 1);
+            let eb = tab.engine.line_end_byte(el + 1, false);
+            let shift_b = below.len() + eol.len();
+            let swapped = format!("{below}{eol}{blk}");
+            tab.engine.replace(sa, eb, &swapped);
+            if has_sel {
+                let ns = (orig_s + shift_b).min(tab.engine.len_bytes());
+                let ne = (orig_e + shift_b).min(tab.engine.len_bytes());
+                if cursor_is_end { tab.anchor = ns; tab.cursor = ne; } else { tab.anchor = ne; tab.cursor = ns; }
+            } else {
+                let col_b = orig_s.saturating_sub(sa);
+                let nl = sl + 1;
+                let np = tab.engine.line_start_byte(nl) + col_b.min(tab.engine.line_text(nl).len());
+                tab.cursor = np;
+                tab.anchor = np;
+            }
+        } else {
+            let above_line = sl - 1;
+            let sa = tab.engine.line_start_byte(above_line);
+            let above = tab.engine.line_text(above_line);
+            let blk_start = tab.engine.line_start_byte(sl);
+            let blk_end = tab.engine.line_end_byte(el, false);
+            let blk = tab.engine.slice_to_string(blk_start, blk_end);
+            let shift_b = above.len() + eol.len();
+            let swapped = format!("{blk}{eol}{above}");
+            tab.engine.replace(sa, blk_end, &swapped);
+            if has_sel {
+                let ns = orig_s.saturating_sub(shift_b);
+                let ne = orig_e.saturating_sub(shift_b);
+                if cursor_is_end { tab.anchor = ns; tab.cursor = ne; } else { tab.anchor = ne; tab.cursor = ns; }
+            } else {
+                let col_b = orig_s.saturating_sub(blk_start);
+                let nl = above_line;
+                let np = tab.engine.line_start_byte(nl) + col_b.min(tab.engine.line_text(nl).len());
+                tab.cursor = np;
+                tab.anchor = np;
+            }
+        }
         tab.revision += 1;
-        tab.history.record(tab.engine.clone(), new_pos, new_pos, "Move line", CoalesceKind::None);
+        tab.history.record(tab.engine.clone(), tab.cursor, tab.anchor, "Move line", CoalesceKind::None);
         self.arm_wal_timer();
         self.ensure_caret_visible();
         self.request_redraw();
@@ -2930,12 +3074,58 @@ impl WindowState {
         self.request_redraw();
     }
 
+    fn palette_or_outline_count(&self) -> usize {
+        let q = self.ui.overlay_input.trim();
+        if self.ui.overlay == OverlayKind::TabSwitcher {
+            return self.tabs.iter().filter(|t| fuzzy_match_utf16(q, t.display_title()).is_some()).count();
+        }
+        let outline_mode = self.ui.overlay == OverlayKind::Outline || q.starts_with('#');
+        if outline_mode {
+            let hq = q.strip_prefix('#').unwrap_or(q).trim();
+            return extract_outline_headings(&self.active_tab().engine, 250)
+                .into_iter()
+                .filter(|h| fuzzy_match_utf16(hq, &h.text).is_some())
+                .count();
+        }
+        filter_palette(&self.ui.overlay_input).len()
+    }
+
+    fn activate_palette_or_outline_row(&mut self, filtered_idx: usize) {
+        let q = self.ui.overlay_input.trim().to_owned();
+        if self.ui.overlay == OverlayKind::TabSwitcher {
+            self.activate_filtered_tab(filtered_idx);
+            return;
+        }
+        let outline_mode = self.ui.overlay == OverlayKind::Outline || q.starts_with('#');
+        if outline_mode {
+            let hq = q.strip_prefix('#').unwrap_or(&q).trim();
+            let filtered: Vec<_> = extract_outline_headings(&self.active_tab().engine, 250)
+                .into_iter()
+                .filter(|h| fuzzy_match_utf16(hq, &h.text).is_some())
+                .collect();
+            if let Some(h) = filtered.get(filtered_idx) {
+                let target_line1 = h.line + 1;
+                self.ui.overlay = OverlayKind::None;
+                self.goto_line(target_line1, 1);
+            }
+            return;
+        }
+        if let Some(item) = filter_palette(&self.ui.overlay_input).get(filtered_idx) {
+            let cmd = item.id;
+            self.ui.overlay = OverlayKind::None;
+            self.run_command(cmd);
+        }
+    }
+
     fn activate_filtered_tab(&mut self, filtered_idx: usize) {
-        let q = self.ui.overlay_input.trim().to_ascii_lowercase();
-        let matched: Vec<usize> = self.tabs.iter().enumerate()
-            .filter(|(_, t)| q.is_empty() || t.title.to_ascii_lowercase().contains(&q))
-            .map(|(i, _)| i).collect();
-        if let Some(&target) = matched.get(filtered_idx) {
+        let q = self.ui.overlay_input.trim();
+        let mut scored: Vec<(i32, usize)> = self.tabs.iter().enumerate()
+            .filter_map(|(i, t)| fuzzy_match_utf16(q, t.display_title()).map(|(sc, _)| (sc, i)))
+            .collect();
+        if !q.is_empty() {
+            scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        }
+        if let Some(&(_, target)) = scored.get(filtered_idx) {
             self.ui.active_tab = target;
             self.ui.overlay = OverlayKind::None;
             self.ensure_tab_visible_in_strip(target);
@@ -3408,6 +3598,7 @@ impl WindowState {
         self.ui.palette_selected = 0;
         if matches!(kind, OverlayKind::Find | OverlayKind::Replace) {
             self.ui.find.focus_replace = false;
+            self.ui.find.find_origin = Some(self.active_tab().cursor);
             if let Some((s, e)) = self.active_tab().selection_range() {
                 if e - s <= 128 {
                     let sel = self.active_tab().engine.slice_to_string(s, e);
@@ -3427,10 +3618,10 @@ impl WindowState {
             return;
         }
         let opts = SearchOptions { case_sensitive: self.ui.find.case_sensitive, regex: self.ui.find.regex, max_results: 20_000 };
-        match find_all(&self.active_tab().engine, &self.ui.find.query, opts) {
+        match find_all_with_word(&self.active_tab().engine, &self.ui.find.query, opts, self.ui.find.whole_word) {
             Ok(list) => {
-                let cursor = self.active_tab().cursor;
-                let active = if list.is_empty() { None } else { Some(list.iter().position(|m| m.start >= cursor).unwrap_or(0)) };
+                let origin = self.ui.find.find_origin.unwrap_or(self.active_tab().cursor);
+                let active = if list.is_empty() { None } else { Some(list.iter().position(|m| m.start >= origin).unwrap_or(0)) };
                 self.ui.find.matches = list;
                 self.ui.find.active_match = active;
                 self.ui.find.error = None;
@@ -3447,6 +3638,7 @@ impl WindowState {
         let next = if forward { (cur + 1) % len } else { (cur + len - 1) % len };
         self.ui.find.active_match = Some(next);
         let m = self.ui.find.matches[next];
+        self.ui.find.find_origin = Some(m.start);
         self.select_and_reveal(m.start, m.end);
         self.request_redraw();
     }
@@ -3455,9 +3647,16 @@ impl WindowState {
         if self.active_tab().read_only { return; }
         let Some(idx) = self.ui.find.active_match else { return };
         let Some(m) = self.ui.find.matches.get(idx).copied() else { return };
-        let rep = self.ui.find.replace.clone();
+        let raw_rep = self.ui.find.replace.clone();
+        let preserve = self.ui.find.preserve_case;
         {
             let tab = self.active_tab_mut();
+            let rep = if preserve {
+                let matched = tab.engine.slice_to_string(m.start, m.end);
+                preserve_case_replacement(&matched, &raw_rep)
+            } else {
+                raw_rep
+            };
             let after = tab.engine.replace(m.start, m.end, &rep);
             tab.cursor = after;
             tab.anchor = after;
@@ -3473,10 +3672,12 @@ impl WindowState {
         if self.active_tab().read_only || self.ui.find.query.is_empty() { return; }
         let q = self.ui.find.query.clone();
         let rep = self.ui.find.replace.clone();
+        let whole_word = self.ui.find.whole_word;
+        let preserve_case = self.ui.find.preserve_case;
         let opts = SearchOptions { case_sensitive: self.ui.find.case_sensitive, regex: self.ui.find.regex, max_results: usize::MAX };
         let res = {
             let tab = self.active_tab_mut();
-            slate_core::replace_all(&mut tab.engine, &q, &rep, opts)
+            replace_all_with_options(&mut tab.engine, &q, &rep, opts, whole_word, preserve_case)
         };
         match res {
             Ok(n) if n > 0 => {
@@ -3568,6 +3769,7 @@ impl WindowState {
             "switch_tab" => self.open_overlay(OverlayKind::TabSwitcher),
             "find" => self.open_overlay(OverlayKind::Find),
             "replace" => self.open_overlay(OverlayKind::Replace),
+            "outline" => self.open_overlay(OverlayKind::Outline),
             "goto" => self.open_overlay(OverlayKind::GoToLine),
             "wrap" => self.toggle_wrap(),
             "line_nums" => {

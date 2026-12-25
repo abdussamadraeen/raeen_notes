@@ -53,6 +53,7 @@ pub const PALETTE_SPECS: &[PaletteCommandSpec] = &[
     PaletteCommandSpec { id: "share_menu", label: "Share / Export Note", shortcut: "" },
     PaletteCommandSpec { id: "lock_note", label: "Lock / Unlock Note", shortcut: "" },
     PaletteCommandSpec { id: "clean_md", label: "Toggle Rich Clean / Markdown Source", shortcut: "Ctrl+Alt+M" },
+    PaletteCommandSpec { id: "outline", label: "Go to Heading / Outline", shortcut: "Ctrl+Shift+O" },
     PaletteCommandSpec { id: "find", label: "Find in Note", shortcut: "Ctrl+F" },
     PaletteCommandSpec { id: "replace", label: "Find & Replace", shortcut: "Ctrl+H" },
     PaletteCommandSpec { id: "vault_tasks", label: "View Tasks", shortcut: "" },
@@ -128,4 +129,50 @@ pub fn commands_registry_json() -> String {
     root.insert("slash".to_owned(), Json::Arr(slash_arr));
     root.insert("palette".to_owned(), Json::Arr(pal_arr));
     Json::Obj(root).to_json_string()
+}
+
+/// VS Code QuickInput-style subsequence fuzzy matcher returning `(score, matched_utf16_indices)`.
+pub fn fuzzy_match_utf16(query: &str, candidate: &str) -> Option<(i32, Vec<usize>)> {
+    let q: Vec<char> = query.trim().chars().flat_map(|c| c.to_lowercase()).collect();
+    if q.is_empty() {
+        return Some((0, Vec::new()));
+    }
+    let mut cand_chars: Vec<(usize, char, char)> = Vec::new();
+    let mut u16_pos = 0usize;
+    for ch in candidate.chars() {
+        let low = ch.to_lowercase().next().unwrap_or(ch);
+        cand_chars.push((u16_pos, ch, low));
+        u16_pos += ch.len_utf16();
+    }
+    let mut matched = Vec::with_capacity(q.len());
+    let mut score = 0i32;
+    let mut qi = 0usize;
+    let mut prev_idx: Option<usize> = None;
+
+    for (ci, &(pos_u16, orig, low)) in cand_chars.iter().enumerate() {
+        if qi < q.len() && low == q[qi] {
+            matched.push(pos_u16);
+            if ci == 0 {
+                score += 32;
+            } else {
+                let prev_ch = cand_chars[ci - 1].1;
+                if !prev_ch.is_alphanumeric() || (orig.is_uppercase() && prev_ch.is_lowercase()) {
+                    score += 18;
+                }
+            }
+            if prev_idx.map(|p| p + 1 == ci).unwrap_or(false) {
+                score += 16;
+            } else {
+                score += 4;
+            }
+            prev_idx = Some(ci);
+            qi += 1;
+        }
+    }
+    if qi == q.len() {
+        score -= (cand_chars.len() as i32).min(40) / 4;
+        Some((score, matched))
+    } else {
+        None
+    }
 }

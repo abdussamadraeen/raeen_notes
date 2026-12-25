@@ -1136,7 +1136,7 @@ impl ScreenPainter {
             x + 4.0
         };
 
-        let find_w = 356.0f32.min((canvas_w - 24.0).max(220.0));
+        let find_w = 388.0f32.min((canvas_w - 24.0).max(240.0));
         let find_h = if ui.overlay == OverlayKind::Replace { 84.0 } else { 44.0 };
         let find_rect = [width - find_w - 18.0, editor_top + 10.0, find_w, find_h];
 
@@ -2691,8 +2691,9 @@ impl ScreenPainter {
                 OverlayKind::None => {}
                 OverlayKind::Find | OverlayKind::Replace => self.draw_find_pill(dc, brush, ui, &metrics),
                 OverlayKind::GoToLine => self.draw_goto_pill(dc, brush, width, ui),
-                OverlayKind::Palette => self.draw_palette(dc, brush, width, ui, false, tabs),
-                OverlayKind::TabSwitcher => self.draw_palette(dc, brush, width, ui, true, tabs),
+                OverlayKind::Palette | OverlayKind::Outline | OverlayKind::TabSwitcher => {
+                    self.draw_palette(dc, brush, width, ui, ui.overlay == OverlayKind::TabSwitcher, tabs);
+                }
                 OverlayKind::Shortcuts => self.draw_shortcuts_card(dc, brush, width, height),
                 OverlayKind::QuickCapture
                 | OverlayKind::LockNote
@@ -2807,11 +2808,14 @@ impl ScreenPainter {
                 }
                 let cx = x + tw - 14.0;
                 let cy = ty + th * 0.5;
-                if hovered || active {
-                    self.draw_x_icon(dc, brush, cx, cy, 3.8, theme.text_muted, 1.15);
-                } else if tab.is_dirty() {
+                let dirty = tab.is_dirty();
+                if dirty && ui.hover_tab_close != Some(i) {
+                    dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                     brush.SetColor(&theme.accent);
-                    dc.FillEllipse(&D2D1_ELLIPSE { point: pt(cx, cy), radiusX: 3.0, radiusY: 3.0 }, brush);
+                    dc.FillEllipse(&D2D1_ELLIPSE { point: pt(cx, cy), radiusX: 3.1, radiusY: 3.1 }, brush);
+                    dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                } else if hovered || active || ui.hover_tab_close == Some(i) {
+                    self.draw_x_icon(dc, brush, cx, cy, 3.8, if ui.hover_tab_close == Some(i) { theme.text } else { theme.text_muted }, 1.15);
                 }
                 x += tw + 2.0;
             }
@@ -3395,6 +3399,11 @@ impl ScreenPainter {
 
         let (caret_line, _) = tab.engine.byte_to_line_col(tab.cursor);
         let carets = tab.all_carets();
+        let bracket_pair = if pane_focused && !tab.has_selection() {
+            slate_core::find_matching_bracket(&tab.engine, tab.cursor)
+        } else {
+            None
+        };
         let do_md = ui.markdown_tint && tab.is_markdown;
         let mut in_fence = if do_md { is_line_in_fence(&tab.engine, line_idx) } else { false };
         let show_matches = show_find_matches && matches!(ui.overlay, OverlayKind::Find | OverlayKind::Replace) && !ui.find.matches.is_empty();
@@ -3466,6 +3475,24 @@ impl ScreenPainter {
                     let u16_e = tab.engine.byte_to_utf16(m.end.min(line_end_b)).saturating_sub(tab.engine.byte_to_utf16(line_start_b)) as u32;
                     if u16_e > u16_s {
                         self.draw_range_rects(dc, brush, &layout, text_origin_x, y, u16_s, u16_e - u16_s, if ui.find.active_match == Some(mi) { theme.find_active } else { theme.find_match });
+                    }
+                }
+            }
+            if let Some((b1, b2)) = bracket_pair {
+                for bp in [b1, b2] {
+                    if bp >= line_start_b && bp < line_end_b {
+                        let u16_b = tab.engine.byte_to_utf16(bp).saturating_sub(tab.engine.byte_to_utf16(line_start_b)) as u32;
+                        if (u16_b as usize) < line_u16.len() {
+                            let mut bx = 0.0f32;
+                            let mut by = 0.0f32;
+                            let mut bhm = DWRITE_HIT_TEST_METRICS::default();
+                            if layout.HitTestTextPosition(u16_b, false, &mut bx, &mut by, &mut bhm).is_ok() {
+                                let bw = bhm.width.max(7.0);
+                                let bh = (bhm.height.max(line_h - 2.0)).min(line_h);
+                                self.fill_rounded(dc, brush, text_origin_x + bx, y + by, bw, bh, 2.5, theme.accent_soft);
+                                self.stroke_rounded(dc, brush, text_origin_x + bx, y + by, bw, bh, 2.5, theme.accent, 1.0);
+                            }
+                        }
                     }
                 }
             }
@@ -3637,9 +3664,21 @@ impl ScreenPainter {
             self.draw_ui_text(dc, brush, fmt, &label, x0, top, rx, height, if active { theme.accent } else if hovered { theme.text } else { theme.text_muted }, DWRITE_TEXT_ALIGNMENT_CENTER);
             rx = x0;
         }
-        let lines = tab.engine.line_count();
-        let bytes = tab.engine.total_bytes_including_tail() as u64;
-        self.draw_ui_text(dc, brush, fmt, &format!("{lines} lines · {}", format_bytes(bytes)), (rx - 200.0).max(200.0), top, rx - 10.0, height, theme.text_muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
+        let status_summary = if let Some(ref rd) = self.rich_doc {
+            if self.is_rich_clean(tab, ui) && !rd.encrypted {
+                let mins = if rd.word_count == 0 { 0 } else { (rd.word_count / 200).max(1) };
+                format!("{} words · {} min read", rd.word_count, mins)
+            } else {
+                let lines = tab.engine.line_count();
+                let bytes = tab.engine.total_bytes_including_tail() as u64;
+                format!("{lines} lines · {}", format_bytes(bytes))
+            }
+        } else {
+            let lines = tab.engine.line_count();
+            let bytes = tab.engine.total_bytes_including_tail() as u64;
+            format!("{lines} lines · {}", format_bytes(bytes))
+        };
+        self.draw_ui_text(dc, brush, fmt, &status_summary, (rx - 220.0).max(200.0), top, rx - 10.0, height, theme.text_muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
     }
 
     unsafe fn draw_find_pill(&self, dc: &ID2D1DeviceContext, brush: &ID2D1SolidColorBrush, ui: &UiSnapshot, metrics: &LayoutMetrics) {
@@ -3651,7 +3690,7 @@ impl ScreenPainter {
         let Some(ref fmt) = self.ui_fmt else { return };
         let Some(ref sfmt) = self.ui_small_fmt else { return };
 
-        let q_w = w - 148.0;
+        let q_w = w - 178.0;
         let q_x = x + 8.0;
         let q_y = y + 8.0;
         let not_found = !ui.find.query.is_empty() && ui.find.matches.is_empty();
@@ -3676,9 +3715,19 @@ impl ScreenPainter {
         }
 
         let mut bx = q_x + q_w + 6.0;
-        for (lbl, bw, active) in [("Aa", 26.0, ui.find.case_sensitive), (".*", 26.0, ui.find.regex), ("↑", 24.0, false), ("↓", 24.0, false), ("×", 24.0, false)] {
-            if active { self.fill_rounded(dc, brush, bx, q_y + 2.0, bw, 24.0, 4.0, theme.accent_soft); }
-            self.draw_ui_text(dc, brush, sfmt, lbl, bx, q_y, bx + bw, q_y + 28.0, if active { theme.accent } else { theme.text_muted }, DWRITE_TEXT_ALIGNMENT_CENTER);
+        for (lbl, bw, active, reg) in [
+            ("Aa", 26.0, ui.find.case_sensitive, HitRegion::FindCase),
+            ("W", 24.0, ui.find.whole_word, HitRegion::FindWord),
+            (".*", 26.0, ui.find.regex, HitRegion::FindRegex),
+            ("↑", 24.0, false, HitRegion::FindPrev),
+            ("↓", 24.0, false, HitRegion::FindNext),
+            ("×", 24.0, false, HitRegion::FindClose),
+        ] {
+            let hov = ui.hover_region == reg;
+            if active || hov {
+                self.fill_rounded(dc, brush, bx, q_y + 2.0, bw, 24.0, 4.0, if active { theme.accent_soft } else { theme.overlay_hover });
+            }
+            self.draw_ui_text(dc, brush, sfmt, lbl, bx, q_y, bx + bw, q_y + 28.0, if active { theme.accent } else if hov { theme.text } else { theme.text_muted }, DWRITE_TEXT_ALIGNMENT_CENTER);
             bx += bw + 2.0;
         }
 
@@ -3688,12 +3737,18 @@ impl ScreenPainter {
             self.stroke_rounded(dc, brush, q_x, r_y, q_w, 28.0, 5.0, if ui.find.focus_replace { theme.accent } else { theme.border }, 1.0);
             let r_disp = if ui.find.replace.is_empty() { "Replace" } else { &ui.find.replace };
             self.draw_ui_text(dc, brush, fmt, r_disp, q_x + 8.0, r_y, q_x + q_w - 6.0, r_y + 28.0, if ui.find.replace.is_empty() { theme.text_muted } else { theme.text }, DWRITE_TEXT_ALIGNMENT_LEADING);
-            let one_x = q_x + q_w + 6.0;
-            self.fill_rounded(dc, brush, one_x, r_y + 2.0, 62.0, 24.0, 4.0, theme.overlay_hover);
-            self.draw_ui_text(dc, brush, sfmt, "Replace", one_x, r_y, one_x + 62.0, r_y + 28.0, theme.text, DWRITE_TEXT_ALIGNMENT_CENTER);
+            let ab_x = q_x + q_w + 6.0;
+            let ab_hov = ui.hover_region == HitRegion::FindPreserveCase;
+            if ui.find.preserve_case || ab_hov {
+                self.fill_rounded(dc, brush, ab_x, r_y + 2.0, 28.0, 24.0, 4.0, if ui.find.preserve_case { theme.accent_soft } else { theme.overlay_hover });
+            }
+            self.draw_ui_text(dc, brush, sfmt, "AB", ab_x, r_y, ab_x + 28.0, r_y + 28.0, if ui.find.preserve_case { theme.accent } else { theme.text_muted }, DWRITE_TEXT_ALIGNMENT_CENTER);
+            let one_x = ab_x + 32.0;
+            self.fill_rounded(dc, brush, one_x, r_y + 2.0, 64.0, 24.0, 4.0, if ui.hover_region == HitRegion::FindReplaceOne { theme.surface_hover } else { theme.overlay_hover });
+            self.draw_ui_text(dc, brush, sfmt, "Replace", one_x, r_y, one_x + 64.0, r_y + 28.0, theme.text, DWRITE_TEXT_ALIGNMENT_CENTER);
             let all_x = one_x + 68.0;
-            self.fill_rounded(dc, brush, all_x, r_y + 2.0, 60.0, 24.0, 4.0, theme.accent_soft);
-            self.draw_ui_text(dc, brush, sfmt, "All", all_x, r_y, all_x + 60.0, r_y + 28.0, theme.accent, DWRITE_TEXT_ALIGNMENT_CENTER);
+            self.fill_rounded(dc, brush, all_x, r_y + 2.0, 62.0, 24.0, 4.0, theme.accent_soft);
+            self.draw_ui_text(dc, brush, sfmt, "All", all_x, r_y, all_x + 62.0, r_y + 28.0, theme.accent, DWRITE_TEXT_ALIGNMENT_CENTER);
         }
     }
 
@@ -3713,18 +3768,109 @@ impl ScreenPainter {
         }
     }
 
+    unsafe fn draw_palette_label_fuzzy(
+        &self,
+        dc: &ID2D1DeviceContext,
+        brush: &ID2D1SolidColorBrush,
+        fmt: &IDWriteTextFormat,
+        text: &str,
+        matched_u16: &[usize],
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        base_color: D2D1_COLOR_F,
+    ) {
+        if matched_u16.is_empty() {
+            self.draw_ui_text(dc, brush, fmt, text, x0, y0, x1, y1, base_color, DWRITE_TEXT_ALIGNMENT_LEADING);
+            return;
+        }
+        let w = to_wide_str(text);
+        let len = w.len().saturating_sub(1);
+        if let Ok(layout) = self.dwrite.CreateTextLayout(&w[..len], fmt, (x1 - x0).max(8.0), (y1 - y0).max(8.0)) {
+            if let Some(ref link_b) = self.gpu.as_ref().map(|g| &g.md_link_brush) {
+                for &idx in matched_u16 {
+                    if idx < len {
+                        let range = DWRITE_TEXT_RANGE { startPosition: idx as u32, length: 1 };
+                        let _ = layout.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range);
+                        let _ = layout.SetDrawingEffect(*link_b, range);
+                    }
+                }
+            }
+            brush.SetColor(&base_color);
+            dc.DrawTextLayout(pt(x0, y0), &layout, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        } else {
+            self.draw_ui_text(dc, brush, fmt, text, x0, y0, x1, y1, base_color, DWRITE_TEXT_ALIGNMENT_LEADING);
+        }
+    }
+
     unsafe fn draw_palette(&self, dc: &ID2D1DeviceContext, brush: &ID2D1SolidColorBrush, width: f32, ui: &UiSnapshot, tab_mode: bool, tabs: &[TabDoc]) {
         let theme = self.theme;
-        let q_low = ui.overlay_input.trim().to_ascii_lowercase();
-        let tab_rows: Vec<(usize, String, String)> = if tab_mode {
-            tabs.iter().enumerate().filter(|(_, t)| q_low.is_empty() || t.title.to_ascii_lowercase().contains(&q_low)).map(|(i, t)| (i, t.title.clone(), if t.is_dirty() { "Modified" } else { "Saved" }.to_owned())).collect()
-        } else { Vec::new() };
-        let cmd_items = if tab_mode { Vec::new() } else { filter_palette(&ui.overlay_input) };
-        let total = if tab_mode { tab_rows.len() } else { cmd_items.len() };
-        let visible = total.min(8);
-        let w = 440.0f32.min(width - 40.0);
+        let q_trim = ui.overlay_input.trim();
+        let outline_mode = ui.overlay == OverlayKind::Outline || (!tab_mode && q_trim.starts_with('#'));
+
+        struct PalRow {
+            label: String,
+            right: String,
+            matched: Vec<usize>,
+        }
+        let rows: Vec<PalRow> = if tab_mode {
+            let mut scored: Vec<(i32, usize, PalRow)> = tabs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, t)| {
+                    slate_core::fuzzy_match_utf16(q_trim, t.display_title()).map(|(sc, matched)| {
+                        (
+                            sc,
+                            i,
+                            PalRow {
+                                label: t.display_title().to_owned(),
+                                right: if t.is_dirty() { "Modified" } else { "Saved" }.to_owned(),
+                                matched,
+                            },
+                        )
+                    })
+                })
+                .collect();
+            if !q_trim.is_empty() {
+                scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            }
+            scored.into_iter().map(|(_, _, r)| r).collect()
+        } else if outline_mode {
+            let hq = q_trim.strip_prefix('#').unwrap_or(q_trim).trim();
+            let active = &tabs[ui.active_tab.min(tabs.len().saturating_sub(1))];
+            let headings = slate_core::extract_outline_headings(&active.engine, 250);
+            headings
+                .into_iter()
+                .filter_map(|h| {
+                    let prefix = match h.level {
+                        1 => "H1  ",
+                        2 => "H2    ",
+                        _ => "H3      ",
+                    };
+                    let pref_u16 = prefix.encode_utf16().count();
+                    slate_core::fuzzy_match_utf16(hq, &h.text).map(|(_sc, idxs)| PalRow {
+                        label: format!("{prefix}{}", h.text),
+                        right: format!("Ln {}", h.line + 1),
+                        matched: idxs.into_iter().map(|p| p + pref_u16).collect(),
+                    })
+                })
+                .collect()
+        } else {
+            crate::editor_state::filter_palette_scored(&ui.overlay_input)
+                .into_iter()
+                .map(|(item, matched)| PalRow {
+                    label: item.label.to_owned(),
+                    right: item.shortcut.to_owned(),
+                    matched,
+                })
+                .collect()
+        };
+
+        let visible = rows.len().min(8);
+        let w = 460.0f32.min(width - 40.0);
         let row_h = 30.0;
-        let h = 48.0 + visible as f32 * row_h + 6.0;
+        let h = 48.0 + visible.max(1) as f32 * row_h + 6.0;
         let x = (width - w) * 0.5;
         let y = TITLEBAR_H + 22.0;
 
@@ -3735,23 +3881,45 @@ impl ScreenPainter {
         self.stroke_rounded(dc, brush, x + 10.0, y + 10.0, w - 20.0, 30.0, 6.0, theme.accent, 1.0);
 
         if let Some(ref fmt) = self.ui_fmt {
-            let ph = if tab_mode { "Switch tab…" } else { "Search commands…" };
+            let ph = if tab_mode {
+                "Switch tab…"
+            } else if outline_mode {
+                "Jump to heading…"
+            } else {
+                "Commands (or # to jump to heading)…"
+            };
             let txt = if ui.overlay_input.is_empty() { ph } else { &ui.overlay_input };
             self.draw_ui_text(dc, brush, fmt, txt, x + 20.0, y + 10.0, x + w - 20.0, y + 40.0, if ui.overlay_input.is_empty() { theme.text_muted } else { theme.text }, DWRITE_TEXT_ALIGNMENT_LEADING);
         }
 
-        let start = if ui.palette_selected >= visible && visible > 0 { ui.palette_selected + 1 - visible } else { 0 };
         if let (Some(fmt), Some(sfmt)) = (&self.ui_fmt, &self.ui_small_fmt) {
+            if rows.is_empty() {
+                let empty_msg = if outline_mode { "No matching headings in this note" } else { "No matching commands" };
+                self.draw_ui_text(dc, brush, sfmt, empty_msg, x + 20.0, y + 48.0, x + w - 20.0, y + 48.0 + row_h, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
+                return;
+            }
+            let start = if ui.palette_selected >= visible && visible > 0 { ui.palette_selected + 1 - visible } else { 0 };
             for slot in 0..visible {
                 let real_idx = start + slot;
                 let ry = y + 48.0 + slot as f32 * row_h;
                 if real_idx == ui.palette_selected {
                     self.fill_rounded(dc, brush, x + 8.0, ry + 1.0, w - 16.0, row_h - 2.0, 5.0, theme.accent_soft);
                 }
-                let (label, right_hint): (&str, &str) = if tab_mode { (&tab_rows[real_idx].1, &tab_rows[real_idx].2) } else { (cmd_items[real_idx].label, cmd_items[real_idx].shortcut) };
-                self.draw_ui_text(dc, brush, fmt, label, x + 20.0, ry, x + w - 116.0, ry + row_h, if real_idx == ui.palette_selected { theme.text } else { theme.text_muted }, DWRITE_TEXT_ALIGNMENT_LEADING);
-                if !right_hint.is_empty() {
-                    self.draw_ui_text(dc, brush, sfmt, right_hint, x + w - 116.0, ry, x + w - 18.0, ry + row_h, theme.gutter_active, DWRITE_TEXT_ALIGNMENT_TRAILING);
+                let row = &rows[real_idx];
+                self.draw_palette_label_fuzzy(
+                    dc,
+                    brush,
+                    fmt,
+                    &row.label,
+                    &row.matched,
+                    x + 20.0,
+                    ry,
+                    x + w - 116.0,
+                    ry + row_h,
+                    if real_idx == ui.palette_selected { theme.text } else { theme.text_muted },
+                );
+                if !row.right.is_empty() {
+                    self.draw_ui_text(dc, brush, sfmt, &row.right, x + w - 116.0, ry, x + w - 18.0, ry + row_h, theme.gutter_active, DWRITE_TEXT_ALIGNMENT_TRAILING);
                 }
             }
         }
@@ -3761,14 +3929,14 @@ impl ScreenPainter {
         let theme = self.theme;
         let rows: [(&str, &str); 14] = [
             ("Ctrl+N", "New note"),
-            ("Ctrl+Shift+F", "New folder"),
+            ("Ctrl+Shift+O", "Jump to heading"),
             ("Ctrl+\\ / Alt+V", "Folders / V-tabs"),
             ("Ctrl+Alt+Space", "Quick note"),
-            ("Ctrl+V", "Paste text or photo"),
+            ("Alt+Up / Down", "Move line(s)"),
             ("Ctrl+B / I", "Bold / Italic"),
             ("Ctrl+Alt+M", "Toggle Source view"),
             ("Ctrl+F / H", "Find / Replace"),
-            ("Ctrl+O / S", "Open / Save"),
+            ("Alt+W / Alt+P", "Whole word / Case"),
             ("Ctrl+P", "Command palette"),
             ("Ctrl+Shift+T", "Switch theme"),
             ("Ctrl+Z / Y", "Undo / Redo"),
@@ -3931,39 +4099,57 @@ impl ScreenPainter {
         if ui.overlay == OverlayKind::Find || ui.overlay == OverlayKind::Replace {
             let [fx, fy, fw, fh] = m.find_rect;
             if x >= fx && x <= fx + fw && y >= fy && y <= fy + fh {
-                let q_w = fw - 148.0;
+                let q_w = fw - 178.0;
                 let q_x = fx + 8.0;
                 let q_y = fy + 8.0;
                 if y >= q_y && y <= q_y + 28.0 {
                     if x >= q_x && x <= q_x + q_w { return HitRegion::FindQueryInput; }
                     let mut bx = q_x + q_w + 6.0;
-                    for (bw, reg) in [(26.0, HitRegion::FindCase), (26.0, HitRegion::FindRegex), (24.0, HitRegion::FindPrev), (24.0, HitRegion::FindNext), (24.0, HitRegion::FindClose)] {
+                    for (bw, reg) in [
+                        (26.0, HitRegion::FindCase),
+                        (24.0, HitRegion::FindWord),
+                        (26.0, HitRegion::FindRegex),
+                        (24.0, HitRegion::FindPrev),
+                        (24.0, HitRegion::FindNext),
+                        (24.0, HitRegion::FindClose),
+                    ] {
                         if x >= bx && x <= bx + bw { return reg; }
                         bx += bw + 2.0;
                     }
                 }
                 if ui.overlay == OverlayKind::Replace && y >= fy + 46.0 && y <= fy + 74.0 {
                     if x >= q_x && x <= q_x + q_w { return HitRegion::FindReplaceInput; }
-                    let one_x = q_x + q_w + 6.0;
-                    if x >= one_x && x <= one_x + 62.0 { return HitRegion::FindReplaceOne; }
-                    if x >= one_x + 68.0 && x <= one_x + 128.0 { return HitRegion::FindReplaceAll; }
+                    let ab_x = q_x + q_w + 6.0;
+                    if x >= ab_x && x <= ab_x + 28.0 { return HitRegion::FindPreserveCase; }
+                    let one_x = ab_x + 32.0;
+                    if x >= one_x && x <= one_x + 64.0 { return HitRegion::FindReplaceOne; }
+                    let all_x = one_x + 68.0;
+                    if x >= all_x && x <= all_x + 62.0 { return HitRegion::FindReplaceAll; }
                 }
                 return HitRegion::OverlayBody;
             }
-        } else if matches!(ui.overlay, OverlayKind::Palette | OverlayKind::TabSwitcher) {
-            let q_low = ui.overlay_input.trim().to_ascii_lowercase();
+        } else if matches!(ui.overlay, OverlayKind::Palette | OverlayKind::Outline | OverlayKind::TabSwitcher) {
+            let q_trim = ui.overlay_input.trim();
+            let outline_mode = ui.overlay == OverlayKind::Outline || q_trim.starts_with('#');
             let count = if ui.overlay == OverlayKind::TabSwitcher {
-                tabs.iter().filter(|t| q_low.is_empty() || t.title.to_ascii_lowercase().contains(&q_low)).count()
+                tabs.iter().filter(|t| slate_core::fuzzy_match_utf16(q_trim, t.display_title()).is_some()).count()
+            } else if outline_mode {
+                let hq = q_trim.strip_prefix('#').unwrap_or(q_trim).trim();
+                let active = &tabs[ui.active_tab.min(tabs.len().saturating_sub(1))];
+                slate_core::extract_outline_headings(&active.engine, 250)
+                    .into_iter()
+                    .filter(|h| slate_core::fuzzy_match_utf16(hq, &h.text).is_some())
+                    .count()
             } else {
                 filter_palette(&ui.overlay_input).len()
             };
             let visible = count.min(8);
-            let pw = 440.0f32.min(width - 40.0);
-            let ph = 48.0 + visible as f32 * 30.0 + 6.0;
+            let pw = 460.0f32.min(width - 40.0);
+            let ph = 48.0 + visible.max(1) as f32 * 30.0 + 6.0;
             let px = (width - pw) * 0.5;
             let py = TITLEBAR_H + 22.0;
             if x >= px && x <= px + pw && y >= py && y <= py + ph {
-                if y >= py + 48.0 {
+                if y >= py + 48.0 && visible > 0 {
                     let slot = ((y - (py + 48.0)) / 30.0) as usize;
                     let start = if ui.palette_selected >= visible && visible > 0 { ui.palette_selected + 1 - visible } else { 0 };
                     if slot < visible { return HitRegion::PaletteRow(start + slot); }

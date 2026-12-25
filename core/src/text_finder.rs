@@ -930,3 +930,170 @@ impl RegexParser {
         Err("unclosed '['".to_owned())
     }
 }
+
+#[inline]
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn is_word_char_byte_before(engine: &TextEngine, byte_pos: usize) -> bool {
+    if byte_pos == 0 {
+        return false;
+    }
+    let from = byte_pos.saturating_sub(4);
+    let bytes = engine.slice_bytes(from, byte_pos);
+    let mut start = 0usize;
+    while start < bytes.len() && (bytes[start] & 0xC0) == 0x80 {
+        start += 1;
+    }
+    std::str::from_utf8(&bytes[start..])
+        .ok()
+        .and_then(|s| s.chars().next_back())
+        .map(is_word_char)
+        .unwrap_or(false)
+}
+
+fn is_word_char_byte_at(engine: &TextEngine, byte_pos: usize) -> bool {
+    let len = engine.len_bytes();
+    if byte_pos >= len {
+        return false;
+    }
+    let to = (byte_pos + 4).min(len);
+    let bytes = engine.slice_bytes(byte_pos, to);
+    for end in (1..=bytes.len()).rev() {
+        if let Ok(s) = std::str::from_utf8(&bytes[..end]) {
+            if let Some(c) = s.chars().next() {
+                return is_word_char(c);
+            }
+        }
+    }
+    false
+}
+
+/// Filters match ranges down to standalone whole-word boundaries (ignoring substrings inside words).
+pub fn filter_whole_word_matches(engine: &TextEngine, matches: Vec<MatchRange>) -> Vec<MatchRange> {
+    matches
+        .into_iter()
+        .filter(|m| !is_word_char_byte_before(engine, m.start) && !is_word_char_byte_at(engine, m.end))
+        .collect()
+}
+
+/// Searches `engine` with optional VS Code-style whole-word filtering.
+pub fn find_all_with_word(
+    engine: &TextEngine,
+    query: &str,
+    opts: SearchOptions,
+    whole_word: bool,
+) -> Result<Vec<MatchRange>, String> {
+    if !whole_word {
+        return find_all(engine, query, opts);
+    }
+    let raw = find_all(
+        engine,
+        query,
+        SearchOptions {
+            max_results: opts.max_results.saturating_mul(4).max(opts.max_results),
+            ..opts
+        },
+    )?;
+    let mut filtered = filter_whole_word_matches(engine, raw);
+    filtered.truncate(opts.max_results);
+    Ok(filtered)
+}
+
+/// Preserves uppercase, lowercase, Title Case, or toggleCase from `matched` onto `replacement`
+/// (following VS Code's `buildReplaceStringWithCasePreserved`).
+pub fn preserve_case_replacement(matched: &str, replacement: &str) -> String {
+    if matched.is_empty() || replacement.is_empty() {
+        return replacement.to_owned();
+    }
+    let mut m_chars = matched.chars();
+    let Some(first_m) = m_chars.next() else {
+        return replacement.to_owned();
+    };
+    let rest_m: Vec<char> = m_chars.collect();
+    let has_alpha = matched.chars().any(|c| c.is_alphabetic());
+    if !has_alpha {
+        return replacement.to_owned();
+    }
+    if matched
+        .chars()
+        .filter(|c| c.is_alphabetic())
+        .all(|c| c.is_uppercase())
+    {
+        return replacement.to_uppercase();
+    }
+    if matched
+        .chars()
+        .filter(|c| c.is_alphabetic())
+        .all(|c| c.is_lowercase())
+    {
+        return replacement.to_lowercase();
+    }
+    let rest_lower = rest_m
+        .iter()
+        .filter(|c| c.is_alphabetic())
+        .all(|c| c.is_lowercase());
+    if first_m.is_uppercase() && rest_lower {
+        let mut r_chars = replacement.chars();
+        if let Some(first_r) = r_chars.next() {
+            let mut out = String::with_capacity(replacement.len());
+            for uc in first_r.to_uppercase() {
+                out.push(uc);
+            }
+            out.push_str(&r_chars.as_str().to_lowercase());
+            return out;
+        }
+    }
+    let rest_has_alpha = rest_m.iter().any(|c| c.is_alphabetic());
+    let rest_upper = rest_m
+        .iter()
+        .filter(|c| c.is_alphabetic())
+        .all(|c| c.is_uppercase());
+    if first_m.is_lowercase() && rest_has_alpha && rest_upper {
+        let mut r_chars = replacement.chars();
+        if let Some(first_r) = r_chars.next() {
+            let mut out = String::with_capacity(replacement.len());
+            for lc in first_r.to_lowercase() {
+                out.push(lc);
+            }
+            out.push_str(&r_chars.as_str().to_uppercase());
+            return out;
+        }
+    }
+    replacement.to_owned()
+}
+
+/// Replaces all occurrences honoring optional whole-word matching and VS Code case preservation.
+pub fn replace_all_with_options(
+    engine: &mut TextEngine,
+    query: &str,
+    replacement: &str,
+    opts: SearchOptions,
+    whole_word: bool,
+    preserve_case: bool,
+) -> Result<usize, String> {
+    let matches = find_all_with_word(
+        engine,
+        query,
+        SearchOptions {
+            max_results: usize::MAX,
+            ..opts
+        },
+        whole_word,
+    )?;
+    if matches.is_empty() {
+        return Ok(0);
+    }
+    let count = matches.len();
+    for m in matches.into_iter().rev() {
+        let rep = if preserve_case {
+            let matched = engine.slice_to_string(m.start, m.end);
+            preserve_case_replacement(&matched, replacement)
+        } else {
+            replacement.to_owned()
+        };
+        engine.replace(m.start, m.end, &rep);
+    }
+    Ok(count)
+}

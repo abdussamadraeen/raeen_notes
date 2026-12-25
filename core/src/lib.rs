@@ -22,8 +22,9 @@ pub mod vector_search;
 
 pub use ai_format::smart_format_note;
 pub use commands::{
-    commands_registry_json, meeting_template, project_brief_template, slash_expansion,
-    PaletteCommandSpec, SlashOptionSpec, PALETTE_SPECS, SLASH_COMMANDS, TABLE_TEMPLATE_3X3,
+    commands_registry_json, fuzzy_match_utf16, meeting_template, project_brief_template,
+    slash_expansion, PaletteCommandSpec, SlashOptionSpec, PALETTE_SPECS, SLASH_COMMANDS,
+    TABLE_TEMPLATE_3X3,
 };
 pub use diff_engine::{diff_engines, myers_line_diff, DiffKind, DiffRow};
 pub use display_map::{detect_fold_region, DisplayMap, FoldKind, FoldRegion};
@@ -38,11 +39,12 @@ pub use macro_recorder::{MacroOp, MacroRecorder};
 pub use merge_diff::{merge_three_way, MergeResult};
 pub use mindmap::{parse_outline_tree, MindMapEdge, MindMapLayout, MindMapNode};
 pub use rich_doc::{
-    build_markdown_table, clean_markdown_text, inline_close_advance, inline_styles_at_cursor,
-    is_table_separator, parse_numbered_prefix, parse_rich_doc, rich_doc_to_json,
-    rich_link_at_line_byte, smart_enter_continuation, split_table_cell_ranges, strip_inline_rich,
-    table_modify_row_col, toggle_inline_wrap_text, RichBlock, RichBlockKind, RichDocument,
-    RichSpan, RichSpanStyle, RichTableCell, StrippedRichText,
+    auto_pair_action, build_markdown_table, clean_markdown_text, extract_outline_headings,
+    find_matching_bracket, inline_close_advance, inline_styles_at_cursor, is_table_separator,
+    parse_numbered_prefix, parse_rich_doc, rich_doc_to_json, rich_link_at_line_byte,
+    should_delete_empty_pair, smart_enter_continuation, split_table_cell_ranges, strip_inline_rich,
+    table_modify_row_col, toggle_inline_wrap_text, AutoPairOutcome, OutlineHeading, RichBlock,
+    RichBlockKind, RichDocument, RichSpan, RichSpanStyle, RichTableCell, StrippedRichText,
 };
 pub use safety_log::{crc32c, crc32c_update, path_hash_hex, LogOp, RecoveredDoc, SafetyLog};
 pub use syntax_hint::{highlight_markdown_line, SpanKind, StyleSpan};
@@ -52,7 +54,11 @@ pub use text_chunk::{
     ByteStore, TextChunk, TextStats,
 };
 pub use text_engine::{LineEnding, TextEngine, DEFAULT_INDEX_CHUNK_BYTES};
-pub use text_finder::{find_all, find_next, replace_all, MatchRange, MiniRegex, SearchOptions};
+pub use text_finder::{
+    filter_whole_word_matches, find_all, find_all_with_word, find_next,
+    preserve_case_replacement, replace_all, replace_all_with_options, MatchRange, MiniRegex,
+    SearchOptions,
+};
 pub use theme_tokens::{theme_tokens, Rgba, ThemeId, ThemeTokens};
 pub use vault_fs::{
     asset_hash_hex, create_folder_rel, create_note_file, empty_trash_dir, filter_notes,

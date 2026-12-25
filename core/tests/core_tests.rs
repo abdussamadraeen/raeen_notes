@@ -613,5 +613,65 @@ fn shared_themes_commands_ink_rich_doc_and_vault_fs() {
     assert_eq!(added_row.len(), 5);
     let (_, _, del_col) = slate_core::table_modify_row_col(&tbl_lines, 0, 0, "del_col").unwrap();
     assert!(del_col[0].matches('|').count() == 4); // 3 cols
+
+    // VS Code Find enhancements: whole-word boundary filter & preserve-case replacement
+    let mut f_eng = TextEngine::from_text("Note note notebook NOTE NoTe");
+    let ww_hits = slate_core::find_all_with_word(
+        &f_eng,
+        "note",
+        SearchOptions { case_sensitive: false, regex: false, max_results: 100 },
+        true,
+    )
+    .unwrap();
+    assert_eq!(ww_hits.len(), 4); // excludes "notebook"
+    assert_eq!(slate_core::preserve_case_replacement("Note", "card"), "Card");
+    assert_eq!(slate_core::preserve_case_replacement("NOTE", "card"), "CARD");
+    assert_eq!(slate_core::preserve_case_replacement("note", "Card"), "card");
+    let rep_n = slate_core::replace_all_with_options(
+        &mut f_eng,
+        "note",
+        "card",
+        SearchOptions { case_sensitive: false, regex: false, max_results: usize::MAX },
+        true,
+        true,
+    )
+    .unwrap();
+    assert_eq!(rep_n, 4);
+    assert_eq!(f_eng.to_string_full(), "Card card notebook CARD card");
+
+    // Helix-inspired smart auto-pairs, contraction safety, Backspace pair delete, and bracket match
+    assert_eq!(
+        slate_core::auto_pair_action("don", "", false, true, '\''),
+        slate_core::AutoPairOutcome::None
+    );
+    assert_eq!(
+        slate_core::auto_pair_action("call(", "", false, true, '"'),
+        slate_core::AutoPairOutcome::InsertPair('"', '"')
+    );
+    assert_eq!(
+        slate_core::auto_pair_action("call(", ")", false, true, ')'),
+        slate_core::AutoPairOutcome::SkipClose
+    );
+    assert_eq!(
+        slate_core::auto_pair_action("hello ", "", true, true, '*'),
+        slate_core::AutoPairOutcome::WrapSelection('*', '*')
+    );
+    assert!(slate_core::should_delete_empty_pair("(", ")"));
+    assert!(!slate_core::should_delete_empty_pair("a", ")"));
+
+    let br_eng = TextEngine::from_text("fn f() { let x = (1 + [2]); }");
+    assert_eq!(slate_core::find_matching_bracket(&br_eng, 7), Some((7, 28)));
+    assert_eq!(slate_core::find_matching_bracket(&br_eng, 26), Some((25, 17)));
+
+    // Document outline headings (skipping frontmatter and fenced code blocks) & VS Code fuzzy palette
+    let md_eng = TextEngine::from_text("---\ntitle: Spec\n---\n# Intro\n```\n# not a heading\n```\n## Details\n");
+    let outline = slate_core::extract_outline_headings(&md_eng, 50);
+    assert_eq!(outline.len(), 2);
+    assert_eq!((outline[0].level, outline[0].text.as_str()), (1, "Intro"));
+    assert_eq!((outline[1].level, outline[1].text.as_str()), (2, "Details"));
+
+    let (sc, idxs) = slate_core::fuzzy_match_utf16("nn", "New Note").expect("fuzzy match");
+    assert!(sc > 0);
+    assert_eq!(idxs, vec![0, 4]);
 }
 

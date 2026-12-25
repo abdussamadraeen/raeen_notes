@@ -15,6 +15,7 @@ pub enum OverlayKind {
     Replace,
     GoToLine,
     Palette,
+    Outline,
     Shortcuts,
     TabSwitcher,
     QuickCapture,
@@ -198,6 +199,7 @@ pub const PALETTE_COMMANDS: &[PaletteItem] = &[
     PaletteItem { id: "share_menu", label: "Share / Export Note", shortcut: "" },
     PaletteItem { id: "lock_note", label: "Lock / Unlock Note", shortcut: "" },
     PaletteItem { id: "clean_md", label: "Toggle Rich Clean / Markdown Source", shortcut: "Ctrl+Alt+M" },
+    PaletteItem { id: "outline", label: "Go to Heading / Outline", shortcut: "Ctrl+Shift+O" },
     PaletteItem { id: "find", label: "Find in Note", shortcut: "Ctrl+F" },
     PaletteItem { id: "replace", label: "Find & Replace", shortcut: "Ctrl+H" },
     PaletteItem { id: "vault_tasks", label: "View Tasks", shortcut: "" },
@@ -377,7 +379,10 @@ pub struct FindState {
     pub replace: String,
     pub focus_replace: bool,
     pub case_sensitive: bool,
+    pub whole_word: bool,
     pub regex: bool,
+    pub preserve_case: bool,
+    pub find_origin: Option<usize>,
     pub matches: Vec<MatchRange>,
     pub active_match: Option<usize>,
     pub error: Option<String>,
@@ -475,7 +480,9 @@ pub enum HitRegion {
     FindPrev,
     FindNext,
     FindCase,
+    FindWord,
     FindRegex,
+    FindPreserveCase,
     FindClose,
     FindReplaceOne,
     FindReplaceAll,
@@ -669,26 +676,24 @@ impl Default for LayoutMetrics {
     }
 }
 
-pub fn filter_palette(query: &str) -> Vec<&'static PaletteItem> {
-    let q = query.trim().to_ascii_lowercase();
+pub fn filter_palette_scored(query: &str) -> Vec<(&'static PaletteItem, Vec<usize>)> {
+    let q = query.trim();
     if q.is_empty() {
-        return PALETTE_COMMANDS.iter().collect();
+        return PALETTE_COMMANDS.iter().map(|item| (item, Vec::new())).collect();
     }
-    let mut scored: Vec<(i32, &'static PaletteItem)> = PALETTE_COMMANDS
+    let mut scored: Vec<(i32, usize, &'static PaletteItem, Vec<usize>)> = PALETTE_COMMANDS
         .iter()
-        .filter_map(|item| {
-            let low = item.label.to_ascii_lowercase();
-            if low.starts_with(&q) {
-                Some((0, item))
-            } else if low.contains(&q) {
-                Some((1, item))
-            } else {
-                None
-            }
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            slate_core::fuzzy_match_utf16(q, item.label).map(|(sc, idxs)| (sc, idx, item, idxs))
         })
         .collect();
-    scored.sort_by_key(|x| x.0);
-    scored.into_iter().map(|x| x.1).collect()
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, _, item, idxs)| (item, idxs)).collect()
+}
+
+pub fn filter_palette(query: &str) -> Vec<&'static PaletteItem> {
+    filter_palette_scored(query).into_iter().map(|(item, _)| item).collect()
 }
 
 pub fn is_line_in_fence(engine: &TextEngine, target_line: usize) -> bool {

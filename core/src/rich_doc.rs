@@ -1158,3 +1158,220 @@ pub fn rich_doc_to_json(doc: &RichDocument) -> String {
     root.insert("blocks".to_owned(), Json::Arr(blocks_arr));
     Json::Obj(root).to_json_string()
 }
+
+/// Action returned by Helix-inspired smart auto-pair evaluation on typing a delimiter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoPairOutcome {
+    None,
+    SkipClose,
+    InsertPair(char, char),
+    WrapSelection(char, char),
+}
+
+/// Evaluates whether typing `ch` should insert a closing delimiter, skip over an existing
+/// closer, or wrap the active selection (using Helix `auto_pairs.rs` word-boundary rules so
+/// apostrophes inside contractions like `don't` never emit stray closing quotes).
+pub fn auto_pair_action(
+    line_before: &str,
+    line_after: &str,
+    has_selection: bool,
+    is_markdown: bool,
+    ch: char,
+) -> AutoPairOutcome {
+    if has_selection {
+        return match ch {
+            '(' => AutoPairOutcome::WrapSelection('(', ')'),
+            '[' => AutoPairOutcome::WrapSelection('[', ']'),
+            '{' => AutoPairOutcome::WrapSelection('{', '}'),
+            '"' => AutoPairOutcome::WrapSelection('"', '"'),
+            '\'' => AutoPairOutcome::WrapSelection('\'', '\''),
+            '`' => AutoPairOutcome::WrapSelection('`', '`'),
+            '*' if is_markdown => AutoPairOutcome::WrapSelection('*', '*'),
+            '~' if is_markdown => AutoPairOutcome::WrapSelection('~', '~'),
+            '=' if is_markdown => AutoPairOutcome::WrapSelection('=', '='),
+            _ => AutoPairOutcome::None,
+        };
+    }
+
+    let next_c = line_after.chars().next();
+    if matches!(ch, ')' | ']' | '}' | '"' | '\'' | '`') && next_c == Some(ch) {
+        return AutoPairOutcome::SkipClose;
+    }
+
+    let pair = match ch {
+        '(' => Some(('(', ')')),
+        '[' => Some(('[', ']')),
+        '{' => Some(('{', '}')),
+        '"' => Some(('"', '"')),
+        '\'' => Some(('\'', '\'')),
+        '`' => Some(('`', '`')),
+        _ => None,
+    };
+    let Some((open, close)) = pair else {
+        return AutoPairOutcome::None;
+    };
+
+    // Leave triple-backtick fences uninterrupted.
+    if open == '`' && line_before.ends_with("``") {
+        return AutoPairOutcome::None;
+    }
+
+    let next_ok = next_c.map(|c| !c.is_alphanumeric()).unwrap_or(true);
+    if !next_ok {
+        return AutoPairOutcome::None;
+    }
+    if open == close {
+        let prev_ok = line_before
+            .chars()
+            .next_back()
+            .map(|c| !c.is_alphanumeric() && c != '\\')
+            .unwrap_or(true);
+        if !prev_ok {
+            return AutoPairOutcome::None;
+        }
+    }
+    AutoPairOutcome::InsertPair(open, close)
+}
+
+/// Returns true when Backspace sits directly inside an empty delimiter pair (`(|)`, `"|"`, etc.).
+pub fn should_delete_empty_pair(line_before: &str, line_after: &str) -> bool {
+    matches!(
+        (line_before.chars().next_back(), line_after.chars().next()),
+        (Some('('), Some(')'))
+            | (Some('['), Some(']'))
+            | (Some('{'), Some('}'))
+            | (Some('"'), Some('"'))
+            | (Some('\''), Some('\''))
+            | (Some('`'), Some('`'))
+    )
+}
+
+/// Bounded (10 KB) plaintext bracket matcher modeled after Helix `find_matching_bracket_plaintext`.
+/// Checks the byte at `cursor_byte` first, then the byte immediately before `cursor_byte`.
+pub fn find_matching_bracket(
+    engine: &crate::text_engine::TextEngine,
+    cursor_byte: usize,
+) -> Option<(usize, usize)> {
+    const MAX_SCAN_BYTES: usize = 10_000;
+    let len = engine.len_bytes();
+    if len < 2 {
+        return None;
+    }
+    let pair_for = |b: u8| -> Option<(u8, u8, bool)> {
+        match b {
+            b'(' => Some((b'(', b')', true)),
+            b')' => Some((b')', b'(', false)),
+            b'[' => Some((b'[', b']', true)),
+            b']' => Some((b']', b'[', false)),
+            b'{' => Some((b'{', b'}', true)),
+            b'}' => Some((b'}', b'{', false)),
+            _ => None,
+        }
+    };
+
+    let mut probe = cursor_byte.min(len);
+    let mut info = if probe < len {
+        engine.slice_bytes(probe, probe + 1).first().copied().and_then(pair_for)
+    } else {
+        None
+    };
+    if info.is_none() && probe > 0 {
+        if let Some(p) = engine.slice_bytes(probe - 1, probe).first().copied().and_then(pair_for) {
+            probe -= 1;
+            info = Some(p);
+        }
+    }
+    let (open_b, close_b, fwd) = info?;
+
+    if fwd {
+        let end = (probe + 1 + MAX_SCAN_BYTES).min(len);
+        let slice = engine.slice_bytes(probe + 1, end);
+        let mut depth = 1usize;
+        for (i, &ch) in slice.iter().enumerate() {
+            if ch == open_b {
+                depth += 1;
+            } else if ch == close_b {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((probe, probe + 1 + i));
+                }
+            }
+        }
+    } else {
+        let start = probe.saturating_sub(MAX_SCAN_BYTES);
+        let slice = engine.slice_bytes(start, probe);
+        let mut depth = 1usize;
+        for i in (0..slice.len()).rev() {
+            let ch = slice[i];
+            if ch == open_b {
+                depth += 1;
+            } else if ch == close_b {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((probe, start + i));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutlineHeading {
+    pub level: u8,
+    pub line: usize,
+    pub byte_offset: usize,
+    pub text: String,
+}
+
+/// Extracts Markdown `#`..`######` headings from `engine`, skipping frontmatter and code fences.
+pub fn extract_outline_headings(
+    engine: &crate::text_engine::TextEngine,
+    max_headings: usize,
+) -> Vec<OutlineHeading> {
+    let mut out = Vec::new();
+    let total = engine.line_count();
+    let body_start = if total > 0 {
+        let limit = total.min(64);
+        let mut head = String::new();
+        for l in 0..limit {
+            if l > 0 {
+                head.push('\n');
+            }
+            let (lt, _) = engine.line_text_bounded(l, 256);
+            head.push_str(&lt);
+        }
+        frontmatter_body_start_line(&head)
+    } else {
+        0
+    };
+
+    let mut in_fence = false;
+    for line_idx in body_start..total {
+        let (raw, _) = engine.line_text_bounded(line_idx, 512);
+        let t = raw.trim_start();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let hashes = t.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&hashes) && t.as_bytes().get(hashes) == Some(&b' ') {
+            let title = t[hashes + 1..].trim();
+            if !title.is_empty() {
+                out.push(OutlineHeading {
+                    level: hashes as u8,
+                    line: line_idx,
+                    byte_offset: engine.line_start_byte(line_idx),
+                    text: title.to_owned(),
+                });
+                if out.len() >= max_headings {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}

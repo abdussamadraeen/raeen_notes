@@ -284,6 +284,13 @@ pub(crate) fn chrome_tooltip(reg: HitRegion) -> Option<&'static str> {
         HitRegion::TitleShareBtn => "Share / Export",
         HitRegion::TitleThemeBtn => "Switch Theme",
         HitRegion::VaultGalleryToggle => "Toggle List / Gallery Grid",
+        HitRegion::FindCase => "Match Case (Alt+C)",
+        HitRegion::FindWord => "Whole Word (Alt+W)",
+        HitRegion::FindRegex => "Regular Expression (Alt+R)",
+        HitRegion::FindPreserveCase => "Preserve Case (Alt+P)",
+        HitRegion::FindPrev => "Previous Match (Shift+Enter)",
+        HitRegion::FindNext => "Next Match (Enter)",
+        HitRegion::FindClose => "Close Find (Esc)",
         _ => return None,
     })
 }
