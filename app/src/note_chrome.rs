@@ -291,6 +291,8 @@ pub(crate) fn chrome_tooltip(reg: HitRegion) -> Option<&'static str> {
         HitRegion::FindPrev => "Previous Match (Shift+Enter)",
         HitRegion::FindNext => "Next Match (Enter)",
         HitRegion::FindClose => "Close Find (Esc)",
+        HitRegion::StickyHeading(_) => "Jump to Section Heading",
+        HitRegion::GutterFold(_) => "Fold / Unfold Section (Ctrl+Shift+[)",
         _ => return None,
     })
 }

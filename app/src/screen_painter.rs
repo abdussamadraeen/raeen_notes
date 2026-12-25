@@ -557,6 +557,8 @@ pub struct ScreenPainter {
     md_h3_fmt: Option<IDWriteTextFormat>,
     layout_cache: HashMap<LayoutKey, (IDWriteTextLayout, Vec<u16>, bool)>,
     pub(crate) rich_doc: Option<RichDocLayout>,
+    pub(crate) sticky_hits: Vec<([f32; 4], usize)>,
+    pub(crate) fold_hits: Vec<([f32; 4], usize)>,
     image_cache: HashMap<PathBuf, Option<(ID2D1Bitmap1, u32, u32)>>,
     app_logo: Option<(ID2D1Bitmap1, u32, u32)>,
     sketch_cache: HashMap<PathBuf, Vec<InkStroke>>,
@@ -613,6 +615,8 @@ impl ScreenPainter {
             md_h3_fmt: None,
             layout_cache: HashMap::new(),
             rich_doc: None,
+            sticky_hits: Vec::new(),
+            fold_hits: Vec::new(),
             image_cache: HashMap::new(),
             app_logo: None,
             sketch_cache: HashMap::new(),
@@ -2497,6 +2501,8 @@ impl ScreenPainter {
         let brush_com = g0.brush.clone();
         let rs_com = g0.round_stroke.clone();
         self.gpu = Some(g0);
+        self.sticky_hits.clear();
+        self.fold_hits.clear();
         let dc = &dc_com;
         let brush = &brush_com;
         let rs = rs_com.as_ref();
@@ -2610,6 +2616,12 @@ impl ScreenPainter {
                         );
                     } else {
                         dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+                        let rich_top_line = if active.scroll_px > 48.0 {
+                            let sy = active.scroll_px as f32 + 24.0;
+                            doc.blocks.iter().find(|b| b.y_top + b.height > sy).map(|b| b.line_idx).unwrap_or(0)
+                        } else {
+                            0
+                        };
                         self.draw_rich_doc_pane(
                             dc,
                             brush,
@@ -2623,6 +2635,10 @@ impl ScreenPainter {
                             &loaded_sketches,
                             playing_audio,
                         );
+                        if rich_top_line > 0 && active.is_markdown {
+                            dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                            self.draw_sticky_heading_bar(dc, brush, &active, &metrics.primary, rich_top_line, ui);
+                        }
                     }
                 } else {
                     self.fill_rect(dc, brush, metrics.primary.x, metrics.editor_top, width - metrics.primary.x, metrics.editor_h, theme.sheet_bg);
@@ -2641,6 +2657,13 @@ impl ScreenPainter {
                         ui.focused_pane == 0 && ui.focused,
                         true,
                     );
+                    if active.is_markdown && active.scroll_line >= 1.0 {
+                        let (src_top, _) = active.display.visual_row_to_logical(active.scroll_line.floor().max(0.0) as usize);
+                        if src_top > 0 {
+                            dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                            self.draw_sticky_heading_bar(dc, brush, &active, &metrics.primary, src_top, ui);
+                        }
+                    }
                     if let Some(ref sec_rect) = metrics.secondary {
                         self.fill_rect(dc, brush, metrics.splitter_x, metrics.editor_top, 1.0, metrics.editor_h, theme.border);
                         let sec_idx = ui.split_tab.unwrap_or(active_idx).min(tabs.len() - 1);
@@ -2922,6 +2945,7 @@ impl ScreenPainter {
         let scroll_y = tab.scroll_px as f32;
         let carets = tab.all_carets();
         let (caret_line, _) = tab.engine.byte_to_line_col(tab.cursor);
+        let word_hi = Self::caret_word_for_highlight(tab, ui);
 
         // Enterprise Document Metadata Strip at top of sheet
         let meta_y = pane.y + 14.0 - scroll_y;
@@ -3280,6 +3304,28 @@ impl ScreenPainter {
                             }
                         }
 
+                        if let Some((ref target_w, own_s, own_e)) = word_hi {
+                            if !matches!(blk.kind, BlockKind::TableRow { .. } | BlockKind::Divider) && blk.line_end_b > blk.line_start_b {
+                                let raw_bytes = tab.engine.slice_bytes(blk.line_start_b, blk.line_end_b.min(blk.line_start_b + MAX_RENDER_LINE_BYTES));
+                                if let Ok(raw_str) = std::str::from_utf8(&raw_bytes) {
+                                    for (ws, we) in slate_core::find_word_occurrences_in_line(raw_str, target_w) {
+                                        let abs_s = blk.line_start_b + ws;
+                                        let abs_e = blk.line_start_b + we;
+                                        if abs_s == own_s && abs_e == own_e {
+                                            continue;
+                                        }
+                                        let rs_u16 = tab.engine.byte_to_utf16(abs_s).saturating_sub(tab.engine.byte_to_utf16(blk.line_start_b));
+                                        let re_u16 = tab.engine.byte_to_utf16(abs_e).saturating_sub(tab.engine.byte_to_utf16(blk.line_start_b));
+                                        let d_s = blk.raw_to_disp_u16.get(rs_u16).copied().unwrap_or(0) as u32;
+                                        let d_e = blk.raw_to_disp_u16.get(re_u16).copied().unwrap_or(blk.disp_u16_len as u16) as u32;
+                                        if d_e > d_s {
+                                            self.draw_range_rects(dc, brush, layout, text_x, y + pad_top, d_s, d_e - d_s, theme.tab_hover_bg);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         if matches!(ui.overlay, OverlayKind::Find | OverlayKind::Replace) && !ui.find.matches.is_empty() {
                             let s_idx = ui.find.matches.partition_point(|m| m.end <= blk.line_start_b);
                             let e_idx = ui.find.matches.partition_point(|m| m.start < blk.line_end_b);
@@ -3399,6 +3445,7 @@ impl ScreenPainter {
 
         let (caret_line, _) = tab.engine.byte_to_line_col(tab.cursor);
         let carets = tab.all_carets();
+        let word_hi = Self::caret_word_for_highlight(tab, ui);
         let bracket_pair = if pane_focused && !tab.has_selection() {
             slate_core::find_matching_bracket(&tab.engine, tab.cursor)
         } else {
@@ -3412,6 +3459,10 @@ impl ScreenPainter {
         let mut y = pane.y + 12.0 - sub_offset;
 
         while line_idx < total_lines && y < pane.y + pane.h {
+            if tab.display.is_line_hidden(line_idx) {
+                line_idx += 1;
+                continue;
+            }
             let line_start_b = tab.engine.line_start_byte(line_idx);
             let line_end_b = tab.engine.line_end_byte(line_idx, false);
             let is_caret_line = line_idx == caret_line;
@@ -3441,7 +3492,38 @@ impl ScreenPainter {
                     let num_s = format!("{}", line_idx + 1);
                     let wnum = to_wide_str(&num_s);
                     brush.SetColor(if is_caret_line { &theme.gutter_active } else { &theme.gutter_text });
-                    dc.DrawText(&wnum[..wnum.len().saturating_sub(1)], fmt, &D2D_RECT_F { left: pane.x + 10.0, top: y, right: pane.x + pane.gutter_w - 10.0, bottom: y + line_h }, brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                    dc.DrawText(&wnum[..wnum.len().saturating_sub(1)], fmt, &D2D_RECT_F { left: pane.x + 8.0, top: y, right: pane.x + pane.gutter_w - 18.0, bottom: y + line_h }, brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+
+                    let is_folded = tab.display.is_fold_header(line_idx);
+                    let fold_end = if is_folded {
+                        tab.display.folds().iter().find(|f| f.start_line == line_idx).map(|f| f.end_line)
+                    } else if pane.gutter_w >= 44.0 {
+                        slate_core::detect_fold_region(&tab.engine, line_idx).map(|r| r.0)
+                    } else {
+                        None
+                    };
+                    if let Some(_fe) = fold_end {
+                        let gx = pane.x + pane.gutter_w - 16.0;
+                        let gh_rect = [gx, y, 16.0, line_h];
+                        self.fold_hits.push((gh_rect, line_idx));
+                        let hov_fold = ui.hover_region == HitRegion::GutterFold(line_idx);
+                        if is_folded || hov_fold {
+                            self.draw_ui_text(
+                                dc,
+                                brush,
+                                fmt,
+                                if is_folded { "▸" } else { "▾" },
+                                gx,
+                                y,
+                                gx + 15.0,
+                                y + line_h,
+                                if is_folded { theme.accent } else { theme.text },
+                                DWRITE_TEXT_ALIGNMENT_CENTER,
+                            );
+                        } else if is_caret_line {
+                            self.draw_ui_text(dc, brush, fmt, "▾", gx, y, gx + 15.0, y + line_h, theme.gutter_text, DWRITE_TEXT_ALIGNMENT_CENTER);
+                        }
+                    }
                 }
             }
 
@@ -3466,6 +3548,40 @@ impl ScreenPainter {
                     }
                 }
             }
+            if let Some((ref target_w, own_s, own_e)) = word_hi {
+                let line_bytes = tab.engine.slice_bytes(line_start_b, line_end_b.min(line_start_b + MAX_RENDER_LINE_BYTES));
+                if let Ok(line_str) = std::str::from_utf8(&line_bytes) {
+                    for (ws, we) in slate_core::find_word_occurrences_in_line(line_str, target_w) {
+                        let abs_s = line_start_b + ws;
+                        let abs_e = line_start_b + we;
+                        if abs_s == own_s && abs_e == own_e {
+                            continue;
+                        }
+                        let u16_s = tab.engine.byte_to_utf16(abs_s).saturating_sub(tab.engine.byte_to_utf16(line_start_b)) as u32;
+                        let u16_e = tab.engine.byte_to_utf16(abs_e).saturating_sub(tab.engine.byte_to_utf16(line_start_b)) as u32;
+                        if u16_e > u16_s {
+                            self.draw_range_rects(dc, brush, &layout, text_origin_x, y, u16_s, u16_e - u16_s, theme.tab_hover_bg);
+                        }
+                    }
+                }
+            }
+
+            // VS Code / Lapce subtle indentation guides on leading spaces
+            if line_u16.len() >= 2 && line_u16[0] == b' ' as u16 {
+                let lead_spaces = line_u16.iter().take_while(|&&u| u == b' ' as u16).count();
+                let step = if tab.is_markdown { 2usize } else { 4usize };
+                let mut g_col = step;
+                while g_col < lead_spaces {
+                    let mut gx = 0.0f32;
+                    let mut gy = 0.0f32;
+                    let mut ghm = DWRITE_HIT_TEST_METRICS::default();
+                    if layout.HitTestTextPosition(g_col as u32, false, &mut gx, &mut gy, &mut ghm).is_ok() {
+                        self.fill_rect(dc, brush, (text_origin_x + gx).round(), y, 1.0, row_h, theme.border_subtle);
+                    }
+                    g_col += step;
+                }
+            }
+
             if show_matches {
                 let s_idx = ui.find.matches.partition_point(|m| m.end <= line_start_b);
                 let e_idx = ui.find.matches.partition_point(|m| m.start < line_end_b);
@@ -3500,6 +3616,24 @@ impl ScreenPainter {
             brush.SetColor(&theme.text);
             dc.DrawTextLayout(pt(text_origin_x, y), &layout, brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
 
+            if tab.display.is_fold_header(line_idx) {
+                if let Some(fold) = tab.display.folds().iter().find(|f| f.start_line == line_idx) {
+                    let hidden_n = fold.end_line.saturating_sub(fold.start_line);
+                    let mut tm = DWRITE_TEXT_METRICS::default();
+                    if layout.GetMetrics(&mut tm).is_ok() {
+                        if let Some(ref sfmt) = self.ui_micro_fmt {
+                            let badge = format!("··· {hidden_n} lines");
+                            let bx = text_origin_x + tm.width + 10.0;
+                            let bw = (badge.chars().count() as f32 * 6.4 + 14.0).clamp(52.0, 120.0);
+                            if bx + bw < pane.x + pane.w - 8.0 {
+                                self.fill_rounded(dc, brush, bx, y + 2.0, bw, line_h - 4.0, 4.0, theme.accent_soft);
+                                self.draw_ui_text(dc, brush, sfmt, &badge, bx, y, bx + bw, y + line_h, theme.accent, DWRITE_TEXT_ALIGNMENT_CENTER);
+                            }
+                        }
+                    }
+                }
+            }
+
             if truncated {
                 if let Some(ref fmt) = self.ui_small_fmt {
                     self.draw_ui_text(dc, brush, fmt, "…", pane.x + pane.w - 28.0, y, pane.x + pane.w - 10.0, y + line_h, theme.warn, DWRITE_TEXT_ALIGNMENT_TRAILING);
@@ -3526,6 +3660,91 @@ impl ScreenPainter {
             line_idx += 1;
         }
         dc.PopAxisAlignedClip();
+    }
+
+    fn caret_word_for_highlight(tab: &TabDoc, ui: &UiSnapshot) -> Option<(String, usize, usize)> {
+        if !ui.find.query.is_empty() && matches!(ui.overlay, OverlayKind::Find | OverlayKind::Replace) {
+            return None;
+        }
+        if !tab.extra_carets.is_empty() {
+            return None;
+        }
+        if let Some((s, e)) = tab.selection_range() {
+            if e <= s || e - s > 64 {
+                return None;
+            }
+            let (sl, _) = tab.engine.byte_to_line_col(s);
+            let (el, _) = tab.engine.byte_to_line_col(e);
+            if sl != el {
+                return None;
+            }
+            let word = tab.engine.slice_to_string(s, e);
+            if word.chars().count() >= 2 && word.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                return Some((word, s, e));
+            }
+            return None;
+        }
+        let (l, col_b) = tab.engine.byte_to_line_col(tab.cursor);
+        let ls = tab.engine.line_start_byte(l);
+        let (lt, _) = tab.engine.line_text_bounded(l, 2048);
+        slate_core::identifier_word_under_caret(&lt, col_b).map(|(ws, we, w)| (w, ls + ws, ls + we))
+    }
+
+    unsafe fn draw_sticky_heading_bar(
+        &mut self,
+        dc: &ID2D1DeviceContext,
+        brush: &ID2D1SolidColorBrush,
+        tab: &TabDoc,
+        pane: &PaneRect,
+        top_line: usize,
+        ui: &UiSnapshot,
+    ) {
+        let trail = slate_core::sticky_heading_trail(&tab.engine, top_line);
+        if trail.is_empty() {
+            return;
+        }
+        let Some(ref sfmt) = self.ui_micro_fmt else { return };
+        let theme = self.theme;
+        let bx0 = pane.x + if pane.gutter_w > 0.0 { pane.gutter_w + 1.0 } else { 0.0 };
+        let bw = (pane.x + pane.w - bx0).max(40.0);
+        let by = pane.y;
+        let bh = 24.0;
+        let bg = D2D1_COLOR_F { a: 0.94, ..theme.drawer_bg };
+        self.fill_rect(dc, brush, bx0, by, bw, bh, bg);
+        self.fill_rect(dc, brush, bx0, by + bh - 1.0, bw, 1.0, theme.border_subtle);
+
+        let mut x = (pane.text_x).max(bx0 + 10.0);
+        let max_x = bx0 + bw - 12.0;
+        for (i, h) in trail.iter().enumerate() {
+            if x >= max_x - 36.0 {
+                break;
+            }
+            if i > 0 {
+                self.draw_ui_text(dc, brush, sfmt, "›", x, by, x + 12.0, by + bh, theme.text_muted, DWRITE_TEXT_ALIGNMENT_CENTER);
+                x += 12.0;
+            }
+            let title: String = h.text.chars().take(28).collect();
+            let tw = (title.chars().count() as f32 * 6.5 + 14.0).clamp(32.0, (max_x - x).max(32.0));
+            let rect = [x, by + 2.0, tw, bh - 4.0];
+            let hov = ui.hover_region == HitRegion::StickyHeading(h.line);
+            if hov {
+                self.fill_rounded(dc, brush, rect[0], rect[1], rect[2], rect[3], 4.0, theme.accent_soft);
+            }
+            self.sticky_hits.push((rect, h.line));
+            self.draw_ui_text(
+                dc,
+                brush,
+                sfmt,
+                &title,
+                rect[0] + 6.0,
+                by,
+                rect[0] + rect[2] - 4.0,
+                by + bh,
+                if hov || i + 1 == trail.len() { theme.accent } else { theme.text_secondary },
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+            );
+            x += tw + 2.0;
+        }
     }
 
     fn get_or_build_source_layout(
@@ -4009,6 +4228,10 @@ impl ScreenPainter {
         let mut clicked_y = cur_y;
 
         while line_idx < total_lines {
+            if tab.display.is_line_hidden(line_idx) {
+                line_idx += 1;
+                continue;
+            }
             let row_h = if !ui.word_wrap {
                 line_h
             } else if let Some(gpu) = self.gpu.take() {
@@ -4238,6 +4461,16 @@ impl ScreenPainter {
         if let Some(sec) = m.secondary {
             if x >= sec.x {
                 return if sec.gutter_w > 0.0 && x <= sec.x + sec.gutter_w { HitRegion::Gutter(1) } else { HitRegion::EditorPane(1) };
+            }
+        }
+        for &(rect, line_idx) in &self.sticky_hits {
+            if x >= rect[0] && x <= rect[0] + rect[2] && y >= rect[1] && y <= rect[1] + rect[3] {
+                return HitRegion::StickyHeading(line_idx);
+            }
+        }
+        for &(rect, line_idx) in &self.fold_hits {
+            if x >= rect[0] && x <= rect[0] + rect[2] && y >= rect[1] && y <= rect[1] + rect[3] {
+                return HitRegion::GutterFold(line_idx);
             }
         }
         if m.primary.gutter_w > 0.0 && x >= m.primary.x && x <= m.primary.x + m.primary.gutter_w {

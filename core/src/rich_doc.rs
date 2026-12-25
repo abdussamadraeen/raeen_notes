@@ -1375,3 +1375,436 @@ pub fn extract_outline_headings(
     }
     out
 }
+
+/// Selects language-appropriate line/block comment tokens for a note or code file.
+pub fn comment_token_for_path(path: Option<&str>, is_markdown: bool) -> (&'static str, &'static str) {
+    let ext = path
+        .and_then(|p| p.rsplit('.').next())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "rs" | "c" | "cc" | "cpp" | "h" | "hpp" | "js" | "jsx" | "ts" | "tsx" | "java"
+        | "kt" | "kts" | "go" | "swift" | "cs" | "dart" => ("//", ""),
+        "py" | "sh" | "bash" | "zsh" | "yaml" | "yml" | "toml" | "ini" | "conf" | "rb" => ("#", ""),
+        "sql" | "lua" | "hs" => ("--", ""),
+        "css" => ("/*", "*/"),
+        "md" | "markdown" | "html" | "htm" | "xml" | "svg" => ("<!--", "-->"),
+        _ if is_markdown => ("<!--", "-->"),
+        _ => ("#", ""),
+    }
+}
+
+/// VS Code + Helix hybrid line/block comment toggler preserving minimum common indent.
+pub fn toggle_comments_lines(
+    lines: &[String],
+    line_tok: &str,
+    block_close: &str,
+) -> Vec<String> {
+    if lines.is_empty() || line_tok.is_empty() {
+        return lines.to_vec();
+    }
+    let non_blank: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty())
+        .map(|(i, _)| i)
+        .collect();
+
+    if !block_close.is_empty() {
+        if non_blank.is_empty() {
+            let mut out = lines.to_vec();
+            out[0] = format!("{} {line_tok}  {block_close}", out[0]);
+            return out;
+        }
+        let all_commented = non_blank.iter().all(|&i| {
+            let t = lines[i].trim();
+            t.starts_with(line_tok) && t.ends_with(block_close) && t.len() >= line_tok.len() + block_close.len()
+        });
+        return lines
+            .iter()
+            .map(|l| {
+                let lead = l.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+                let t = l[lead..].trim_end();
+                if t.is_empty() {
+                    return l.clone();
+                }
+                if all_commented {
+                    let inner = &t[line_tok.len()..t.len() - block_close.len()];
+                    let inner = inner.strip_prefix(' ').unwrap_or(inner);
+                    let inner = inner.strip_suffix(' ').unwrap_or(inner);
+                    format!("{}{}", &l[..lead], inner)
+                } else {
+                    format!("{}{line_tok} {t} {block_close}", &l[..lead])
+                }
+            })
+            .collect();
+    }
+
+    if non_blank.is_empty() {
+        return lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| if i == 0 { format!("{l}{line_tok} ") } else { l.clone() })
+            .collect();
+    }
+
+    let all_commented = non_blank.iter().all(|&i| {
+        let lead = lines[i].bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+        lines[i][lead..].starts_with(line_tok)
+    });
+
+    if all_commented {
+        return lines
+            .iter()
+            .map(|l| {
+                let lead = l.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+                let rest = &l[lead..];
+                if let Some(after) = rest.strip_prefix(line_tok) {
+                    let after = after.strip_prefix(' ').unwrap_or(after);
+                    format!("{}{}", &l[..lead], after)
+                } else {
+                    l.clone()
+                }
+            })
+            .collect();
+    }
+
+    let min_indent = non_blank
+        .iter()
+        .map(|&i| lines[i].bytes().take_while(|&b| b == b' ' || b == b'\t').count())
+        .min()
+        .unwrap_or(0);
+
+    lines
+        .iter()
+        .map(|l| {
+            if l.trim().is_empty() {
+                l.clone()
+            } else {
+                let at = min_indent.min(l.len());
+                format!("{}{line_tok} {}", &l[..at], &l[at..])
+            }
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaseTransform {
+    Upper,
+    Lower,
+    Title,
+}
+
+/// Case transformer modeled after VS Code's `AbstractCaseAction` (preserves apostrophes in words).
+pub fn transform_text_case(text: &str, mode: CaseTransform) -> String {
+    match mode {
+        CaseTransform::Upper => text.to_uppercase(),
+        CaseTransform::Lower => text.to_lowercase(),
+        CaseTransform::Title => {
+            let mut out = String::with_capacity(text.len());
+            let mut cap_next = true;
+            let chars: Vec<char> = text.chars().collect();
+            for (i, &ch) in chars.iter().enumerate() {
+                if ch.is_alphanumeric() {
+                    if cap_next {
+                        for uc in ch.to_uppercase() {
+                            out.push(uc);
+                        }
+                        cap_next = false;
+                    } else {
+                        for lc in ch.to_lowercase() {
+                            out.push(lc);
+                        }
+                    }
+                } else {
+                    out.push(ch);
+                    let is_internal_apos = (ch == '\'' || ch == '’')
+                        && i > 0
+                        && chars[i - 1].is_alphabetic()
+                        && chars.get(i + 1).map(|n| n.is_alphabetic()).unwrap_or(false);
+                    if !is_internal_apos {
+                        cap_next = true;
+                    }
+                }
+            }
+            out
+        }
+    }
+}
+
+/// Joins multiple lines cleanly with single spaces, stripping inner indentation (VS Code JoinLinesAction).
+pub fn join_lines_smart(lines: &[String]) -> String {
+    let mut out = String::new();
+    for l in lines {
+        let trimmed_end = l.trim_end_matches([' ', '\t']);
+        if out.is_empty() {
+            out.push_str(trimmed_end);
+        } else {
+            let inner = l.trim();
+            if inner.is_empty() {
+                continue;
+            }
+            if !out.ends_with([' ', '\t']) {
+                out.push(' ');
+            }
+            out.push_str(inner);
+        }
+    }
+    out
+}
+
+/// Sorts lines case-insensitively with ordinal tiebreak (VS Code SortLinesCommand).
+pub fn sort_lines_smart(lines: &[String], descending: bool) -> Vec<String> {
+    let mut out = lines.to_vec();
+    out.sort_by(|a, b| {
+        let ord = a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b));
+        if descending { ord.reverse() } else { ord }
+    });
+    out
+}
+
+/// Removes subsequent duplicate lines while keeping first occurrence order (VS Code DeleteDuplicateLinesAction).
+pub fn delete_duplicate_lines_smart(lines: &[String]) -> (Vec<String>, usize) {
+    let mut seen = std::collections::HashSet::with_capacity(lines.len());
+    let mut out = Vec::with_capacity(lines.len());
+    let mut removed = 0usize;
+    for l in lines {
+        if seen.insert(l.clone()) {
+            out.push(l.clone());
+        } else {
+            removed += 1;
+        }
+    }
+    (out, removed)
+}
+
+/// Trims trailing spaces/tabs from every line and returns `(trimmed_lines, modified_count)`.
+pub fn trim_trailing_ws_lines(lines: &[String]) -> (Vec<String>, usize) {
+    let mut changed = 0usize;
+    let out = lines
+        .iter()
+        .map(|l| {
+            let t = l.trim_end_matches([' ', '\t']);
+            if t.len() != l.len() {
+                changed += 1;
+            }
+            t.to_owned()
+        })
+        .collect();
+    (out, changed)
+}
+
+/// Builds the active VS Code/Lapce-style sticky heading trail enclosing `top_line`.
+pub fn sticky_heading_trail(
+    engine: &crate::text_engine::TextEngine,
+    top_line: usize,
+) -> Vec<OutlineHeading> {
+    if top_line == 0 {
+        return Vec::new();
+    }
+    let headings = extract_outline_headings(engine, 500);
+    let mut trail: Vec<OutlineHeading> = Vec::new();
+    for h in headings {
+        if h.line >= top_line {
+            break;
+        }
+        while trail.last().map(|prev| prev.level >= h.level).unwrap_or(false) {
+            trail.pop();
+        }
+        trail.push(h);
+    }
+    if trail.len() > 3 {
+        trail.drain(0..trail.len() - 3);
+    }
+    trail
+}
+
+/// Helix-inspired positive indent delta histogram across leading non-blank lines.
+pub fn auto_detect_indent_unit(engine: &crate::text_engine::TextEngine) -> &'static str {
+    let limit = engine.line_count().min(300);
+    let mut tab_score = 0.0f32;
+    let mut sp2_score = 0.0f32;
+    let mut sp4_score = 0.0f32;
+    let mut prev_spaces = 0usize;
+
+    for l in 0..limit {
+        let (line, _) = engine.line_text_bounded(l, 64);
+        if line.trim().is_empty() {
+            continue;
+        }
+        if line.starts_with('\t') {
+            tab_score += 2.0;
+            prev_spaces = 0;
+            continue;
+        }
+        let sp = line.bytes().take_while(|&b| b == b' ').count();
+        if sp > prev_spaces {
+            let delta = sp - prev_spaces;
+            if delta == 2 {
+                sp2_score += 1.0;
+            } else if delta == 4 {
+                sp4_score += 1.0;
+            }
+        }
+        prev_spaces = sp;
+    }
+
+    if tab_score > sp2_score && tab_score > sp4_score {
+        "\t"
+    } else if sp2_score > sp4_score * 1.1 {
+        "  "
+    } else {
+        "    "
+    }
+}
+
+/// CodeMirror 6 `newlineAndIndent` plan: supports `{|}` double-break and post-opener auto-indent.
+pub fn smart_code_newline_plan(
+    line_before: &str,
+    line_after: &str,
+    indent_unit: &str,
+) -> (String, Option<String>) {
+    let base_indent: String = line_before
+        .chars()
+        .take_while(|&c| c == ' ' || c == '\t')
+        .collect();
+    let tb = line_before.trim_end();
+    let ta = line_after.trim_start();
+    let between_pair = (tb.ends_with('{') && ta.starts_with('}'))
+        || (tb.ends_with('[') && ta.starts_with(']'))
+        || (tb.ends_with('(') && ta.starts_with(')'));
+    if between_pair {
+        return (format!("{base_indent}{indent_unit}"), Some(base_indent));
+    }
+    if tb.ends_with('{') || tb.ends_with('[') || tb.ends_with('(') || tb.ends_with(':') {
+        return (format!("{base_indent}{indent_unit}"), None);
+    }
+    (base_indent, None)
+}
+
+/// Progressively expands `[sel_start..sel_end]` through word -> inner quote/bracket -> outer -> line -> paragraph.
+pub fn expand_selection_range(
+    engine: &crate::text_engine::TextEngine,
+    sel_start: usize,
+    sel_end: usize,
+) -> Option<(usize, usize)> {
+    let total_len = engine.len_bytes();
+    let (s, e) = (sel_start.min(sel_end).min(total_len), sel_start.max(sel_end).min(total_len));
+    let total_lines = engine.line_count();
+    if total_lines == 0 {
+        return None;
+    }
+    let (sl, col_s) = engine.byte_to_line_col(s);
+    let ls = engine.line_start_byte(sl);
+    let lt = engine.line_text(sl);
+    let le = ls + lt.len();
+
+    if s == e {
+        let (ws, we) = crate::text_chunk::word_range_at(&lt, col_s);
+        if we > ws {
+            return Some((ls + ws, ls + we));
+        }
+    }
+
+    // Check inline quotes on the same line if selection lies inside one line
+    if s >= ls && e <= le {
+        for q in [b'"', b'\'', b'`'] {
+            let bytes = lt.as_bytes();
+            let mut idx = 0usize;
+            while idx < bytes.len() {
+                if bytes[idx] == q {
+                    if let Some(rel_close) = bytes[idx + 1..].iter().position(|&b| b == q) {
+                        let qs = ls + idx;
+                        let qe = qs + 1 + rel_close;
+                        if qs < s && e <= qe && (s > qs + 1 || e < qe) {
+                            return Some((qs + 1, qe));
+                        }
+                        if s == qs + 1 && e == qe {
+                            return Some((qs, qe + 1));
+                        }
+                        idx = idx + 1 + rel_close + 1;
+                        continue;
+                    }
+                }
+                idx += 1;
+            }
+        }
+    }
+
+    // Check enclosing balanced brackets `()`, `[]`, `{}` in bounded 8KB window
+    const WIN: usize = 8_192;
+    let win_s = s.saturating_sub(WIN);
+    let win_e = (e + WIN).min(total_len);
+    let left_slice = engine.slice_bytes(win_s, s);
+    let right_slice = engine.slice_bytes(e, win_e);
+    let mut best: Option<(usize, usize)> = None;
+    for (ob, cb) in [(b'(', b')'), (b'[', b']'), (b'{', b'}')] {
+        let mut depth = 0usize;
+        let mut open_abs = None;
+        for i in (0..left_slice.len()).rev() {
+            if left_slice[i] == cb {
+                depth += 1;
+            } else if left_slice[i] == ob {
+                if depth == 0 {
+                    open_abs = Some(win_s + i);
+                    break;
+                }
+                depth -= 1;
+            }
+        }
+        if let Some(oa) = open_abs {
+            let mut depth_r = 0usize;
+            let mut close_abs = None;
+            for (i, &ch) in right_slice.iter().enumerate() {
+                if ch == ob {
+                    depth_r += 1;
+                } else if ch == cb {
+                    if depth_r == 0 {
+                        close_abs = Some(e + i);
+                        break;
+                    }
+                    depth_r -= 1;
+                }
+            }
+            if let Some(ca) = close_abs {
+                let candidate = if s > oa + 1 || e < ca {
+                    (oa + 1, ca)
+                } else {
+                    (oa, ca + 1)
+                };
+                if best.map(|b| (candidate.1 - candidate.0) < (b.1 - b.0)).unwrap_or(true) {
+                    best = Some(candidate);
+                }
+            }
+        }
+    }
+    if let Some((bs, be)) = best {
+        if bs < s || be > e {
+            return Some((bs, be));
+        }
+    }
+
+    let (el, _) = engine.byte_to_line_col(e);
+    if sl == el && (s > ls || e < le) {
+        return Some((ls, le));
+    }
+
+    // Paragraph expansion
+    let mut p_start = sl;
+    while p_start > 0 && !engine.line_text_bounded(p_start - 1, 64).0.trim().is_empty() {
+        p_start -= 1;
+    }
+    let mut p_end = el;
+    while p_end + 1 < total_lines && !engine.line_text_bounded(p_end + 1, 64).0.trim().is_empty() {
+        p_end += 1;
+    }
+    let ps = engine.line_start_byte(p_start);
+    let pe = engine.line_end_byte(p_end, false);
+    if ps < s || pe > e {
+        return Some((ps, pe));
+    }
+    if s > 0 || e < total_len {
+        return Some((0, total_len));
+    }
+    None
+}

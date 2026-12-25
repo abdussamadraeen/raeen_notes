@@ -39,12 +39,16 @@ pub use macro_recorder::{MacroOp, MacroRecorder};
 pub use merge_diff::{merge_three_way, MergeResult};
 pub use mindmap::{parse_outline_tree, MindMapEdge, MindMapLayout, MindMapNode};
 pub use rich_doc::{
-    auto_pair_action, build_markdown_table, clean_markdown_text, extract_outline_headings,
-    find_matching_bracket, inline_close_advance, inline_styles_at_cursor, is_table_separator,
-    parse_numbered_prefix, parse_rich_doc, rich_doc_to_json, rich_link_at_line_byte,
-    should_delete_empty_pair, smart_enter_continuation, split_table_cell_ranges, strip_inline_rich,
-    table_modify_row_col, toggle_inline_wrap_text, AutoPairOutcome, OutlineHeading, RichBlock,
-    RichBlockKind, RichDocument, RichSpan, RichSpanStyle, RichTableCell, StrippedRichText,
+    auto_detect_indent_unit, auto_pair_action, build_markdown_table, clean_markdown_text,
+    comment_token_for_path, delete_duplicate_lines_smart, expand_selection_range,
+    extract_outline_headings, find_matching_bracket, inline_close_advance,
+    inline_styles_at_cursor, is_table_separator, join_lines_smart, parse_numbered_prefix,
+    parse_rich_doc, rich_doc_to_json, rich_link_at_line_byte, should_delete_empty_pair,
+    smart_code_newline_plan, smart_enter_continuation, sort_lines_smart, split_table_cell_ranges,
+    sticky_heading_trail, strip_inline_rich, table_modify_row_col, toggle_comments_lines,
+    toggle_inline_wrap_text, transform_text_case, trim_trailing_ws_lines, AutoPairOutcome,
+    CaseTransform, OutlineHeading, RichBlock, RichBlockKind, RichDocument, RichSpan,
+    RichSpanStyle, RichTableCell, StrippedRichText,
 };
 pub use safety_log::{crc32c, crc32c_update, path_hash_hex, LogOp, RecoveredDoc, SafetyLog};
 pub use syntax_hint::{highlight_markdown_line, SpanKind, StyleSpan};
@@ -56,8 +60,8 @@ pub use text_chunk::{
 pub use text_engine::{LineEnding, TextEngine, DEFAULT_INDEX_CHUNK_BYTES};
 pub use text_finder::{
     filter_whole_word_matches, find_all, find_all_with_word, find_next,
-    preserve_case_replacement, replace_all, replace_all_with_options, MatchRange, MiniRegex,
-    SearchOptions,
+    find_word_occurrences_in_line, identifier_word_under_caret, preserve_case_replacement,
+    replace_all, replace_all_with_options, MatchRange, MiniRegex, SearchOptions,
 };
 pub use theme_tokens::{theme_tokens, Rgba, ThemeId, ThemeTokens};
 pub use vault_fs::{

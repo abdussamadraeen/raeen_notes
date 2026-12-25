@@ -673,5 +673,36 @@ fn shared_themes_commands_ink_rich_doc_and_vault_fs() {
     let (sc, idxs) = slate_core::fuzzy_match_utf16("nn", "New Note").expect("fuzzy match");
     assert!(sc > 0);
     assert_eq!(idxs, vec![0, 4]);
+
+    // VS Code + Helix commenting, CodeMirror indent double-break, LineOps, Sticky Trail & Expand Selection
+    assert_eq!(slate_core::comment_token_for_path(Some("main.rs"), false), ("//", ""));
+    assert_eq!(slate_core::comment_token_for_path(Some("note.md"), true), ("<!--", "-->"));
+    let code_lines = vec!["    let a = 1;".to_owned(), "".to_owned(), "        let b = 2;".to_owned()];
+    let commented = slate_core::toggle_comments_lines(&code_lines, "//", "");
+    assert_eq!(commented, vec!["    // let a = 1;".to_owned(), "".to_owned(), "    //     let b = 2;".to_owned()]);
+    assert_eq!(slate_core::toggle_comments_lines(&commented, "//", ""), code_lines);
+
+    assert_eq!(slate_core::transform_text_case("don't STOP now", slate_core::CaseTransform::Title), "Don't Stop Now");
+    assert_eq!(slate_core::join_lines_smart(&["hello  ".to_owned(), "   world".to_owned()]), "hello world");
+    assert_eq!(slate_core::sort_lines_smart(&["b".to_owned(), "A".to_owned(), "c".to_owned()], false), vec!["A", "b", "c"]);
+    assert_eq!(slate_core::delete_duplicate_lines_smart(&["a".to_owned(), "b".to_owned(), "a".to_owned()]), (vec!["a".to_owned(), "b".to_owned()], 1));
+    assert_eq!(slate_core::trim_trailing_ws_lines(&["hi   ".to_owned(), "ok\t".to_owned()]), (vec!["hi".to_owned(), "ok".to_owned()], 2));
+
+    assert_eq!(slate_core::find_word_occurrences_in_line("cat + scatter + cat_2 + cat", "cat"), vec![(0, 3), (24, 27)]);
+
+    let sticky_eng = TextEngine::from_text("# Top\nbody\n## Sub\n### Deep\nline5\nline6\n");
+    let trail = slate_core::sticky_heading_trail(&sticky_eng, 5);
+    let titles: Vec<&str> = trail.iter().map(|h| h.text.as_str()).collect();
+    assert_eq!(titles, vec!["Top", "Sub", "Deep"]);
+
+    assert_eq!(slate_core::smart_code_newline_plan("  {", "} ", "  "), ("    ".to_owned(), Some("  ".to_owned())));
+
+    let exp_eng = TextEngine::from_text("call(\"alpha\")");
+    let (s1, e1) = slate_core::expand_selection_range(&exp_eng, 7, 7).unwrap(); // word alpha
+    assert_eq!(&exp_eng.to_string_full()[s1..e1], "alpha");
+    let (s2, e2) = slate_core::expand_selection_range(&exp_eng, s1, e1).unwrap(); // outer quotes
+    assert_eq!(&exp_eng.to_string_full()[s2..e2], "\"alpha\"");
+    let (s3, e3) = slate_core::expand_selection_range(&exp_eng, s2, e2).unwrap(); // inner parens
+    assert_eq!(&exp_eng.to_string_full()[s3..e3], "(\"alpha\")");
 }
 

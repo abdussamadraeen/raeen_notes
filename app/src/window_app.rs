@@ -5,12 +5,16 @@ use std::thread;
 use std::time::Instant;
 
 use slate_core::{
-    auto_pair_action, extract_outline_headings, find_all, find_all_with_word, format_media_embed,
-    fuzzy_match_utf16, next_grapheme, next_word, parse_media_attrs, parse_media_embed,
+    auto_detect_indent_unit, auto_pair_action, comment_token_for_path,
+    delete_duplicate_lines_smart, detect_fold_region, expand_selection_range,
+    extract_outline_headings, find_all, find_all_with_word, format_media_embed, fuzzy_match_utf16,
+    join_lines_smart, next_grapheme, next_word, parse_media_attrs, parse_media_embed,
     parse_note_metadata, parse_task_prefix, preserve_case_replacement, prev_grapheme, prev_word,
-    replace_all_with_options, set_frontmatter_field, should_delete_empty_pair, toggle_task_line,
-    word_range_at, AutoPairOutcome, CardColor, CoalesceKind, DisplayMap, HistoryTree, Json,
-    LineEnding, MediaAlign, SafetyLog, SearchOptions, TextEngine,
+    replace_all_with_options, set_frontmatter_field, should_delete_empty_pair,
+    smart_code_newline_plan, sort_lines_smart, toggle_comments_lines, toggle_task_line,
+    transform_text_case, trim_trailing_ws_lines, word_range_at, AutoPairOutcome, CardColor,
+    CaseTransform, CoalesceKind, DisplayMap, HistoryTree, Json, LineEnding, MediaAlign, SafetyLog,
+    SearchOptions, TextEngine,
 };
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HGLOBAL, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -68,7 +72,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::crypto_lock::{decrypt_note_markdown, encrypt_note_markdown};
 use crate::editor_state::{
-    filter_palette, CaptionBtn, ContextMenuItem, ContextMenuKind, ContextMenuState,
+    filter_palette, is_line_in_fence, CaptionBtn, ContextMenuItem, ContextMenuKind, ContextMenuState,
     EditorPopupKind, HitRegion, ImageAction, ImageDragState, InlinePopupState, OverlayKind,
     PopoverKind, SplitMode, StatusAction, TabDoc, UiSnapshot, VaultUiState, VaultView,
 };
@@ -1213,6 +1217,7 @@ impl WindowState {
             HitRegion::VaultCard(i) | HitRegion::VaultCardPin(i) | HitRegion::VaultCardTrash(i) => { self.ui.vault.hover_card = Some(i); IDC_ARROW }
             HitRegion::VaultFolderRow(i) | HitRegion::VaultFolderRename(i) | HitRegion::VaultFolderDelete(i) => { self.ui.vault.hover_folder = Some(i); IDC_ARROW }
             HitRegion::VaultNavView(v) => { self.ui.vault.hover_nav = Some(v); IDC_ARROW }
+            HitRegion::StickyHeading(_) | HitRegion::GutterFold(_) => IDC_HAND,
             HitRegion::VaultSearchBox | HitRegion::VaultTaskInput => IDC_IBEAM,
             HitRegion::EditorPane(0) if self.is_rich_active() => {
                 let idx = self.editing_tab_idx();
@@ -1363,6 +1368,8 @@ impl WindowState {
             HitRegion::Status(StatusAction::CleanMd) => self.toggle_source_mode(),
             HitRegion::Status(StatusAction::Theme) => self.set_theme(self.theme_kind.next()),
             HitRegion::Status(StatusAction::Help) => self.open_overlay(OverlayKind::Shortcuts),
+            HitRegion::StickyHeading(line_idx) => self.goto_line(line_idx + 1, 1),
+            HitRegion::GutterFold(line_idx) => { self.toggle_fold_line(line_idx); }
             HitRegion::ConflictReload => {
                 let p = self.active_tab().path.clone();
                 if let Some(path) = p { self.reload_tab_from_disk(&path); }
@@ -1646,6 +1653,7 @@ impl WindowState {
             match vk {
                 VK_UP => { self.add_column_caret(false); return true; }
                 VK_DOWN => { self.add_column_caret(true); return true; }
+                VIRTUAL_KEY(0x45) /* E */ => { self.expand_selection(); return true; }
                 _ => {}
             }
         }
@@ -1719,6 +1727,11 @@ impl WindowState {
                     if shift { self.duplicate_line(); } else { self.add_next_match_cursor(); }
                     return true;
                 }
+                0x4A /* J */ if self.ui.overlay == OverlayKind::None => { self.join_selected_lines(); return true; }
+                0x55 /* U */ if self.ui.overlay == OverlayKind::None => { self.soft_undo_cursor(); return true; }
+                0xBF /* / */ if self.ui.overlay == OverlayKind::None => { self.toggle_comment(); return true; }
+                0xDB /* [ */ if shift && self.ui.overlay == OverlayKind::None => { self.toggle_fold_at_caret(); return true; }
+                0xDD /* ] */ if shift && self.ui.overlay == OverlayKind::None => { self.unfold_at_caret(); return true; }
                 0x4B /* K */ if shift && self.ui.overlay == OverlayKind::None => { self.delete_current_line(); return true; }
                 0xBB /* = */ | 0x6B /* + */ => { self.zoom_by(1.0); return true; }
                 0xBD /* - */ | 0x6D /* - */ => { self.zoom_by(-1.0); return true; }
@@ -2171,37 +2184,52 @@ impl WindowState {
                 tab.anchor = tab.cursor;
             }
         }
-        let (eol, action) = {
+        enum EnterPlan {
+            ExitList(usize),
+            DoubleBreak { indent_inner: String, indent_close: String },
+            Continue(String),
+        }
+        let (eol, plan) = {
             let tab = self.active_tab();
             let eol = tab.line_ending.as_str();
-            let (line, _) = tab.engine.byte_to_line_col(tab.selection_range().map(|x| x.0).unwrap_or(tab.cursor));
+            let (line, col_b) = tab.engine.byte_to_line_col(tab.selection_range().map(|x| x.0).unwrap_or(tab.cursor));
             let lt = tab.engine.line_text(line);
             let trimmed_ws: String = lt.chars().take_while(|&c| c == ' ' || c == '\t').collect();
             let after = &lt[trimmed_ws.len()..];
+            let in_code = !tab.is_markdown || is_line_in_fence(&tab.engine, line);
 
-            if after == "- [ ] " || after == "- [ ]" || after == "- [x] " || after == "- " || after == "* " || after == "> " {
-                (eol, Err(line)) // Empty list item -> exit list cleanly!
-            } else if let Some((num, rest)) = if tab.is_markdown { parse_numbered_prefix(after) } else { None } {
+            if !in_code && (after == "- [ ] " || after == "- [ ]" || after == "- [x] " || after == "- " || after == "* " || after == "> ") {
+                (eol, EnterPlan::ExitList(line))
+            } else if !in_code && tab.is_markdown && parse_numbered_prefix(after).is_some() {
+                let (num, rest) = parse_numbered_prefix(after).unwrap();
                 if rest.trim().is_empty() {
-                    (eol, Err(line))
+                    (eol, EnterPlan::ExitList(line))
                 } else {
-                    (eol, Ok(format!("{trimmed_ws}{}. ", num + 1)))
+                    (eol, EnterPlan::Continue(format!("{trimmed_ws}{}. ", num + 1)))
                 }
-            } else if tab.is_markdown && (after.starts_with("- [ ] ") || after.starts_with("- [x] ") || after.starts_with("- [X] ")) {
-                (eol, Ok(format!("{trimmed_ws}- [ ] ")))
-            } else if tab.is_markdown && after.starts_with("- ") {
-                (eol, Ok(format!("{trimmed_ws}- ")))
-            } else if tab.is_markdown && after.starts_with("* ") {
-                (eol, Ok(format!("{trimmed_ws}* ")))
-            } else if tab.is_markdown && after.starts_with("> ") {
-                (eol, Ok(format!("{trimmed_ws}> ")))
+            } else if !in_code && tab.is_markdown && (after.starts_with("- [ ] ") || after.starts_with("- [x] ") || after.starts_with("- [X] ")) {
+                (eol, EnterPlan::Continue(format!("{trimmed_ws}- [ ] ")))
+            } else if !in_code && tab.is_markdown && after.starts_with("- ") {
+                (eol, EnterPlan::Continue(format!("{trimmed_ws}- ")))
+            } else if !in_code && tab.is_markdown && after.starts_with("* ") {
+                (eol, EnterPlan::Continue(format!("{trimmed_ws}* ")))
+            } else if !in_code && tab.is_markdown && after.starts_with("> ") {
+                (eol, EnterPlan::Continue(format!("{trimmed_ws}> ")))
+            } else if in_code && !tab.has_selection() && col_b <= lt.len() && lt.is_char_boundary(col_b) {
+                let unit = auto_detect_indent_unit(&tab.engine);
+                let (before_ws, after_ws) = smart_code_newline_plan(&lt[..col_b], &lt[col_b..], unit);
+                if let Some(close_ws) = after_ws {
+                    (eol, EnterPlan::DoubleBreak { indent_inner: before_ws, indent_close: close_ws })
+                } else {
+                    (eol, EnterPlan::Continue(before_ws))
+                }
             } else {
-                (eol, Ok(trimmed_ws))
+                (eol, EnterPlan::Continue(trimmed_ws))
             }
         };
 
-        match action {
-            Err(line) => {
+        match plan {
+            EnterPlan::ExitList(line) => {
                 let tab = self.active_tab_mut();
                 let ls = tab.engine.line_start_byte(line);
                 let le = tab.engine.line_end_byte(line, false);
@@ -2214,7 +2242,25 @@ impl WindowState {
                 self.arm_wal_timer();
                 self.request_redraw();
             }
-            Ok(cont) => self.insert_user_text(&format!("{eol}{cont}")),
+            EnterPlan::DoubleBreak { indent_inner, indent_close } => {
+                let inner_s = format!("{eol}{indent_inner}");
+                let full_s = format!("{inner_s}{eol}{indent_close}");
+                let caret_delta = inner_s.len();
+                let tab = self.active_tab_mut();
+                let pos = tab.cursor;
+                tab.engine.insert(pos, &full_s);
+                tab.cursor = pos + caret_delta;
+                tab.anchor = tab.cursor;
+                tab.preferred_x = None;
+                tab.revision += 1;
+                tab.history.record(tab.engine.clone(), tab.cursor, tab.anchor, "Smart Newline", CoalesceKind::None);
+                self.ensure_caret_visible();
+                self.reset_caret_blink();
+                self.arm_wal_timer();
+                self.sync_window_title();
+                self.request_redraw();
+            }
+            EnterPlan::Continue(cont) => self.insert_user_text(&format!("{eol}{cont}")),
         }
     }
 
@@ -2521,6 +2567,271 @@ impl WindowState {
         self.request_redraw();
     }
 
+    fn push_cursor_undo(tab: &mut TabDoc) {
+        let pair = (tab.cursor, tab.anchor);
+        if tab.cursor_undo_stack.last().copied() != Some(pair) {
+            tab.cursor_undo_stack.push(pair);
+            if tab.cursor_undo_stack.len() > 32 {
+                tab.cursor_undo_stack.remove(0);
+            }
+        }
+    }
+
+    fn soft_undo_cursor(&mut self) {
+        let tab = self.active_tab_mut();
+        if !tab.extra_carets.is_empty() {
+            tab.extra_carets.pop();
+            self.request_redraw();
+            return;
+        }
+        if let Some((pc, pa)) = tab.cursor_undo_stack.pop() {
+            let max_b = tab.engine.len_bytes();
+            tab.cursor = tab.engine.snap_byte(pc.min(max_b));
+            tab.anchor = tab.engine.snap_byte(pa.min(max_b));
+            self.ensure_caret_visible();
+            self.reset_caret_blink();
+            self.request_redraw();
+        }
+    }
+
+    fn expand_selection(&mut self) {
+        let tab = self.active_tab_mut();
+        let (s, e) = tab.selection_range().unwrap_or((tab.cursor, tab.cursor));
+        if let Some((ns, ne)) = expand_selection_range(&tab.engine, s, e) {
+            Self::push_cursor_undo(tab);
+            tab.extra_carets.clear();
+            tab.anchor = ns;
+            tab.cursor = ne;
+            tab.preferred_x = None;
+            self.ensure_caret_visible();
+            self.reset_caret_blink();
+            self.request_redraw();
+        }
+    }
+
+    fn selected_line_bounds(&self) -> (usize, usize) {
+        let tab = self.active_tab();
+        if let Some((s, e)) = tab.selection_range() {
+            let (sl, _) = tab.engine.byte_to_line_col(s);
+            let (mut el, ec) = tab.engine.byte_to_line_col(e);
+            if el > sl && ec == 0 {
+                el -= 1;
+            }
+            (sl, el)
+        } else {
+            let (line, _) = tab.engine.byte_to_line_col(tab.cursor);
+            (line, line)
+        }
+    }
+
+    fn toggle_comment(&mut self) {
+        if self.active_tab().read_only { return; }
+        let (sl, el) = self.selected_line_bounds();
+        let (tok, close, eol, lines) = {
+            let tab = self.active_tab();
+            let p_str = tab.path.as_ref().map(|p| p.to_string_lossy().into_owned());
+            let (tok, close) = comment_token_for_path(p_str.as_deref(), tab.is_markdown);
+            let lines: Vec<String> = (sl..=el).map(|i| tab.engine.line_text(i)).collect();
+            (tok, close, tab.line_ending.as_str().to_owned(), lines)
+        };
+        let new_lines = toggle_comments_lines(&lines, tok, close);
+        let tab = self.active_tab_mut();
+        let sa = tab.engine.line_start_byte(sl);
+        let eb = tab.engine.line_end_byte(el, false);
+        let rep = new_lines.join(&eol);
+        let end = tab.engine.replace(sa, eb, &rep);
+        if sl == el {
+            tab.cursor = end;
+            tab.anchor = end;
+        } else {
+            tab.anchor = sa;
+            tab.cursor = end;
+        }
+        tab.revision += 1;
+        tab.history.record(tab.engine.clone(), tab.cursor, tab.anchor, "Toggle Comment", CoalesceKind::None);
+        self.arm_wal_timer();
+        self.ensure_caret_visible();
+        self.request_redraw();
+    }
+
+    fn join_selected_lines(&mut self) {
+        if self.active_tab().read_only { return; }
+        let (sl, mut el) = self.selected_line_bounds();
+        let total = self.active_tab().engine.line_count();
+        if sl == el {
+            if sl + 1 >= total { return; }
+            el += 1;
+        }
+        let lines: Vec<String> = (sl..=el).map(|i| self.active_tab().engine.line_text(i)).collect();
+        let joined = join_lines_smart(&lines);
+        let tab = self.active_tab_mut();
+        let sa = tab.engine.line_start_byte(sl);
+        let eb = tab.engine.line_end_byte(el, false);
+        let end = tab.engine.replace(sa, eb, &joined);
+        tab.cursor = end;
+        tab.anchor = end;
+        tab.revision += 1;
+        tab.history.record(tab.engine.clone(), end, end, "Join Lines", CoalesceKind::None);
+        self.arm_wal_timer();
+        self.ensure_caret_visible();
+        self.request_redraw();
+    }
+
+    fn sort_selected_lines(&mut self, descending: bool) {
+        if self.active_tab().read_only { return; }
+        let (mut sl, mut el) = self.selected_line_bounds();
+        let total = self.active_tab().engine.line_count();
+        if sl == el {
+            sl = 0;
+            el = total.saturating_sub(1);
+        }
+        if el <= sl { return; }
+        let eol = self.active_tab().line_ending.as_str().to_owned();
+        let lines: Vec<String> = (sl..=el).map(|i| self.active_tab().engine.line_text(i)).collect();
+        let sorted = sort_lines_smart(&lines, descending);
+        if sorted == lines { return; }
+        let tab = self.active_tab_mut();
+        let sa = tab.engine.line_start_byte(sl);
+        let eb = tab.engine.line_end_byte(el, false);
+        let end = tab.engine.replace(sa, eb, &sorted.join(&eol));
+        tab.anchor = sa;
+        tab.cursor = end;
+        tab.revision += 1;
+        tab.history.record(tab.engine.clone(), tab.cursor, tab.anchor, "Sort Lines", CoalesceKind::None);
+        self.arm_wal_timer();
+        self.request_redraw();
+        self.show_toast(if descending { "Sorted Z → A" } else { "Sorted A → Z" });
+    }
+
+    fn dedup_selected_lines(&mut self) {
+        if self.active_tab().read_only { return; }
+        let (mut sl, mut el) = self.selected_line_bounds();
+        let total = self.active_tab().engine.line_count();
+        if sl == el {
+            sl = 0;
+            el = total.saturating_sub(1);
+        }
+        let eol = self.active_tab().line_ending.as_str().to_owned();
+        let lines: Vec<String> = (sl..=el).map(|i| self.active_tab().engine.line_text(i)).collect();
+        let (deduped, removed) = delete_duplicate_lines_smart(&lines);
+        if removed == 0 {
+            self.show_toast("No duplicate lines");
+            return;
+        }
+        let tab = self.active_tab_mut();
+        let sa = tab.engine.line_start_byte(sl);
+        let eb = tab.engine.line_end_byte(el, false);
+        let end = tab.engine.replace(sa, eb, &deduped.join(&eol));
+        tab.cursor = end.min(tab.engine.len_bytes());
+        tab.anchor = sa.min(tab.cursor);
+        tab.revision += 1;
+        tab.history.record(tab.engine.clone(), tab.cursor, tab.anchor, "Deduplicate Lines", CoalesceKind::None);
+        self.arm_wal_timer();
+        self.request_redraw();
+        self.show_toast(format!("Removed {removed} duplicate lines"));
+    }
+
+    fn trim_trailing_ws(&mut self) {
+        if self.active_tab().read_only { return; }
+        let total = self.active_tab().engine.line_count();
+        if total == 0 { return; }
+        let eol = self.active_tab().line_ending.as_str().to_owned();
+        let lines: Vec<String> = (0..total).map(|i| self.active_tab().engine.line_text(i)).collect();
+        let (trimmed, count) = trim_trailing_ws_lines(&lines);
+        if count == 0 {
+            self.show_toast("Whitespace already clean");
+            return;
+        }
+        let tab = self.active_tab_mut();
+        let full_end = tab.engine.len_bytes();
+        let rep = trimmed.join(&eol);
+        let had_eol = tab.engine.slice_bytes(full_end.saturating_sub(eol.len()), full_end) == eol.as_bytes();
+        let full_rep = if had_eol { format!("{rep}{eol}") } else { rep };
+        tab.engine.replace(0, full_end, &full_rep);
+        tab.cursor = tab.engine.snap_byte(tab.cursor.min(tab.engine.len_bytes()));
+        tab.anchor = tab.cursor;
+        tab.revision += 1;
+        tab.history.record(tab.engine.clone(), tab.cursor, tab.anchor, "Trim Whitespace", CoalesceKind::None);
+        self.arm_wal_timer();
+        self.request_redraw();
+        self.show_toast(format!("Trimmed whitespace on {count} lines"));
+    }
+
+    fn transform_selected_case(&mut self, mode: CaseTransform) {
+        if self.active_tab().read_only { return; }
+        let tab = self.active_tab_mut();
+        let (s, e) = if let Some((s, e)) = tab.selection_range() {
+            (s, e)
+        } else {
+            let (line, col_b) = tab.engine.byte_to_line_col(tab.cursor);
+            let ls = tab.engine.line_start_byte(line);
+            let lt = tab.engine.line_text(line);
+            let (ws, we) = word_range_at(&lt, col_b);
+            if we <= ws { return; }
+            (ls + ws, ls + we)
+        };
+        let src = tab.engine.slice_to_string(s, e);
+        let rep = transform_text_case(&src, mode);
+        if rep == src { return; }
+        let after = tab.engine.replace(s, e, &rep);
+        tab.anchor = s;
+        tab.cursor = after;
+        tab.revision += 1;
+        tab.history.record(tab.engine.clone(), after, s, "Transform Case", CoalesceKind::None);
+        self.arm_wal_timer();
+        self.request_redraw();
+    }
+
+    fn toggle_fold_line(&mut self, line_idx: usize) {
+        let tab = self.active_tab_mut();
+        if tab.display.toggle_fold_at(&tab.engine, line_idx) {
+            self.request_redraw();
+        }
+    }
+
+    fn toggle_fold_at_caret(&mut self) {
+        let (cur_line, target_line) = {
+            let tab = self.active_tab();
+            let (cl, _) = tab.engine.byte_to_line_col(tab.cursor);
+            let direct = detect_fold_region(&tab.engine, cl).map(|_| cl);
+            let chosen = direct.or_else(|| {
+                if tab.display.is_fold_header(cl) {
+                    Some(cl)
+                } else {
+                    (0..cl).rev().find(|&l| detect_fold_region(&tab.engine, l).map(|(end, _)| end >= cl).unwrap_or(false))
+                }
+            });
+            (cl, chosen)
+        };
+        if let Some(tl) = target_line {
+            self.toggle_fold_line(tl);
+            let tab = self.active_tab_mut();
+            if tab.display.is_line_hidden(cur_line) {
+                let ls = tab.engine.line_start_byte(tl);
+                tab.cursor = ls;
+                tab.anchor = ls;
+            }
+        }
+    }
+
+    fn unfold_at_caret(&mut self) {
+        let tab = self.active_tab_mut();
+        let (cl, _) = tab.engine.byte_to_line_col(tab.cursor);
+        if tab.display.is_fold_header(cl) {
+            tab.display.toggle_fold_at(&tab.engine, cl);
+            self.request_redraw();
+        }
+    }
+
+    fn unfold_all_sections(&mut self) {
+        let tab = self.active_tab_mut();
+        if !tab.display.folds().is_empty() {
+            tab.display.unfold_all();
+            self.request_redraw();
+            self.show_toast("All sections unfolded");
+        }
+    }
+
     fn add_next_match_cursor(&mut self) {
         let tab = self.active_tab_mut();
         if tab.cursor == tab.anchor {
@@ -2528,7 +2839,12 @@ impl WindowState {
             let ls = tab.engine.line_start_byte(line);
             let lt = tab.engine.line_text(line);
             let (ws, we) = word_range_at(&lt, col_b);
-            if ws < we { tab.anchor = ls + ws; tab.cursor = ls + we; self.request_redraw(); }
+            if ws < we {
+                Self::push_cursor_undo(tab);
+                tab.anchor = ls + ws;
+                tab.cursor = ls + we;
+                self.request_redraw();
+            }
             return;
         }
         let (ps, pe) = (tab.cursor.min(tab.anchor), tab.cursor.max(tab.anchor));
@@ -2538,6 +2854,7 @@ impl WindowState {
         if let Ok(hits) = find_all(&tab.engine, &query, SearchOptions { case_sensitive: true, regex: false, max_results: 5000 }) {
             if let Some(m) = hits.iter().find(|m| m.start >= search_after).or_else(|| hits.first()).copied() {
                 if (m.end, m.start) != (tab.cursor, tab.anchor) && !tab.extra_carets.contains(&(m.end, m.start)) {
+                    Self::push_cursor_undo(tab);
                     tab.extra_carets.push((m.end, m.start));
                     self.request_redraw();
                 }
@@ -3162,6 +3479,7 @@ impl WindowState {
                     cursor: 0,
                     anchor: 0,
                     extra_carets: Vec::new(),
+                    cursor_undo_stack: Vec::new(),
                     preferred_x: None,
                     scroll_line: 0.0,
                     target_scroll_line: 0.0,
@@ -3770,6 +4088,18 @@ impl WindowState {
             "find" => self.open_overlay(OverlayKind::Find),
             "replace" => self.open_overlay(OverlayKind::Replace),
             "outline" => self.open_overlay(OverlayKind::Outline),
+            "comment" => self.toggle_comment(),
+            "join_lines" => self.join_selected_lines(),
+            "expand_sel" => self.expand_selection(),
+            "toggle_fold" => self.toggle_fold_at_caret(),
+            "unfold_all" => self.unfold_all_sections(),
+            "sort_asc" => self.sort_selected_lines(false),
+            "sort_desc" => self.sort_selected_lines(true),
+            "dedup_lines" => self.dedup_selected_lines(),
+            "trim_ws" => self.trim_trailing_ws(),
+            "case_upper" => self.transform_selected_case(CaseTransform::Upper),
+            "case_lower" => self.transform_selected_case(CaseTransform::Lower),
+            "case_title" => self.transform_selected_case(CaseTransform::Title),
             "goto" => self.open_overlay(OverlayKind::GoToLine),
             "wrap" => self.toggle_wrap(),
             "line_nums" => {
@@ -3949,6 +4279,7 @@ impl WindowState {
                         cursor: st.cursor,
                         anchor: st.cursor,
                         extra_carets: Vec::new(),
+                        cursor_undo_stack: Vec::new(),
                         preferred_x: None,
                         scroll_line: st.scroll_line,
                         target_scroll_line: st.scroll_line,
@@ -5163,23 +5494,35 @@ impl WindowState {
                         ],
                     };
                 } else {
+                    let mut items = vec![
+                        ContextMenuItem { action_id: "cut", label: "Cut", shortcut: "Ctrl+X", danger: false },
+                        ContextMenuItem { action_id: "copy", label: "Copy", shortcut: "Ctrl+C", danger: false },
+                        ContextMenuItem { action_id: "paste", label: "Paste", shortcut: "Ctrl+V", danger: false },
+                    ];
+                    if self.active_tab().has_selection() {
+                        items.extend([
+                            ContextMenuItem { action_id: "comment", label: "Toggle Comment", shortcut: "Ctrl+/", danger: false },
+                            ContextMenuItem { action_id: "join_lines", label: "Join Lines", shortcut: "Ctrl+J", danger: false },
+                            ContextMenuItem { action_id: "sort_asc", label: "Sort Lines (A-Z)", shortcut: "", danger: false },
+                            ContextMenuItem { action_id: "case_title", label: "Title Case", shortcut: "", danger: false },
+                            ContextMenuItem { action_id: "case_upper", label: "UPPERCASE", shortcut: "", danger: false },
+                        ]);
+                    }
+                    items.extend([
+                        ContextMenuItem { action_id: "bold", label: "Bold", shortcut: "Ctrl+B", danger: false },
+                        ContextMenuItem { action_id: "italic", label: "Italic", shortcut: "Ctrl+I", danger: false },
+                        ContextMenuItem { action_id: "highlight", label: "Highlight", shortcut: "", danger: false },
+                        ContextMenuItem { action_id: "table", label: "Insert Table…", shortcut: "", danger: false },
+                        ContextMenuItem { action_id: "sticky", label: "Insert Sticky Note", shortcut: "", danger: false },
+                        ContextMenuItem { action_id: "page_style", label: "Note Style (Blank / Ruled / Grid / Dots)", shortcut: "", danger: false },
+                        ContextMenuItem { action_id: "export_pdf", label: "Export as PDF…", shortcut: "", danger: false },
+                    ]);
                     self.ui.context_menu = ContextMenuState {
                         open: true,
                         x,
                         y,
                         kind: ContextMenuKind::Editor,
-                        items: vec![
-                            ContextMenuItem { action_id: "cut", label: "Cut", shortcut: "Ctrl+X", danger: false },
-                            ContextMenuItem { action_id: "copy", label: "Copy", shortcut: "Ctrl+C", danger: false },
-                            ContextMenuItem { action_id: "paste", label: "Paste", shortcut: "Ctrl+V", danger: false },
-                            ContextMenuItem { action_id: "bold", label: "Bold", shortcut: "Ctrl+B", danger: false },
-                            ContextMenuItem { action_id: "italic", label: "Italic", shortcut: "Ctrl+I", danger: false },
-                            ContextMenuItem { action_id: "highlight", label: "Highlight", shortcut: "", danger: false },
-                            ContextMenuItem { action_id: "table", label: "Insert Table…", shortcut: "", danger: false },
-                            ContextMenuItem { action_id: "sticky", label: "Insert Sticky Note", shortcut: "", danger: false },
-                            ContextMenuItem { action_id: "page_style", label: "Note Style (Blank / Ruled / Grid / Dots)", shortcut: "", danger: false },
-                            ContextMenuItem { action_id: "export_pdf", label: "Export as PDF…", shortcut: "", danger: false },
-                        ],
+                        items,
                     };
                 }
             }
@@ -5273,6 +5616,11 @@ impl WindowState {
                 "cut" => self.cut_selection(),
                 "copy" => self.copy_selection(),
                 "paste" => self.paste_clipboard(),
+                "comment" => self.toggle_comment(),
+                "join_lines" => self.join_selected_lines(),
+                "sort_asc" => self.sort_selected_lines(false),
+                "case_title" => self.transform_selected_case(CaseTransform::Title),
+                "case_upper" => self.transform_selected_case(CaseTransform::Upper),
                 "bold" => self.toggle_inline_wrap("**"),
                 "italic" => self.toggle_inline_wrap("*"),
                 "highlight" => self.toggle_inline_wrap("=="),

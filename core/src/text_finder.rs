@@ -1097,3 +1097,44 @@ pub fn replace_all_with_options(
     }
     Ok(count)
 }
+
+/// Extracts the identifier/word under `col_b` within `line` for VS Code-style cursor word highlighting.
+pub fn identifier_word_under_caret(line: &str, col_b: usize) -> Option<(usize, usize, String)> {
+    let (ws, we) = crate::text_chunk::word_range_at(line, col_b.min(line.len()));
+    if we <= ws {
+        return None;
+    }
+    let word = &line[ws..we];
+    if word.chars().count() < 2 || !word.chars().all(is_word_char) {
+        return None;
+    }
+    Some((ws, we, word.to_owned()))
+}
+
+/// Finds exact whole-word case-sensitive byte spans of `needle` in `line` (bounded visible-line scan).
+pub fn find_word_occurrences_in_line(line: &str, needle: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    if needle.is_empty() || needle.len() > line.len() {
+        return out;
+    }
+    let mut from = 0usize;
+    while let Some(rel) = line[from..].find(needle) {
+        let s = from + rel;
+        let e = s + needle.len();
+        let left_ok = line[..s]
+            .chars()
+            .next_back()
+            .map(|c| !is_word_char(c))
+            .unwrap_or(true);
+        let right_ok = line[e..]
+            .chars()
+            .next()
+            .map(|c| !is_word_char(c))
+            .unwrap_or(true);
+        if left_ok && right_ok {
+            out.push((s, e));
+        }
+        from = e;
+    }
+    out
+}
