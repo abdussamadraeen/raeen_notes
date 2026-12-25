@@ -502,11 +502,18 @@ fn three_way_merge_mindmap_and_smart_format() {
 
 #[test]
 fn shared_themes_commands_ink_rich_doc_and_vault_fs() {
-    // Theme tokens single source of truth
+    // Theme tokens single source of truth (all 10 curated themes)
+    assert_eq!(slate_core::ThemeId::ALL.len(), 10);
+    for &tid in slate_core::ThemeId::ALL {
+        assert_eq!(slate_core::ThemeId::from_name(tid.name()), tid);
+        assert!(!tid.label().is_empty());
+        assert!(slate_core::theme_tokens(tid).to_json().contains("\"sheetBg\""));
+    }
     let paper_json = slate_core::theme_tokens(slate_core::ThemeId::Paper).to_json();
     assert!(paper_json.contains("\"id\":\"paper\""));
-    assert!(paper_json.contains("\"sheetBg\""));
     assert!(slate_core::theme_tokens(slate_core::ThemeId::Graphite).id.is_dark());
+    assert!(slate_core::theme_tokens(slate_core::ThemeId::Midnight).id.is_dark());
+    assert!(!slate_core::theme_tokens(slate_core::ThemeId::MintTea).id.is_dark());
 
     // Commands & templates registry
     let reg = slate_core::commands_registry_json();

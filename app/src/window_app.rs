@@ -67,7 +67,7 @@ use crate::crypto_lock::{decrypt_note_markdown, encrypt_note_markdown};
 use crate::editor_state::{
     filter_palette, CaptionBtn, ContextMenuItem, ContextMenuKind, ContextMenuState,
     EditorPopupKind, HitRegion, ImageAction, ImageDragState, InlinePopupState, OverlayKind,
-    PaneRect, PopoverKind, SplitMode, StatusAction, TabDoc, UiSnapshot, VaultUiState, VaultView,
+    PopoverKind, SplitMode, StatusAction, TabDoc, UiSnapshot, VaultUiState, VaultView,
 };
 use crate::file_reader::{file_stamp, load_file, save_atomic};
 use crate::ink_store::{load_ink_strokes, InkTool, PaperStyle, INK_PALETTE};
@@ -736,15 +736,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 st.tabs[idx].target_scroll_px = st.tabs[idx].scroll_px;
                 let cur_scroll = st.tabs[idx].scroll_px as f32;
                 if let Some(ref mut pdf) = st.tabs[idx].pdf {
-                    let pdf_pane = PaneRect {
-                        x: m.primary.x,
-                        y: m.editor_top,
-                        w: (st.ui.width - m.primary.x).max(120.0),
-                        h: m.editor_h,
-                        gutter_w: 0.0,
-                        text_x: m.primary.x,
-                        text_area_w: (st.ui.width - m.primary.x).max(120.0),
-                    };
+                    let pdf_pane = m.pdf_pane(st.ui.width);
                     let (pls, _) = crate::pdf_painter::pdf_page_placements(pdf, &pdf_pane);
                     let mid = cur_scroll + pdf_pane.h * 0.35;
                     for pl in pls {
@@ -1028,15 +1020,7 @@ impl WindowState {
         }
         if self.active_tab().pdf.as_ref().and_then(|p| p.active_annot.as_ref()).is_some() {
             let m = self.painter.last_metrics;
-            let pdf_pane = PaneRect {
-                x: m.primary.x,
-                y: m.editor_top,
-                w: (self.ui.width - m.primary.x).max(120.0),
-                h: m.editor_h,
-                gutter_w: 0.0,
-                text_x: m.primary.x,
-                text_area_w: (self.ui.width - m.primary.x).max(120.0),
-            };
+            let pdf_pane = m.pdf_pane(self.ui.width);
             let scroll = self.active_tab().scroll_px as f32;
             if let Some(ref mut pdf) = self.active_tab_mut().pdf {
                 if let Some((pg, x_pt, y_pt)) = crate::pdf_painter::pdf_point_at_xy(x, y, pdf, &pdf_pane, scroll) {
@@ -1192,6 +1176,7 @@ impl WindowState {
             && !matches!(
                 hit,
                 HitRegion::TitleShareBtn
+                    | HitRegion::TitleThemeBtn
                     | HitRegion::FmtFolderBtn
                     | HitRegion::ShareExportPdf
                     | HitRegion::ShareCopyImage
@@ -1199,6 +1184,7 @@ impl WindowState {
                     | HitRegion::ShareSaveDoc
                     | HitRegion::ShareCopyText
                     | HitRegion::MoveFolderItem(_)
+                    | HitRegion::ThemeOption(_)
                     | HitRegion::OverlayBody
             )
         {
@@ -1224,15 +1210,7 @@ impl WindowState {
         {
             let m = self.painter.last_metrics;
             if x >= m.primary.x && y >= m.editor_top {
-                let pdf_pane = PaneRect {
-                    x: m.primary.x,
-                    y: m.editor_top,
-                    w: (self.ui.width - m.primary.x).max(120.0),
-                    h: m.editor_h,
-                    gutter_w: 0.0,
-                    text_x: m.primary.x,
-                    text_area_w: (self.ui.width - m.primary.x).max(120.0),
-                };
+                let pdf_pane = m.pdf_pane(self.ui.width);
                 if let Some(pdf_hit) = self
                     .active_tab()
                     .pdf
@@ -1291,7 +1269,7 @@ impl WindowState {
             HitRegion::VaultToggleBtn => self.toggle_vault(),
             HitRegion::Status(StatusAction::LineCol) => self.open_overlay(OverlayKind::GoToLine),
             HitRegion::Status(StatusAction::Eol) => self.toggle_line_ending(),
-            HitRegion::Status(StatusAction::Zoom) => self.set_font_size(14.5),
+            HitRegion::Status(StatusAction::Zoom) => self.set_font_size(16.0),
             HitRegion::Status(StatusAction::Wrap) => self.toggle_wrap(),
             HitRegion::Status(StatusAction::CleanMd) => self.toggle_source_mode(),
             HitRegion::Status(StatusAction::Theme) => self.set_theme(self.theme_kind.next()),
@@ -3049,15 +3027,7 @@ impl WindowState {
 
     fn handle_pdf_action(&mut self, hit: HitRegion) {
         let m = self.painter.last_metrics;
-        let pdf_pane = PaneRect {
-            x: m.primary.x,
-            y: m.editor_top,
-            w: (self.ui.width - m.primary.x).max(120.0),
-            h: m.editor_h,
-            gutter_w: 0.0,
-            text_x: m.primary.x,
-            text_area_w: (self.ui.width - m.primary.x).max(120.0),
-        };
+        let pdf_pane = m.pdf_pane(self.ui.width);
         match hit {
             HitRegion::PdfTool(id) => {
                 if let Some(ref mut pdf) = self.active_tab_mut().pdf {
@@ -3434,9 +3404,15 @@ impl WindowState {
                 self.request_redraw();
             }
             "clean_md" => self.toggle_source_mode(),
-            "theme_graphite" => self.set_theme(ThemeKind::Graphite),
             "theme_paper" => self.set_theme(ThemeKind::Paper),
             "theme_sepia" => self.set_theme(ThemeKind::Sepia),
+            "theme_mint" => self.set_theme(ThemeKind::MintTea),
+            "theme_blush" => self.set_theme(ThemeKind::Blush),
+            "theme_sandstone" => self.set_theme(ThemeKind::Sandstone),
+            "theme_graphite" => self.set_theme(ThemeKind::Graphite),
+            "theme_midnight" => self.set_theme(ThemeKind::Midnight),
+            "theme_everforest" => self.set_theme(ThemeKind::Everforest),
+            "theme_rosepine" => self.set_theme(ThemeKind::RosePine),
             "theme_oled" => self.set_theme(ThemeKind::Oled),
             "theme_cycle" => self.set_theme(self.theme_kind.next()),
             "reload" => if let Some(p) = self.active_tab().path.clone() { self.reload_tab_from_disk(&p); },
@@ -3966,7 +3942,16 @@ impl WindowState {
     fn handle_ui_action(&mut self, hit: HitRegion, click_x: f32, click_y: f32) {
         match hit {
             HitRegion::TitleCommandPill => self.open_overlay(OverlayKind::Palette),
-            HitRegion::TitleThemeBtn => self.set_theme(self.theme_kind.next()),
+            HitRegion::TitleThemeBtn => {
+                self.ui.popover = if self.ui.popover == PopoverKind::ThemeMenu { PopoverKind::None } else { PopoverKind::ThemeMenu };
+                self.request_redraw();
+            }
+            HitRegion::ThemeOption(idx) => {
+                self.ui.popover = PopoverKind::None;
+                if let Some(&tid) = slate_core::ThemeId::ALL.get(idx) {
+                    self.set_theme(tid);
+                }
+            }
             HitRegion::TitleShareBtn => {
                 self.ui.popover = if self.ui.popover == PopoverKind::ShareMenu { PopoverKind::None } else { PopoverKind::ShareMenu };
                 self.request_redraw();
@@ -4047,17 +4032,21 @@ impl WindowState {
             HitRegion::FmtH2 => self.toggle_line_prefix("## "),
             HitRegion::FmtBold => self.toggle_inline_wrap("**"),
             HitRegion::FmtItalic => self.toggle_inline_wrap("*"),
+            HitRegion::FmtHighlight => self.toggle_inline_wrap("=="),
             HitRegion::FmtBullet => self.toggle_line_prefix("- "),
             HitRegion::FmtNumbered => self.toggle_line_prefix("1. "),
             HitRegion::FmtChecklist => self.toggle_line_prefix("- [ ] "),
             HitRegion::FmtQuote => self.toggle_line_prefix("> "),
+            HitRegion::FmtSticky => self.run_command("sticky_note"),
             HitRegion::FmtTable => self.insert_table_template(),
             HitRegion::FmtDivider => {
                 let eol = self.active_tab().line_ending.as_str().to_owned();
                 self.insert_user_text(&format!("{eol}---{eol}"));
             }
             HitRegion::FmtPhoto => self.dialog_pick_image(),
+            HitRegion::FmtPdf => self.dialog_import_pdf(),
             HitRegion::FmtSketch => self.run_command("open_sketch"),
+            HitRegion::FmtNoteStyle => self.run_command("page_style"),
             HitRegion::FmtVoice => self.toggle_voice_memo(),
             HitRegion::FmtPinBtn => {
                 let pinned = self.ui.vault.active_note_meta.as_ref().map(|m| m.pinned).unwrap_or(false);

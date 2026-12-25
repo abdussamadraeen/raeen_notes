@@ -18,7 +18,7 @@ use crate::ink_store::{PaperStyle, INK_PALETTE};
 use crate::screen_painter::{pt, ScreenPainter};
 use crate::theme::hex;
 
-pub(crate) const ACTION_BAR_H: f32 = 38.0;
+pub(crate) const ACTION_BAR_H: f32 = 44.0;
 
 pub(crate) fn filter_slash_options(query: &str) -> Vec<(usize, &'static SlashOption)> {
     let q = query.trim().to_ascii_lowercase();
@@ -92,14 +92,14 @@ fn layout_action_buttons(
     folder_lbl: &str,
     voice_recording: bool,
 ) -> (Vec<ActionBtn>, [f32; 4]) {
-    let mut btns = Vec::with_capacity(16);
-    let by = y + 6.0;
-    let bh = 26.0;
+    let mut btns = Vec::with_capacity(24);
+    let by = y + 7.0;
+    let bh = 30.0;
 
-    // 1. Lay out right-side note actions first (Folder ▾, Pin, Lock, Source) so Folder never disappears.
+    // 1. Right-side note actions first (Folder ▾, Pin, Lock, Source) so they never get clipped.
     let mut right_btns = Vec::with_capacity(4);
     let mut rx = x1 - 12.0;
-    let src_w = 62.0;
+    let src_w = 68.0;
     rx -= src_w;
     right_btns.push(ActionBtn {
         rect: [rx, by, src_w, bh],
@@ -107,29 +107,29 @@ fn layout_action_buttons(
         label: "Source",
         icon: Some(IconKind::Code),
     });
-    rx -= 5.0;
+    rx -= 6.0;
 
-    rx -= 25.0;
+    rx -= 28.0;
     right_btns.push(ActionBtn {
-        rect: [rx, by, 25.0, bh],
+        rect: [rx, by, 28.0, bh],
         region: HitRegion::FmtLockBtn,
         label: "",
         icon: Some(IconKind::Lock),
     });
-    rx -= 3.0;
+    rx -= 4.0;
 
-    rx -= 25.0;
+    rx -= 28.0;
     right_btns.push(ActionBtn {
-        rect: [rx, by, 25.0, bh],
+        rect: [rx, by, 28.0, bh],
         region: HitRegion::FmtPinBtn,
         label: "",
         icon: Some(IconKind::Pin),
     });
-    rx -= 5.0;
+    rx -= 6.0;
 
-    let fw = (folder_lbl.chars().count() as f32 * 7.2 + 44.0).clamp(76.0, 140.0);
+    let fw = (folder_lbl.chars().count() as f32 * 7.2 + 46.0).clamp(80.0, 146.0);
     let mut folder_rect = [0.0; 4];
-    if rx - fw > x0 + 180.0 {
+    if rx - fw > x0 + 210.0 {
         rx -= fw;
         folder_rect = [rx, by, fw, bh];
         right_btns.push(ActionBtn {
@@ -140,20 +140,21 @@ fn layout_action_buttons(
         });
     }
 
-    // 2. Lay out formatting & insert tools on the left up to `rx - 8.0`.
-    let mut lx = x0 + 12.0;
-    let limit = rx - 8.0;
-    let fmt_items: [(&str, Option<IconKind>, f32, HitRegion); 10] = [
-        ("H1", None, 22.0, HitRegion::FmtH1),
-        ("H2", None, 22.0, HitRegion::FmtH2),
-        ("", Some(IconKind::Bold), 22.0, HitRegion::FmtBold),
-        ("", Some(IconKind::Italic), 22.0, HitRegion::FmtItalic),
-        ("", Some(IconKind::Bullet), 22.0, HitRegion::FmtBullet),
-        ("", Some(IconKind::NumberedList), 22.0, HitRegion::FmtNumbered),
-        ("", Some(IconKind::Tasks), 22.0, HitRegion::FmtChecklist),
-        ("", Some(IconKind::Quote), 22.0, HitRegion::FmtQuote),
-        ("", Some(IconKind::Table), 22.0, HitRegion::FmtTable),
-        ("", Some(IconKind::Divider), 22.0, HitRegion::FmtDivider),
+    // 2. Spacious formatting & insert tools on the left up to `rx - 10.0`.
+    let mut lx = x0 + 14.0;
+    let limit = rx - 10.0;
+    let fmt_items: [(&str, Option<IconKind>, f32, HitRegion); 11] = [
+        ("H1", None, 26.0, HitRegion::FmtH1),
+        ("H2", None, 26.0, HitRegion::FmtH2),
+        ("", Some(IconKind::Bold), 26.0, HitRegion::FmtBold),
+        ("", Some(IconKind::Italic), 26.0, HitRegion::FmtItalic),
+        ("Hi", None, 24.0, HitRegion::FmtHighlight),
+        ("", Some(IconKind::Bullet), 26.0, HitRegion::FmtBullet),
+        ("", Some(IconKind::NumberedList), 26.0, HitRegion::FmtNumbered),
+        ("", Some(IconKind::Tasks), 26.0, HitRegion::FmtChecklist),
+        ("", Some(IconKind::Quote), 26.0, HitRegion::FmtQuote),
+        ("", Some(IconKind::Table), 26.0, HitRegion::FmtTable),
+        ("", Some(IconKind::Divider), 24.0, HitRegion::FmtDivider),
     ];
     for (lbl, ico, bw, reg) in fmt_items {
         if lx + bw > limit {
@@ -165,15 +166,18 @@ fn layout_action_buttons(
             label: lbl,
             icon: ico,
         });
-        lx += bw + 1.5;
+        lx += bw + 2.5;
     }
 
-    lx += 5.0;
-    let vw = if voice_recording { 68.0 } else { 23.0 };
-    for (ico, bw, reg) in [
-        (IconKind::Image, 23.0, HitRegion::FmtPhoto),
-        (IconKind::Sketch, 23.0, HitRegion::FmtSketch),
-        (if voice_recording { IconKind::Stop } else { IconKind::Mic }, vw, HitRegion::FmtVoice),
+    lx += 8.0;
+    let vw = if voice_recording { 72.0 } else { 26.0 };
+    for (lbl, ico, bw, reg) in [
+        ("", Some(IconKind::Image), 26.0, HitRegion::FmtPhoto),
+        ("", Some(IconKind::FilePdf), 26.0, HitRegion::FmtPdf),
+        ("", Some(IconKind::Sketch), 26.0, HitRegion::FmtSketch),
+        ("", Some(IconKind::Tag), 26.0, HitRegion::FmtSticky),
+        ("Style", None, 40.0, HitRegion::FmtNoteStyle),
+        ("", Some(if voice_recording { IconKind::Stop } else { IconKind::Mic }), vw, HitRegion::FmtVoice),
     ] {
         if lx + bw > limit {
             break;
@@ -181,14 +185,51 @@ fn layout_action_buttons(
         btns.push(ActionBtn {
             rect: [lx, by, bw, bh],
             region: reg,
-            label: "",
-            icon: Some(ico),
+            label: lbl,
+            icon: ico,
         });
-        lx += bw + 2.0;
+        lx += bw + 3.0;
     }
 
     btns.extend(right_btns);
     (btns, folder_rect)
+}
+
+#[derive(Default)]
+struct LineActiveFlags {
+    h1: bool,
+    h2: bool,
+    bullet: bool,
+    numbered: bool,
+    task: bool,
+    quote: bool,
+    sticky: bool,
+}
+
+fn current_line_active_flags(tab: &TabDoc) -> LineActiveFlags {
+    let mut f = LineActiveFlags::default();
+    if tab.view_source || tab.pdf.is_some() {
+        return f;
+    }
+    let (l, _) = tab.engine.byte_to_line_col(tab.cursor);
+    let lt = tab.engine.line_text(l);
+    let tr = lt.trim_start();
+    if tr.starts_with("# ") {
+        f.h1 = true;
+    } else if tr.starts_with("## ") {
+        f.h2 = true;
+    } else if tr.starts_with("- [ ] ") || tr.starts_with("- [x] ") || tr.starts_with("- [X] ") {
+        f.task = true;
+    } else if tr.starts_with("- ") || tr.starts_with("* ") {
+        f.bullet = true;
+    } else if slate_core::parse_numbered_prefix(tr).is_some() {
+        f.numbered = true;
+    } else if tr.starts_with("> [!STICKY] ") {
+        f.sticky = true;
+    } else if tr.starts_with("> ") {
+        f.quote = true;
+    }
+    f
 }
 
 #[allow(unsafe_op_in_unsafe_fn)]
@@ -230,6 +271,7 @@ impl ScreenPainter {
         let pinned = meta.map(|m| m.pinned).unwrap_or(false);
         let encrypted = meta.map(|m| m.encrypted).unwrap_or(false);
 
+        let active_flags = current_line_active_flags(tab);
         let (btns, _frect) = layout_action_buttons(x0, x1, y, &folder_lbl, ui.vault.voice_recording);
         for b in btns {
             let [bx, by, bw, bh] = b.rect;
@@ -360,10 +402,26 @@ impl ScreenPainter {
                     }
                 }
                 _ => {
+                    let is_active = match b.region {
+                        HitRegion::FmtH1 => active_flags.h1,
+                        HitRegion::FmtH2 => active_flags.h2,
+                        HitRegion::FmtBullet => active_flags.bullet,
+                        HitRegion::FmtNumbered => active_flags.numbered,
+                        HitRegion::FmtChecklist => active_flags.task,
+                        HitRegion::FmtQuote => active_flags.quote,
+                        HitRegion::FmtSticky => active_flags.sticky,
+                        HitRegion::FmtNoteStyle => ui.page_style != "blank",
+                        _ => false,
+                    };
+                    if is_active {
+                        self.fill_rounded(dc, brush, bx, by, bw, bh, 7.0, theme.accent_soft);
+                    }
+                    let fg = if is_active { theme.accent } else { theme.text_secondary };
                     if let Some(ico) = b.icon {
-                        draw_icon(dc, brush, rs, ico, bx + bw * 0.5, by + bh * 0.5, 13.5, theme.text_secondary, 1.3);
+                        draw_icon(dc, brush, rs, ico, bx + bw * 0.5, by + bh * 0.5, 14.0, fg, 1.35);
                     } else if !b.label.is_empty() {
-                        self.draw_ui_text(dc, brush, ui_bold, b.label, bx, by, bx + bw, by + bh, theme.text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER);
+                        let fmt = if matches!(b.region, HitRegion::FmtNoteStyle) { ui_small } else { ui_bold };
+                        self.draw_ui_text(dc, brush, fmt, b.label, bx, by, bx + bw, by + bh, fg, DWRITE_TEXT_ALIGNMENT_CENTER);
                     }
                 }
             }
@@ -488,6 +546,53 @@ impl ScreenPainter {
                     self.draw_ui_text(dc, brush, ui_small, &f.name, px + 34.0 + ind, ry, px + pw - 12.0, ry + row_h, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
                 }
             }
+            PopoverKind::ThemeMenu => {
+                let themes = slate_core::ThemeId::ALL;
+                let pw = 248.0;
+                let row_h = 32.0;
+                let ph = 32.0 + themes.len() as f32 * row_h + 10.0;
+                let px = (metrics.theme_btn[0] + metrics.theme_btn[2] - pw)
+                    .clamp(12.0, (ui.width - pw - 12.0).max(12.0));
+                let py = metrics.theme_btn[1] + metrics.theme_btn[3] + 6.0;
+
+                self.fill_rounded(dc, brush, px + 2.0, py + 8.0, pw, ph, 12.0, theme.shadow);
+                self.fill_rounded(dc, brush, px, py, pw, ph, 12.0, theme.overlay_bg);
+                self.stroke_rounded(dc, brush, px, py, pw, ph, 12.0, theme.overlay_border, 1.0);
+                self.draw_ui_text(dc, brush, ui_bold, "Appearance Themes", px + 14.0, py + 6.0, px + pw - 14.0, py + 30.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
+
+                for (i, &tid) in themes.iter().enumerate() {
+                    let ry = py + 32.0 + i as f32 * row_h;
+                    let active = tid == theme.kind;
+                    if active {
+                        self.fill_rounded(dc, brush, px + 8.0, ry + 1.0, pw - 16.0, row_h - 2.0, 7.0, theme.accent_soft);
+                    }
+                    let tok = crate::theme::get_theme(tid);
+                    dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    brush.SetColor(&tok.sheet_bg);
+                    dc.FillEllipse(&D2D1_ELLIPSE { point: pt(px + 24.0, ry + row_h * 0.5), radiusX: 7.0, radiusY: 7.0 }, brush);
+                    brush.SetColor(&tok.border);
+                    dc.DrawEllipse(&D2D1_ELLIPSE { point: pt(px + 24.0, ry + row_h * 0.5), radiusX: 7.0, radiusY: 7.0 }, brush, 1.0, None);
+                    brush.SetColor(&tok.accent);
+                    dc.FillEllipse(&D2D1_ELLIPSE { point: pt(px + 37.0, ry + row_h * 0.5), radiusX: 5.5, radiusY: 5.5 }, brush);
+                    dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+
+                    self.draw_ui_text(
+                        dc,
+                        brush,
+                        ui_small,
+                        tid.label(),
+                        px + 50.0,
+                        ry,
+                        px + pw - 36.0,
+                        ry + row_h,
+                        if active { theme.accent } else { theme.text },
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                    );
+                    if active {
+                        draw_icon(dc, brush, rs, IconKind::Check, px + pw - 22.0, ry + row_h * 0.5, 12.0, theme.accent, 1.7);
+                    }
+                }
+            }
         }
         if ui.context_menu.open && !ui.context_menu.items.is_empty() {
             self.draw_context_menu(dc, brush, ui);
@@ -601,15 +706,7 @@ impl ScreenPainter {
         dc.PushAxisAlignedClip(&D2D_RECT_F { left: cx + 2.0, top: cy + 2.0, right: cx + cw - 2.0, bottom: cy + ch - 2.0 }, D2D1_ANTIALIAS_MODE_ALIASED);
         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         for s in ui.vault.ink.strokes.iter().chain(ui.vault.ink.active_stroke.iter()) {
-            brush.SetColor(&hex(s.color_rgb, s.alpha));
-            if s.points.len() == 1 {
-                let (px, py) = s.points[0];
-                dc.FillEllipse(&D2D1_ELLIPSE { point: pt(cx + px, cy + py), radiusX: s.width * 0.5, radiusY: s.width * 0.5 }, brush);
-            } else {
-                for pair in s.points.windows(2) {
-                    dc.DrawLine(pt(cx + pair[0].0, cy + pair[0].1), pt(cx + pair[1].0, cy + pair[1].1), brush, s.width, rs);
-                }
-            }
+            self.draw_ink_polyline(dc, brush, rs, &s.points, cx, cy, 1.0, 1.0, hex(s.color_rgb, s.alpha), s.width);
         }
         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
         dc.PopAxisAlignedClip();
@@ -992,6 +1089,23 @@ impl ScreenPainter {
                         }
                         if slot - 1 < ui.vault.folders.len().min(9) {
                             return Some(HitRegion::MoveFolderItem(slot - 1));
+                        }
+                    }
+                    return Some(HitRegion::OverlayBody);
+                }
+            }
+            PopoverKind::ThemeMenu => {
+                let themes = slate_core::ThemeId::ALL;
+                let pw = 248.0;
+                let row_h = 32.0;
+                let ph = 32.0 + themes.len() as f32 * row_h + 10.0;
+                let px = (m.theme_btn[0] + m.theme_btn[2] - pw).clamp(12.0, (width - pw - 12.0).max(12.0));
+                let py = m.theme_btn[1] + m.theme_btn[3] + 6.0;
+                if x >= px && x <= px + pw && y >= py && y <= py + ph {
+                    if y >= py + 32.0 {
+                        let slot = ((y - (py + 32.0)) / row_h).floor() as usize;
+                        if slot < themes.len() {
+                            return Some(HitRegion::ThemeOption(slot));
                         }
                     }
                     return Some(HitRegion::OverlayBody);

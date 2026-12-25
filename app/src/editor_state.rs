@@ -32,6 +32,7 @@ pub enum PopoverKind {
     None,
     ShareMenu,
     MoveFolder,
+    ThemeMenu,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -197,10 +198,16 @@ pub const PALETTE_COMMANDS: &[PaletteItem] = &[
     PaletteItem { id: "new_tab", label: "New Standalone Tab", shortcut: "" },
     PaletteItem { id: "switch_tab", label: "Switch Open Tabs", shortcut: "Ctrl+Shift+A" },
     PaletteItem { id: "close_tab", label: "Close Tab", shortcut: "Ctrl+W" },
-    PaletteItem { id: "theme_paper", label: "Light Theme (Paper)", shortcut: "" },
-    PaletteItem { id: "theme_sepia", label: "Warm Theme (Sepia)", shortcut: "" },
-    PaletteItem { id: "theme_graphite", label: "Dark Theme (Graphite)", shortcut: "" },
-    PaletteItem { id: "theme_oled", label: "Black Theme (OLED)", shortcut: "" },
+    PaletteItem { id: "theme_paper", label: "Theme: Studio Paper (Light)", shortcut: "" },
+    PaletteItem { id: "theme_sepia", label: "Theme: Warm Sepia", shortcut: "" },
+    PaletteItem { id: "theme_mint", label: "Theme: Mint Sage", shortcut: "" },
+    PaletteItem { id: "theme_blush", label: "Theme: Blush Sakura", shortcut: "" },
+    PaletteItem { id: "theme_sandstone", label: "Theme: Sandstone Linen", shortcut: "" },
+    PaletteItem { id: "theme_graphite", label: "Theme: Graphite Dark", shortcut: "" },
+    PaletteItem { id: "theme_midnight", label: "Theme: Midnight Nord", shortcut: "" },
+    PaletteItem { id: "theme_everforest", label: "Theme: Everforest Dark", shortcut: "" },
+    PaletteItem { id: "theme_rosepine", label: "Theme: Rosé Pine", shortcut: "" },
+    PaletteItem { id: "theme_oled", label: "Theme: OLED Black", shortcut: "" },
     PaletteItem { id: "theme_cycle", label: "Switch Theme", shortcut: "Ctrl+Shift+T" },
     PaletteItem { id: "wrap", label: "Toggle Word Wrap", shortcut: "Alt+Z" },
     PaletteItem { id: "line_nums", label: "Toggle Line Numbers", shortcut: "Ctrl+Alt+L" },
@@ -480,20 +487,25 @@ pub enum HitRegion {
     FmtH2,
     FmtBold,
     FmtItalic,
+    FmtHighlight,
     FmtBullet,
     FmtNumbered,
     FmtChecklist,
     FmtQuote,
+    FmtSticky,
     FmtTable,
     FmtDivider,
     FmtPhoto,
+    FmtPdf,
     FmtSketch,
     FmtVoice,
+    FmtNoteStyle,
     FmtFolderBtn,
     FmtPinBtn,
     FmtLockBtn,
     FmtSourceBtn,
     // Popovers, Context Menu & Modals
+    ThemeOption(usize),
     ShareExportPdf,
     ShareCopyImage,
     ShareSaveImage,
@@ -571,6 +583,21 @@ pub struct LayoutMetrics {
     pub theme_btn: [f32; 4],
     pub folder_btn: [f32; 4],
     pub find_rect: [f32; 4],
+}
+
+impl LayoutMetrics {
+    #[inline]
+    pub fn pdf_pane(&self, width: f32) -> PaneRect {
+        PaneRect {
+            x: self.primary.x,
+            y: self.editor_top,
+            w: (width - self.primary.x).max(120.0),
+            h: self.editor_h,
+            gutter_w: 0.0,
+            text_x: self.primary.x,
+            text_area_w: (width - self.primary.x).max(120.0),
+        }
+    }
 }
 
 impl Default for LayoutMetrics {

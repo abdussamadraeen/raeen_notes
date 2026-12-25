@@ -324,28 +324,18 @@ impl ScreenPainter {
                         alpha,
                         points,
                     } => {
-                        brush.SetColor(&hex(*color_rgb, *alpha));
-                        if points.len() == 1 {
-                            let (px, py_p) = points[0];
-                            dc.FillEllipse(
-                                &D2D1_ELLIPSE {
-                                    point: pt(pl.x + px * sx, py + py_p * sy),
-                                    radiusX: (width_pt * sx * 0.5).max(1.0),
-                                    radiusY: (width_pt * sy * 0.5).max(1.0),
-                                },
-                                brush,
-                            );
-                        } else {
-                            for pair in points.windows(2) {
-                                dc.DrawLine(
-                                    pt(pl.x + pair[0].0 * sx, py + pair[0].1 * sy),
-                                    pt(pl.x + pair[1].0 * sx, py + pair[1].1 * sy),
-                                    brush,
-                                    (width_pt * sx).max(1.2),
-                                    rs,
-                                );
-                            }
-                        }
+                        self.draw_ink_polyline(
+                            dc,
+                            brush,
+                            rs,
+                            points,
+                            pl.x,
+                            py,
+                            sx,
+                            sy,
+                            hex(*color_rgb, *alpha),
+                            (width_pt * sx).max(1.2),
+                        );
                     }
                     PdfAnnot::Rect {
                         color_rgb,

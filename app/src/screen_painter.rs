@@ -8,7 +8,8 @@ use slate_core::{
 use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN,
+    D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1,
@@ -54,8 +55,8 @@ use windows_numerics::Vector2;
 
 use crate::editor_state::{
     filter_palette, format_bytes, is_line_in_fence, md_spans_for_line, CaptionBtn, HitRegion,
-    ImageAction, LayoutMetrics, OverlayKind, PaneRect, SplitMode, StatusAction, TabDoc, UiSnapshot,
-    VaultView,
+    ImageAction, LayoutMetrics, OverlayKind, PaneRect, PopoverKind, SplitMode, StatusAction,
+    TabDoc, UiSnapshot, VaultView,
 };
 use crate::icons::{draw_icon, IconKind};
 use crate::ink_store::{load_ink_strokes, InkStroke};
@@ -1069,8 +1070,8 @@ impl ScreenPainter {
         // Titlebar controls layout
         let show_tabs = tabs.len() > 1 || !ui.vault.open || active.ephemeral || active.path.is_none();
         let caption_total_w = CAPTION_BTN_W * 3.0;
-        let theme_btn = [width - caption_total_w - 34.0, 7.0, 26.0, 24.0];
-        let share_btn = [theme_btn[0] - 74.0, 7.0, 68.0, 24.0];
+        let theme_btn = [width - caption_total_w - 118.0, 7.0, 108.0, 24.0];
+        let share_btn = [theme_btn[0] - 78.0, 7.0, 70.0, 24.0];
         let cmd_pill = if width >= 720.0 {
             let pw = if width >= 1120.0 { 220.0 } else if width >= 900.0 { 180.0 } else { 140.0 };
             [share_btn[0] - pw - 10.0, 7.0, pw, 24.0]
@@ -1164,6 +1165,64 @@ impl ScreenPainter {
     pub fn px_to_dip(&self, px: i32, py: i32) -> (f32, f32) {
         let scale = self.dpi / 96.0;
         (px as f32 / scale, py as f32 / scale)
+    }
+
+    /// Renders one continuous ink or highlighter stroke via a single `ID2D1PathGeometry`
+    /// so translucent highlighter passes never leave dark overlap dots at vertices.
+    pub(crate) unsafe fn draw_ink_polyline(
+        &self,
+        dc: &ID2D1DeviceContext,
+        brush: &ID2D1SolidColorBrush,
+        rs: Option<&ID2D1StrokeStyle>,
+        points: &[(f32, f32)],
+        origin_x: f32,
+        origin_y: f32,
+        scale_x: f32,
+        scale_y: f32,
+        color: D2D1_COLOR_F,
+        stroke_w: f32,
+    ) {
+        if points.is_empty() {
+            return;
+        }
+        brush.SetColor(&color);
+        if points.len() == 1 {
+            let (px, py) = points[0];
+            dc.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: pt(origin_x + px * scale_x, origin_y + py * scale_y),
+                    radiusX: stroke_w * 0.5,
+                    radiusY: stroke_w * 0.5,
+                },
+                brush,
+            );
+            return;
+        }
+        if let Ok(geom) = self.d2d_factory.CreatePathGeometry() {
+            if let Ok(sink) = geom.Open() {
+                let p0 = pt(origin_x + points[0].0 * scale_x, origin_y + points[0].1 * scale_y);
+                sink.BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
+                let rest: Vec<_> = points[1..]
+                    .iter()
+                    .map(|&(px, py)| pt(origin_x + px * scale_x, origin_y + py * scale_y))
+                    .collect();
+                sink.AddLines(&rest);
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                if sink.Close().is_ok() {
+                    dc.DrawGeometry(&geom, brush, stroke_w, rs);
+                    return;
+                }
+            }
+        }
+        for pair in points.windows(2) {
+            dc.DrawLine(
+                pt(origin_x + pair[0].0 * scale_x, origin_y + pair[0].1 * scale_y),
+                pt(origin_x + pair[1].0 * scale_x, origin_y + pair[1].1 * scale_y),
+                brush,
+                stroke_w,
+                rs,
+            );
+        }
     }
 
     /// Rebuilds/returns unified exact visual layout for the active Rich Clean Markdown note.
@@ -2333,7 +2392,7 @@ impl ScreenPainter {
         // Preload ONLY visible PDF pages directly into GPU memory (ZERO PNGs on disk!)
         let mut pdf_page_bmps: Vec<(u32, ID2D1Bitmap1)> = Vec::new();
         if let Some(ref pdf) = active.pdf {
-            let pdf_pane = metrics.primary;
+            let pdf_pane = metrics.pdf_pane(width);
             let (placements, total_pdf_h) = crate::pdf_painter::pdf_page_placements(pdf, &pdf_pane);
             let view_h = (pdf_pane.h - crate::pdf_painter::PDF_TOOLBAR_H).max(1.0);
             let max_scroll = (total_pdf_h - view_h).max(0.0) as f64;
@@ -2409,15 +2468,7 @@ impl ScreenPainter {
                 self.draw_tasks_workspace(dc, brush, rs, ui, &metrics);
             } else if let Some(ref pdf) = active.pdf {
                 dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-                let pdf_pane = PaneRect {
-                    x: metrics.primary.x,
-                    y: metrics.editor_top,
-                    w: (width - metrics.primary.x).max(120.0),
-                    h: metrics.editor_h,
-                    gutter_w: 0.0,
-                    text_x: metrics.primary.x,
-                    text_area_w: (width - metrics.primary.x).max(120.0),
-                };
+                let pdf_pane = metrics.pdf_pane(width);
                 self.draw_pdf_workspace(
                     dc,
                     brush,
@@ -2714,7 +2765,17 @@ impl ScreenPainter {
         }
 
         let [tx, ty, tw, th] = metrics.theme_btn;
-        draw_icon(dc, brush, rs, if theme.kind.is_dark() { IconKind::Sun } else { IconKind::Moon }, tx + tw * 0.5, ty + th * 0.5, 14.0, theme.text_secondary, 1.35);
+        let t_open = ui.popover == PopoverKind::ThemeMenu;
+        self.fill_rounded(dc, brush, tx, ty, tw, th, 7.0, if t_open { theme.accent_soft } else { theme.surface_bg });
+        self.stroke_rounded(dc, brush, tx, ty, tw, th, 7.0, if t_open { theme.accent } else { theme.border_subtle }, 1.0);
+        dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        brush.SetColor(&theme.accent);
+        dc.FillEllipse(&D2D1_ELLIPSE { point: pt(tx + 12.0, ty + th * 0.5), radiusX: 4.5, radiusY: 4.5 }, brush);
+        dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+        if let Some(ref sfmt) = self.ui_small_fmt {
+            self.draw_ui_text(dc, brush, sfmt, theme.kind.label(), tx + 21.0, ty, tx + tw - 16.0, ty + th, if t_open { theme.accent } else { theme.text }, DWRITE_TEXT_ALIGNMENT_LEADING);
+        }
+        draw_icon(dc, brush, rs, IconKind::ChevronDown, tx + tw - 10.0, ty + th * 0.5, 9.5, theme.text_muted, 1.3);
 
         let cap_x0 = width - CAPTION_BTN_W * 3.0 - 6.0;
         self.fill_rect(dc, brush, cap_x0, 0.0, CAPTION_BTN_W * 3.0 + 6.0, TITLEBAR_H - 1.0, theme.chrome_bg_opaque);
@@ -2983,16 +3044,7 @@ impl ScreenPainter {
                         dc.PushAxisAlignedClip(&D2D_RECT_F { left: sx + 4.0, top: y + 4.0, right: sx + sw - 4.0, bottom: y + *h - 4.0 }, D2D1_ANTIALIAS_MODE_ALIASED);
                         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                         for st in strokes {
-                            brush.SetColor(&hex(st.color_rgb, st.alpha));
-                            for pair in st.points.windows(2) {
-                                dc.DrawLine(
-                                    pt(sx + 10.0 + pair[0].0 * scale, y + 8.0 + pair[0].1 * scale),
-                                    pt(sx + 10.0 + pair[1].0 * scale, y + 8.0 + pair[1].1 * scale),
-                                    brush,
-                                    (st.width * scale).max(1.2),
-                                    rs,
-                                );
-                            }
+                            self.draw_ink_polyline(dc, brush, rs, &st.points, sx + 10.0, y + 8.0, scale, scale, hex(st.color_rgb, st.alpha), (st.width * scale).max(1.2));
                         }
                         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
                         dc.PopAxisAlignedClip();
