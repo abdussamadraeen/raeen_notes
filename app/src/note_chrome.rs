@@ -548,9 +548,9 @@ impl ScreenPainter {
             }
             PopoverKind::ThemeMenu => {
                 let themes = slate_core::ThemeId::ALL;
-                let pw = 248.0;
-                let row_h = 32.0;
-                let ph = 32.0 + themes.len() as f32 * row_h + 10.0;
+                let pw = 192.0;
+                let row_h = 28.0;
+                let ph = 30.0 + themes.len() as f32 * row_h + 8.0;
                 let px = (metrics.theme_btn[0] + metrics.theme_btn[2] - pw)
                     .clamp(12.0, (ui.width - pw - 12.0).max(12.0));
                 let py = metrics.theme_btn[1] + metrics.theme_btn[3] + 6.0;
@@ -558,22 +558,22 @@ impl ScreenPainter {
                 self.fill_rounded(dc, brush, px + 2.0, py + 8.0, pw, ph, 12.0, theme.shadow);
                 self.fill_rounded(dc, brush, px, py, pw, ph, 12.0, theme.overlay_bg);
                 self.stroke_rounded(dc, brush, px, py, pw, ph, 12.0, theme.overlay_border, 1.0);
-                self.draw_ui_text(dc, brush, ui_bold, "Appearance Themes", px + 14.0, py + 6.0, px + pw - 14.0, py + 30.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
+                self.draw_ui_text(dc, brush, ui_bold, "Themes", px + 14.0, py + 5.0, px + pw - 14.0, py + 27.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
 
                 for (i, &tid) in themes.iter().enumerate() {
-                    let ry = py + 32.0 + i as f32 * row_h;
+                    let ry = py + 30.0 + i as f32 * row_h;
                     let active = tid == theme.kind;
                     if active {
-                        self.fill_rounded(dc, brush, px + 8.0, ry + 1.0, pw - 16.0, row_h - 2.0, 7.0, theme.accent_soft);
+                        self.fill_rounded(dc, brush, px + 7.0, ry + 1.0, pw - 14.0, row_h - 2.0, 7.0, theme.accent_soft);
                     }
                     let tok = crate::theme::get_theme(tid);
                     dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                     brush.SetColor(&tok.sheet_bg);
-                    dc.FillEllipse(&D2D1_ELLIPSE { point: pt(px + 24.0, ry + row_h * 0.5), radiusX: 7.0, radiusY: 7.0 }, brush);
+                    dc.FillEllipse(&D2D1_ELLIPSE { point: pt(px + 21.0, ry + row_h * 0.5), radiusX: 6.5, radiusY: 6.5 }, brush);
                     brush.SetColor(&tok.border);
-                    dc.DrawEllipse(&D2D1_ELLIPSE { point: pt(px + 24.0, ry + row_h * 0.5), radiusX: 7.0, radiusY: 7.0 }, brush, 1.0, None);
+                    dc.DrawEllipse(&D2D1_ELLIPSE { point: pt(px + 21.0, ry + row_h * 0.5), radiusX: 6.5, radiusY: 6.5 }, brush, 1.0, None);
                     brush.SetColor(&tok.accent);
-                    dc.FillEllipse(&D2D1_ELLIPSE { point: pt(px + 37.0, ry + row_h * 0.5), radiusX: 5.5, radiusY: 5.5 }, brush);
+                    dc.FillEllipse(&D2D1_ELLIPSE { point: pt(px + 33.0, ry + row_h * 0.5), radiusX: 5.0, radiusY: 5.0 }, brush);
                     dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
 
                     self.draw_ui_text(
@@ -581,15 +581,15 @@ impl ScreenPainter {
                         brush,
                         ui_small,
                         tid.label(),
-                        px + 50.0,
+                        px + 45.0,
                         ry,
-                        px + pw - 36.0,
+                        px + pw - 32.0,
                         ry + row_h,
                         if active { theme.accent } else { theme.text },
                         DWRITE_TEXT_ALIGNMENT_LEADING,
                     );
                     if active {
-                        draw_icon(dc, brush, rs, IconKind::Check, px + pw - 22.0, ry + row_h * 0.5, 12.0, theme.accent, 1.7);
+                        draw_icon(dc, brush, rs, IconKind::Check, px + pw - 20.0, ry + row_h * 0.5, 11.5, theme.accent, 1.7);
                     }
                 }
             }
@@ -1096,14 +1096,14 @@ impl ScreenPainter {
             }
             PopoverKind::ThemeMenu => {
                 let themes = slate_core::ThemeId::ALL;
-                let pw = 248.0;
-                let row_h = 32.0;
-                let ph = 32.0 + themes.len() as f32 * row_h + 10.0;
+                let pw = 192.0;
+                let row_h = 28.0;
+                let ph = 30.0 + themes.len() as f32 * row_h + 8.0;
                 let px = (m.theme_btn[0] + m.theme_btn[2] - pw).clamp(12.0, (width - pw - 12.0).max(12.0));
                 let py = m.theme_btn[1] + m.theme_btn[3] + 6.0;
                 if x >= px && x <= px + pw && y >= py && y <= py + ph {
-                    if y >= py + 32.0 {
-                        let slot = ((y - (py + 32.0)) / row_h).floor() as usize;
+                    if y >= py + 30.0 {
+                        let slot = ((y - (py + 30.0)) / row_h).floor() as usize;
                         if slot < themes.len() {
                             return Some(HitRegion::ThemeOption(slot));
                         }

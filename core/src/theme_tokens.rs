@@ -103,16 +103,16 @@ impl ThemeId {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Paper => "Studio Paper",
-            Self::Sepia => "Warm Sepia",
-            Self::MintTea => "Mint Sage",
-            Self::Blush => "Blush Sakura",
-            Self::Sandstone => "Sandstone Linen",
+            Self::Paper => "Paper",
+            Self::Sepia => "Sepia",
+            Self::MintTea => "Mint",
+            Self::Blush => "Sakura",
+            Self::Sandstone => "Sand",
             Self::Graphite => "Graphite",
-            Self::Midnight => "Midnight Nord",
-            Self::Everforest => "Everforest",
-            Self::RosePine => "Rosé Pine",
-            Self::Oled => "OLED Black",
+            Self::Midnight => "Midnight",
+            Self::Everforest => "Forest",
+            Self::RosePine => "Rose",
+            Self::Oled => "OLED",
         }
     }
 

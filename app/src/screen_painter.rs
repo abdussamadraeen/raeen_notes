@@ -964,8 +964,13 @@ impl ScreenPainter {
     ) -> LayoutMetrics {
         let active = &tabs[ui.active_tab.min(tabs.len().saturating_sub(1))];
         let line_h = self.line_height();
-        let (folders_w, list_w) = sidebar_dims(ui, width);
-        let vault_w = folders_w + list_w;
+        let vtabs_w = if ui.vertical_tabs {
+            178.0f32.min((width * 0.22).max(120.0))
+        } else {
+            0.0
+        };
+        let (folders_w, list_w) = sidebar_dims(ui, (width - vtabs_w).max(200.0));
+        let vault_w = vtabs_w + folders_w + list_w;
 
         let is_tasks_view = ui.vault.open && ui.vault.view == VaultView::Tasks;
         let show_status_bar = !is_tasks_view && (active.view_source || !active.is_markdown);
@@ -1068,9 +1073,9 @@ impl ScreenPainter {
         };
 
         // Titlebar controls layout
-        let show_tabs = tabs.len() > 1 || !ui.vault.open || active.ephemeral || active.path.is_none();
+        let show_tabs = !ui.vertical_tabs && (tabs.len() > 1 || !ui.vault.open || active.ephemeral || active.path.is_none());
         let caption_total_w = CAPTION_BTN_W * 3.0;
-        let theme_btn = [width - caption_total_w - 118.0, 7.0, 108.0, 24.0];
+        let theme_btn = [width - caption_total_w - 104.0, 7.0, 94.0, 24.0];
         let share_btn = [theme_btn[0] - 78.0, 7.0, 70.0, 24.0];
         let cmd_pill = if width >= 720.0 {
             let pw = if width >= 1120.0 { 220.0 } else if width >= 900.0 { 180.0 } else { 140.0 };
@@ -1150,6 +1155,7 @@ impl ScreenPainter {
             tab_indices,
             tab_count_drawn: drawn,
             new_tab_x: buttons_x,
+            vtabs_w,
             folders_w,
             list_w,
             vault_w,
@@ -2422,18 +2428,6 @@ impl ScreenPainter {
         }
 
         // Put GPU temporarily back if draw_vault_drawer needs `self.get_or_load_image` -> wait:
-        // We can avoid mut borrow conflict by loading note list thumbnails cleanly first, OR passing image map!
-        let mut thumb_map: HashMap<PathBuf, (ID2D1Bitmap1, u32, u32)> = HashMap::new();
-        for note in &ui.vault.notes {
-            if let Some(ref img) = note.first_image {
-                let p = resolve_note_asset(Some(&note.abs_path), vault_root, img);
-                if p.exists() {
-                    if let Some(hit) = unsafe { self.get_or_load_image(dc, &p) } {
-                        thumb_map.insert(p, hit);
-                    }
-                }
-            }
-        }
         let lightbox_bmp = ui
             .vault
             .lightbox_path
@@ -2601,13 +2595,15 @@ impl ScreenPainter {
                 }
             }
 
-            // 4. Folders + Note List Sidebars (with preloaded photo thumbnails)
+            // 4. Vertical Tabs Rail + Folders + Note List Sidebars
+            if ui.vertical_tabs {
+                dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                self.draw_vertical_tabs_strip(dc, brush, rs, tabs, ui, &metrics);
+            }
             if ui.vault.open {
                 dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                 self.gpu = Some(gpu);
-                // Put thumbnails in image_cache already done above; re-borrow gpu cleanly!
                 let g2 = self.gpu.take().unwrap();
-                let _ = thumb_map; // already in self.image_cache!
                 self.draw_vault_drawer(&g2.dc, &g2.brush, g2.round_stroke.as_ref(), tabs, ui, vault_root, &metrics);
                 self.gpu = Some(g2);
             } else {
@@ -2662,7 +2658,7 @@ impl ScreenPainter {
             }
 
             let end_res = dc.EndDraw(None, None);
-            let pres_res = g.swap_chain.Present(1, DXGI_PRESENT(0));
+            let pres_res = g.swap_chain.Present(0, DXGI_PRESENT(0));
             let _ = g.dcomp.Commit();
             self.gpu = Some(g);
             end_res.is_ok() && pres_res.is_ok()
@@ -2740,7 +2736,7 @@ impl ScreenPainter {
             let crumb = format!("{folder}  ›  {clean_name}");
             let r_limit = if metrics.cmd_pill[2] > 0.0 { metrics.cmd_pill[0] - 16.0 } else { metrics.share_btn[0] - 16.0 };
             if let Some(ref fmt) = self.ui_bold_fmt {
-                self.draw_ui_text(dc, brush, fmt, &crumb, 46.0, 0.0, r_limit.max(120.0), TITLEBAR_H, theme.text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING);
+                self.draw_ui_text(dc, brush, fmt, &crumb, 74.0, 0.0, r_limit.max(120.0), TITLEBAR_H, theme.text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING);
             }
         }
 
@@ -3631,7 +3627,7 @@ impl ScreenPainter {
         let rows: [(&str, &str); 14] = [
             ("Ctrl+N", "New note"),
             ("Ctrl+Shift+F", "New folder"),
-            ("Ctrl+\\", "Toggle folders"),
+            ("Ctrl+\\ / Alt+V", "Folders / V-tabs"),
             ("Ctrl+Alt+Space", "Quick note"),
             ("Ctrl+V", "Paste text or photo"),
             ("Ctrl+B / I", "Bold / Italic"),
@@ -3841,7 +3837,7 @@ impl ScreenPainter {
             }
         }
 
-        if let Some(hit) = self.hit_test_vault(x, y, width, height, ui) {
+        if let Some(hit) = self.hit_test_vault(x, y, width, height, tabs.len(), ui) {
             return hit;
         }
 

@@ -10,6 +10,7 @@ use crate::screen_painter::pt;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IconKind {
     Sidebar,
+    VerticalTabs,
     Notes,
     Folder,
     FolderPlus,
@@ -110,6 +111,13 @@ pub(crate) unsafe fn draw_icon(
             line(6.0, 2.8, 6.0, 13.2);
             line(3.8, 5.8, 4.4, 5.8);
             line(3.8, 8.2, 4.4, 8.2);
+        }
+        IconKind::VerticalTabs => {
+            dc.DrawRoundedRectangle(&rrect(2.0, 2.5, 12.0, 11.0, 2.2), brush, stroke_w, round_stroke);
+            line(6.4, 2.8, 6.4, 13.2);
+            line(3.3, 5.0, 5.0, 5.0);
+            line(3.3, 7.6, 5.0, 7.6);
+            line(3.3, 10.2, 5.0, 10.2);
         }
         IconKind::Notes | IconKind::FileText => {
             dc.DrawRoundedRectangle(&rrect(3.0, 2.0, 10.0, 12.0, 2.0), brush, stroke_w, round_stroke);

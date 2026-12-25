@@ -3,6 +3,7 @@ use std::path::Path;
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
     ID2D1DeviceContext, ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_ALIASED,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
@@ -17,7 +18,7 @@ use crate::vault_store::{local_now_parts, VaultNoteSummary};
 
 pub(crate) const FOLDERS_W: f32 = 176.0;
 pub(crate) const LIST_W: f32 = 228.0;
-pub(crate) const VAULT_TOGGLE_W: f32 = 34.0;
+pub(crate) const VAULT_TOGGLE_W: f32 = 64.0;
 
 pub(crate) fn clean_preview_text(raw: &str) -> String {
     crate::editor_state::clean_markdown_text(raw, true)
@@ -103,6 +104,136 @@ impl ScreenPainter {
             if ui.vault.open { theme.accent } else { theme.text_secondary },
             1.35,
         );
+
+        let (vx, vy, vw, vh) = (38.0, 6.0, 26.0, 26.0);
+        if ui.vertical_tabs {
+            self.fill_rounded(dc, brush, vx, vy, vw, vh, 6.0, theme.accent_soft);
+        } else if ui.hover_tab_nav == Some(-3) {
+            self.fill_rounded(dc, brush, vx, vy, vw, vh, 6.0, theme.tab_hover_bg);
+        }
+        draw_icon(
+            dc,
+            brush,
+            rs,
+            IconKind::VerticalTabs,
+            vx + vw * 0.5,
+            vy + vh * 0.5,
+            15.0,
+            if ui.vertical_tabs { theme.accent } else { theme.text_secondary },
+            1.35,
+        );
+    }
+
+    pub(crate) unsafe fn draw_vertical_tabs_strip(
+        &self,
+        dc: &ID2D1DeviceContext,
+        brush: &ID2D1SolidColorBrush,
+        rs: Option<&ID2D1StrokeStyle>,
+        tabs: &[TabDoc],
+        ui: &UiSnapshot,
+        metrics: &LayoutMetrics,
+    ) {
+        let vw = metrics.vtabs_w;
+        if vw <= 20.0 {
+            return;
+        }
+        let theme = self.theme;
+        let top = metrics.editor_top;
+        let bottom = metrics.editor_bottom;
+        let h = metrics.editor_h;
+
+        self.fill_rect(dc, brush, 0.0, top, vw, h, theme.rail_bg);
+        self.fill_rect(dc, brush, vw - 1.0, top, 1.0, h, theme.border_subtle);
+
+        let Some(ref ui_micro) = self.ui_micro_fmt else { return };
+        let Some(ref ui_small) = self.ui_small_fmt else { return };
+        let ui_bold = self.ui_bold_fmt.as_ref().unwrap_or(ui_small);
+
+        self.draw_ui_text(
+            dc,
+            brush,
+            ui_micro,
+            &format!("TABS ({})", tabs.len()),
+            12.0,
+            top + 10.0,
+            vw - 38.0,
+            top + 32.0,
+            theme.text_muted,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        );
+
+        let nbx = vw - 30.0;
+        let nby = top + 10.0;
+        if ui.hover_new_tab {
+            self.fill_rounded(dc, brush, nbx, nby, 22.0, 22.0, 6.0, theme.surface_hover);
+        }
+        draw_icon(dc, brush, rs, IconKind::Plus, nbx + 11.0, nby + 11.0, 12.5, theme.accent, 1.5);
+
+        let list_top = top + 40.0;
+        dc.PushAxisAlignedClip(
+            &D2D_RECT_F { left: 0.0, top: list_top, right: vw - 1.0, bottom },
+            D2D1_ANTIALIAS_MODE_ALIASED,
+        );
+
+        let mut ry = list_top - ui.vtabs_scroll;
+        let row_h = 31.0;
+        let step = 34.0;
+        for (idx, tab) in tabs.iter().enumerate() {
+            if ry + row_h >= list_top - 4.0 && ry <= bottom {
+                let active = idx == ui.active_tab;
+                let hovered = ui.hover_tab == Some(idx);
+                if active {
+                    self.fill_rounded(dc, brush, 8.0, ry, vw - 16.0, row_h, 7.0, theme.accent_soft);
+                    self.fill_rounded(dc, brush, 10.0, ry + 7.0, 3.0, row_h - 14.0, 1.5, theme.accent);
+                } else if hovered {
+                    self.fill_rounded(dc, brush, 8.0, ry, vw - 16.0, row_h, 7.0, theme.surface_hover);
+                }
+                let ico = if tab.pdf.is_some() {
+                    IconKind::FilePdf
+                } else if tab.ephemeral {
+                    IconKind::Ghost
+                } else {
+                    IconKind::FileText
+                };
+                draw_icon(
+                    dc,
+                    brush,
+                    rs,
+                    ico,
+                    22.0,
+                    ry + row_h * 0.5,
+                    12.5,
+                    if active { theme.accent } else { theme.text_secondary },
+                    1.3,
+                );
+                let fmt = if active { ui_bold } else { ui_small };
+                self.draw_ui_text(
+                    dc,
+                    brush,
+                    fmt,
+                    tab.display_title(),
+                    33.0,
+                    ry,
+                    vw - 30.0,
+                    ry + row_h,
+                    if active { theme.accent } else { theme.text },
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                );
+                let cx = vw - 19.0;
+                let cy = ry + row_h * 0.5;
+                if hovered || active {
+                    let close_col = if ui.hover_tab_close == Some(idx) { theme.text } else { theme.text_muted };
+                    self.draw_x_icon(dc, brush, cx, cy, 3.6, close_col, 1.2);
+                } else if tab.is_dirty() {
+                    dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    brush.SetColor(&theme.accent);
+                    dc.FillEllipse(&windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE { point: crate::screen_painter::pt(cx, cy), radiusX: 2.8, radiusY: 2.8 }, brush);
+                    dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                }
+            }
+            ry += step;
+        }
+        dc.PopAxisAlignedClip();
     }
 
     pub(crate) unsafe fn draw_vault_drawer(
@@ -121,10 +252,11 @@ impl ScreenPainter {
         let h = metrics.editor_h;
 
         // 1. Folders Sidebar (Pane 1)
+        let vx = metrics.vtabs_w;
         if metrics.folders_w > 20.0 {
             let fw = metrics.folders_w;
-            self.fill_rect(dc, brush, 0.0, top, fw, h, theme.rail_bg);
-            self.fill_rect(dc, brush, fw - 1.0, top, 1.0, h, theme.border_subtle);
+            self.fill_rect(dc, brush, vx, top, fw, h, theme.rail_bg);
+            self.fill_rect(dc, brush, vx + fw - 1.0, top, 1.0, h, theme.border_subtle);
 
             if let (Some(ui_small), Some(ui_micro)) = (&self.ui_small_fmt.clone(), &self.ui_micro_fmt.clone()) {
                 let mut iy = top + 12.0;
@@ -132,20 +264,20 @@ impl ScreenPainter {
                     let active = ui.vault.view == view && (view != VaultView::Folder);
                     let hovered = ui.vault.hover_nav == Some(view);
                     if active {
-                        self.fill_rounded(dc, brush, 8.0, iy, fw - 16.0, 28.0, 7.0, theme.accent_soft);
+                        self.fill_rounded(dc, brush, vx + 8.0, iy, fw - 16.0, 28.0, 7.0, theme.accent_soft);
                     } else if hovered {
-                        self.fill_rounded(dc, brush, 8.0, iy, fw - 16.0, 28.0, 7.0, theme.surface_hover);
+                        self.fill_rounded(dc, brush, vx + 8.0, iy, fw - 16.0, 28.0, 7.0, theme.surface_hover);
                     }
                     let col = if active { theme.accent } else { theme.text_secondary };
-                    draw_icon(dc, brush, rs, icon, 22.0, iy + 14.0, 14.0, col, 1.35);
+                    draw_icon(dc, brush, rs, icon, vx + 22.0, iy + 14.0, 14.0, col, 1.35);
                     self.draw_ui_text(
                         dc,
                         brush,
                         ui_small,
                         label,
-                        35.0,
+                        vx + 35.0,
                         iy,
-                        fw - 36.0,
+                        vx + fw - 36.0,
                         iy + 28.0,
                         if active { theme.accent } else { theme.text },
                         DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -156,9 +288,9 @@ impl ScreenPainter {
                             brush,
                             ui_small,
                             &format!("{count}"),
-                            fw - 36.0,
+                            vx + fw - 36.0,
                             iy,
-                            fw - 14.0,
+                            vx + fw - 14.0,
                             iy + 28.0,
                             theme.text_muted,
                             DWRITE_TEXT_ALIGNMENT_TRAILING,
@@ -169,14 +301,14 @@ impl ScreenPainter {
 
                 // FOLDERS Header + New Folder "+" button
                 iy += 10.0;
-                self.draw_ui_text(dc, brush, ui_micro, "FOLDERS", 14.0, iy, fw - 38.0, iy + 20.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
-                draw_icon(dc, brush, rs, IconKind::FolderPlus, fw - 22.0, iy + 10.0, 14.0, theme.accent, 1.35);
+                self.draw_ui_text(dc, brush, ui_micro, "FOLDERS", vx + 14.0, iy, vx + fw - 38.0, iy + 20.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
+                draw_icon(dc, brush, rs, IconKind::FolderPlus, vx + fw - 22.0, iy + 10.0, 14.0, theme.accent, 1.35);
                 iy += 24.0;
 
                 let trash_footer_h = 42.0;
                 let scroll_bottom = bottom - trash_footer_h;
                 dc.PushAxisAlignedClip(
-                    &D2D_RECT_F { left: 0.0, top: iy, right: fw - 1.0, bottom: scroll_bottom },
+                    &D2D_RECT_F { left: vx, top: iy, right: vx + fw - 1.0, bottom: scroll_bottom },
                     D2D1_ANTIALIAS_MODE_ALIASED,
                 );
                 let mut fy = iy - ui.vault.folders_scroll;
@@ -186,20 +318,20 @@ impl ScreenPainter {
                             && ui.vault.active_folder.as_deref() == Some(f.rel_path.as_str());
                         let hovered = ui.vault.hover_folder == Some(idx);
                         if active {
-                            self.fill_rounded(dc, brush, 8.0, fy, fw - 16.0, 27.0, 7.0, theme.accent_soft);
+                            self.fill_rounded(dc, brush, vx + 8.0, fy, fw - 16.0, 27.0, 7.0, theme.accent_soft);
                         } else if hovered {
-                            self.fill_rounded(dc, brush, 8.0, fy, fw - 16.0, 27.0, 7.0, theme.surface_hover);
+                            self.fill_rounded(dc, brush, vx + 8.0, fy, fw - 16.0, 27.0, 7.0, theme.surface_hover);
                         }
                         let indent = (f.depth.min(3) as f32) * 12.0;
                         let ico_col = if active { theme.accent } else { theme.text_secondary };
-                        draw_icon(dc, brush, rs, IconKind::Folder, 22.0 + indent, fy + 13.5, 13.5, ico_col, 1.3);
-                        let name_r = if hovered { fw - 48.0 } else { fw - 34.0 };
+                        draw_icon(dc, brush, rs, IconKind::Folder, vx + 22.0 + indent, fy + 13.5, 13.5, ico_col, 1.3);
+                        let name_r = if hovered { vx + fw - 48.0 } else { vx + fw - 34.0 };
                         self.draw_ui_text(
                             dc,
                             brush,
                             ui_small,
                             &f.name,
-                            35.0 + indent,
+                            vx + 35.0 + indent,
                             fy,
                             name_r,
                             fy + 27.0,
@@ -207,10 +339,10 @@ impl ScreenPainter {
                             DWRITE_TEXT_ALIGNMENT_LEADING,
                         );
                         if hovered {
-                            draw_icon(dc, brush, rs, IconKind::Edit, fw - 36.0, fy + 13.5, 11.0, theme.text_muted, 1.25);
-                            draw_icon(dc, brush, rs, IconKind::Trash, fw - 18.0, fy + 13.5, 11.0, theme.text_muted, 1.25);
+                            draw_icon(dc, brush, rs, IconKind::Edit, vx + fw - 36.0, fy + 13.5, 11.0, theme.text_muted, 1.25);
+                            draw_icon(dc, brush, rs, IconKind::Trash, vx + fw - 18.0, fy + 13.5, 11.0, theme.text_muted, 1.25);
                         } else if f.note_count > 0 {
-                            self.draw_ui_text(dc, brush, ui_small, &format!("{}", f.note_count), fw - 34.0, fy, fw - 14.0, fy + 27.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
+                            self.draw_ui_text(dc, brush, ui_small, &format!("{}", f.note_count), vx + fw - 34.0, fy, vx + fw - 14.0, fy + 27.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
                         }
                     }
                     fy += 29.0;
@@ -220,18 +352,18 @@ impl ScreenPainter {
                 if !ui.vault.tags.is_empty() {
                     fy += 10.0;
                     if fy + 20.0 >= iy && fy <= scroll_bottom {
-                        self.draw_ui_text(dc, brush, ui_micro, "TAGS", 14.0, fy, fw - 14.0, fy + 18.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
+                        self.draw_ui_text(dc, brush, ui_micro, "TAGS", vx + 14.0, fy, vx + fw - 14.0, fy + 18.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
                     }
                     fy += 22.0;
                     for (t, cnt) in ui.vault.tags.iter().take(12) {
                         if fy + 25.0 >= iy && fy <= scroll_bottom {
                             let active = ui.vault.tag_filter.as_deref() == Some(t.as_str());
                             if active {
-                                self.fill_rounded(dc, brush, 8.0, fy, fw - 16.0, 24.0, 6.0, theme.accent_soft);
+                                self.fill_rounded(dc, brush, vx + 8.0, fy, fw - 16.0, 24.0, 6.0, theme.accent_soft);
                             }
-                            draw_icon(dc, brush, rs, IconKind::Tag, 22.0, fy + 12.0, 12.0, if active { theme.accent } else { theme.text_muted }, 1.25);
-                            self.draw_ui_text(dc, brush, ui_small, &format!("#{t}"), 34.0, fy, fw - 34.0, fy + 24.0, if active { theme.accent } else { theme.text_secondary }, DWRITE_TEXT_ALIGNMENT_LEADING);
-                            self.draw_ui_text(dc, brush, ui_small, &format!("{cnt}"), fw - 34.0, fy, fw - 14.0, fy + 24.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
+                            draw_icon(dc, brush, rs, IconKind::Tag, vx + 22.0, fy + 12.0, 12.0, if active { theme.accent } else { theme.text_muted }, 1.25);
+                            self.draw_ui_text(dc, brush, ui_small, &format!("#{t}"), vx + 34.0, fy, vx + fw - 34.0, fy + 24.0, if active { theme.accent } else { theme.text_secondary }, DWRITE_TEXT_ALIGNMENT_LEADING);
+                            self.draw_ui_text(dc, brush, ui_small, &format!("{cnt}"), vx + fw - 34.0, fy, vx + fw - 14.0, fy + 24.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
                         }
                         fy += 25.0;
                     }
@@ -240,15 +372,15 @@ impl ScreenPainter {
 
                 // Bottom-pinned Recently Deleted (Trash)
                 let ty = bottom - 38.0;
-                self.fill_rect(dc, brush, 10.0, ty - 4.0, fw - 20.0, 1.0, theme.border_subtle);
+                self.fill_rect(dc, brush, vx + 10.0, ty - 4.0, fw - 20.0, 1.0, theme.border_subtle);
                 let t_active = ui.vault.view == VaultView::Trash;
                 if t_active {
-                    self.fill_rounded(dc, brush, 8.0, ty, fw - 16.0, 28.0, 7.0, theme.accent_soft);
+                    self.fill_rounded(dc, brush, vx + 8.0, ty, fw - 16.0, 28.0, 7.0, theme.accent_soft);
                 }
-                draw_icon(dc, brush, rs, IconKind::Trash, 22.0, ty + 14.0, 13.5, if t_active { theme.accent } else { theme.text_muted }, 1.3);
-                self.draw_ui_text(dc, brush, ui_small, "Trash", 35.0, ty, fw - 54.0, ty + 28.0, if t_active { theme.accent } else { theme.text_secondary }, DWRITE_TEXT_ALIGNMENT_LEADING);
+                draw_icon(dc, brush, rs, IconKind::Trash, vx + 22.0, ty + 14.0, 13.5, if t_active { theme.accent } else { theme.text_muted }, 1.3);
+                self.draw_ui_text(dc, brush, ui_small, "Trash", vx + 35.0, ty, vx + fw - 54.0, ty + 28.0, if t_active { theme.accent } else { theme.text_secondary }, DWRITE_TEXT_ALIGNMENT_LEADING);
                 if t_active && !ui.vault.notes.is_empty() {
-                    self.draw_ui_text(dc, brush, ui_small, "Empty", fw - 54.0, ty, fw - 12.0, ty + 28.0, theme.danger, DWRITE_TEXT_ALIGNMENT_TRAILING);
+                    self.draw_ui_text(dc, brush, ui_small, "Empty", vx + fw - 54.0, ty, vx + fw - 12.0, ty + 28.0, theme.danger, DWRITE_TEXT_ALIGNMENT_TRAILING);
                 }
             }
         }
@@ -257,7 +389,7 @@ impl ScreenPainter {
         if metrics.list_w <= 20.0 {
             return;
         }
-        let lx = metrics.folders_w;
+        let lx = vx + metrics.folders_w;
         let lw = metrics.list_w;
         self.fill_rect(dc, brush, lx, top, lw, h, theme.drawer_bg);
         self.fill_rect(dc, brush, lx + lw - 1.0, top, 1.0, h, theme.border_subtle);
@@ -610,12 +742,16 @@ impl ScreenPainter {
         y: f32,
         width: f32,
         _height: f32,
+        tab_count: usize,
         ui: &UiSnapshot,
     ) -> Option<HitRegion> {
         let m = self.last_metrics;
         if y < m.editor_top {
-            if x >= 4.0 && x <= 38.0 {
+            if x >= 4.0 && x < 36.0 {
                 return Some(HitRegion::VaultToggleBtn);
+            }
+            if x >= 36.0 && x <= 68.0 {
+                return Some(HitRegion::VertTabsToggleBtn);
             }
             if m.cmd_pill[2] > 0.0
                 && x >= m.cmd_pill[0]
@@ -643,16 +779,44 @@ impl ScreenPainter {
             }
             return None;
         }
-        if !ui.vault.open || y >= m.editor_bottom {
+        if y >= m.editor_bottom {
             return None;
         }
 
+        // Pane 0: Edge-style Vertical Tabs Rail (works whether Folders drawer is open or collapsed)
+        if m.vtabs_w > 20.0 && x < m.vtabs_w {
+            let vw = m.vtabs_w;
+            if x >= vw - 34.0 && y >= m.editor_top + 6.0 && y <= m.editor_top + 36.0 {
+                return Some(HitRegion::NewTab);
+            }
+            let list_top = m.editor_top + 40.0;
+            if y >= list_top {
+                let ry_off = y - list_top + ui.vtabs_scroll;
+                let idx = (ry_off / 34.0).floor() as isize;
+                if idx >= 0 && (idx as usize) < tab_count && (ry_off % 34.0) <= 32.0 {
+                    let ti = idx as usize;
+                    if x >= vw - 30.0 {
+                        return Some(HitRegion::TabClose(ti));
+                    }
+                    return Some(HitRegion::Tab(ti));
+                }
+            }
+            return Some(HitRegion::OverlayBody);
+        }
+
+        if !ui.vault.open {
+            return None;
+        }
+
+        let vx = m.vtabs_w;
+
         // Pane 1: Folders Sidebar
-        if m.folders_w > 20.0 && x < m.folders_w {
+        if m.folders_w > 20.0 && x >= vx && x < vx + m.folders_w {
+            let lx_rel = x - vx;
             let fw = m.folders_w;
             let ty = m.editor_bottom - 38.0;
             if y >= ty && y <= ty + 28.0 {
-                if ui.vault.view == VaultView::Trash && !ui.vault.notes.is_empty() && x >= fw - 54.0 {
+                if ui.vault.view == VaultView::Trash && !ui.vault.notes.is_empty() && lx_rel >= fw - 54.0 {
                     return Some(HitRegion::VaultEmptyTrash);
                 }
                 return Some(HitRegion::VaultNavView(VaultView::Trash));
@@ -666,7 +830,7 @@ impl ScreenPainter {
                 iy += 31.0;
             }
             iy += 10.0;
-            if y >= iy && y <= iy + 22.0 && x >= fw - 38.0 {
+            if y >= iy && y <= iy + 22.0 && lx_rel >= fw - 38.0 {
                 return Some(HitRegion::VaultFolderNew);
             }
             iy += 24.0;
@@ -675,10 +839,10 @@ impl ScreenPainter {
                 let idx = (fy_off / 29.0).floor() as isize;
                 if idx >= 0 && (idx as usize) < ui.vault.folders.len() {
                     let i = idx as usize;
-                    if x >= fw - 44.0 && x < fw - 26.0 {
+                    if lx_rel >= fw - 44.0 && lx_rel < fw - 26.0 {
                         return Some(HitRegion::VaultFolderRename(i));
                     }
-                    if x >= fw - 26.0 {
+                    if lx_rel >= fw - 26.0 {
                         return Some(HitRegion::VaultFolderDelete(i));
                     }
                     return Some(HitRegion::VaultFolderRow(i));
@@ -696,8 +860,9 @@ impl ScreenPainter {
         }
 
         // Pane 2: Note List
-        if m.list_w > 20.0 && x >= m.folders_w && x < m.folders_w + m.list_w {
-            let lx = m.folders_w;
+        let list_x0 = vx + m.folders_w;
+        if m.list_w > 20.0 && x >= list_x0 && x < list_x0 + m.list_w {
+            let lx = list_x0;
             let lw = m.list_w;
             let nbx = lx + lw - 40.0;
             let nby = m.editor_top + 14.0;

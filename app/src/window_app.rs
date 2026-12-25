@@ -51,9 +51,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
     HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW,
     IDC_HAND, IDC_IBEAM, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDNO, IDYES,
-    IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MB_ICONQUESTION,
-    MB_YESNOCANCEL, MSG, NCCALCSIZE_PARAMS, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SM_CXPADDEDBORDER,
-    SM_CXSIZEFRAME, SM_CYSIZEFRAME, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WINDOWPLACEMENT,
+    IMAGE_ICON, LR_SHARED, MB_ICONQUESTION,
+    MB_YESNOCANCEL, MSG, NCCALCSIZE_PARAMS, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SM_CXICON,
+    SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYSIZEFRAME, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+    WINDOWPLACEMENT,
     WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_HOTKEY,
     WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
@@ -141,14 +142,15 @@ pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
 
     let hinst: HMODULE = unsafe { GetModuleHandleW(None) }.map_err(|e| format!("{e}"))?;
     let class_name = w!("SlateWindowClass");
+    let big_sz = unsafe { GetSystemMetrics(SM_CXICON) }.max(32);
     let icon_big = unsafe {
         LoadImageW(
             Some(hinst.into()),
             PCWSTR(1usize as *const u16),
             IMAGE_ICON,
-            0,
-            0,
-            LR_DEFAULTSIZE | LR_SHARED,
+            big_sz,
+            big_sz,
+            LR_SHARED,
         )
         .ok()
         .map(|h| HICON(h.0))
@@ -231,6 +233,8 @@ pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
         page_style: settings.page_style.clone(),
         font_size: settings.font_size,
         active_tab: 0,
+        vertical_tabs: settings.vertical_tabs,
+        vtabs_scroll: 0.0,
         split_mode: SplitMode::None,
         split_tab: None,
         split_ratio: 0.5,
@@ -717,7 +721,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let idx = st.editing_tab_idx();
                 st.tabs[idx].scroll_x = (st.tabs[idx].scroll_x + lines_delta * 24.0).max(0.0);
                 st.request_redraw();
-            } else if st.ui.vault.open && xd < m.folders_w {
+            } else if st.ui.vertical_tabs && xd < m.vtabs_w {
+                let max_vt = (st.tabs.len() as f32 * 34.0 - 200.0).max(0.0);
+                st.ui.vtabs_scroll = (st.ui.vtabs_scroll + lines_delta * 34.0).clamp(0.0, max_vt);
+                st.request_redraw();
+            } else if st.ui.vault.open && xd < m.vtabs_w + m.folders_w {
                 let max_f = ((st.ui.vault.folders.len() + st.ui.vault.tags.len()) as f32 * 28.0 - 200.0).max(0.0);
                 st.ui.vault.folders_scroll = (st.ui.vault.folders_scroll + lines_delta * 28.0).clamp(0.0, max_f);
                 st.request_redraw();
@@ -770,6 +778,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_CLOSE => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_CARET);
+                let _ = KillTimer(Some(hwnd), TIMER_ANIM);
+                let _ = KillTimer(Some(hwnd), TIMER_WATCH);
+                let _ = KillTimer(Some(hwnd), TIMER_WAL);
+                let _ = ReleaseCapture();
+            }
             st.persist_all_before_exit();
             unsafe { let _ = DestroyWindow(hwnd); }
             LRESULT(0)
@@ -836,6 +851,17 @@ impl WindowState {
     }
 
     fn ensure_tab_visible_in_strip(&mut self, idx: usize) {
+        if self.ui.vertical_tabs {
+            let view_h = (self.ui.height - 84.0).max(100.0);
+            let row_top = idx as f32 * 34.0;
+            let row_bot = row_top + 32.0;
+            if row_top < self.ui.vtabs_scroll {
+                self.ui.vtabs_scroll = row_top;
+            } else if row_bot > self.ui.vtabs_scroll + view_h {
+                self.ui.vtabs_scroll = (row_bot - view_h).max(0.0);
+            }
+            return;
+        }
         if idx < self.ui.tab_scroll_idx {
             self.ui.tab_scroll_idx = idx;
             return;
@@ -881,23 +907,28 @@ impl WindowState {
 
     fn step_animation(&mut self) {
         let mut keep_going = false;
+        let mut changed = false;
         let is_rich = self.is_rich_active();
         let tab = self.active_tab_mut();
         if is_rich {
             let diff = tab.target_scroll_px - tab.scroll_px;
-            if diff.abs() > 0.25 {
-                tab.scroll_px += diff * 0.34;
+            if diff.abs() > 0.3 {
+                tab.scroll_px += diff * 0.42;
                 keep_going = true;
+                changed = true;
             } else if diff != 0.0 {
                 tab.scroll_px = tab.target_scroll_px;
+                changed = true;
             }
         } else {
             let diff = tab.target_scroll_line - tab.scroll_line;
-            if diff.abs() > 0.004 {
-                tab.scroll_line += diff * 0.32;
+            if diff.abs() > 0.005 {
+                tab.scroll_line += diff * 0.38;
                 keep_going = true;
+                changed = true;
             } else if diff != 0.0 {
                 tab.scroll_line = tab.target_scroll_line;
+                changed = true;
             }
         }
 
@@ -909,9 +940,11 @@ impl WindowState {
                 let a = 1.0 - (secs - 0.95) / 0.40;
                 if let Some((_, ref mut alpha)) = self.ui.toast { *alpha = a.clamp(0.0, 1.0); }
                 keep_going = true;
+                changed = true;
             } else {
                 self.ui.toast = None;
                 self.toast_started = None;
+                changed = true;
             }
         }
 
@@ -919,21 +952,22 @@ impl WindowState {
             self.anim_running = false;
             unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_ANIM); }
         }
-        self.request_redraw();
+        if changed {
+            self.request_redraw();
+        }
     }
 
     fn scroll_by(&mut self, rows_delta: f64) {
         if self.is_rich_active() {
             let m = self.painter.last_metrics;
-            let tab_snap = self.active_tab().clone();
-            let vr = self.vault.vault_root.clone();
+            let idx = self.editing_tab_idx();
             let total_h = self
                 .painter
-                .ensure_rich_doc_layout(&tab_snap, m.primary.text_area_w, &vr)
+                .ensure_rich_doc_layout(&self.tabs[idx], m.primary.text_area_w, &self.vault.vault_root)
                 .map(|d| d.total_h)
                 .unwrap_or(m.primary.h);
             let max_px = (total_h - m.primary.h).max(0.0) as f64;
-            let tab = self.active_tab_mut();
+            let tab = &mut self.tabs[idx];
             tab.target_scroll_px = (tab.target_scroll_px + rows_delta * 24.0).clamp(0.0, max_px);
         } else {
             let tab = self.active_tab_mut();
@@ -946,10 +980,9 @@ impl WindowState {
     fn ensure_caret_visible(&mut self) {
         let m = self.painter.last_metrics;
         if self.is_rich_active() {
-            let tab_snap = self.active_tab().clone();
-            let ui_snap = self.ui.clone();
-            let vr = self.vault.vault_root.clone();
-            let (_, caret_y, caret_h) = self.painter.caret_pos_in_rich_doc(&tab_snap, tab_snap.cursor, &ui_snap, &vr);
+            let idx = self.editing_tab_idx();
+            let cursor = self.tabs[idx].cursor;
+            let (_, caret_y, caret_h) = self.painter.caret_pos_in_rich_doc(&self.tabs[idx], cursor, &self.ui, &self.vault.vault_root);
             let total_h = self.painter.rich_doc.as_ref().map(|d| d.total_h).unwrap_or(m.primary.h);
             let pane_h = m.primary.h.max(60.0);
             let max_px = (total_h - pane_h).max(0.0);
@@ -1082,20 +1115,17 @@ impl WindowState {
         }
         if self.dragging_sel {
             let pane = self.ui.focused_pane;
-            let pos = if pane == 0 && self.is_rich_active() {
-                let tab = self.active_tab().clone();
-                let ui = self.ui.clone();
-                let vr = self.vault.vault_root.clone();
-                match self.painter.hit_test_rich_doc(x, y, &tab, &ui, &vr) {
+            let rich = pane == 0 && self.is_rich_active();
+            let idx = self.editing_tab_idx();
+            let pos = if rich {
+                match self.painter.hit_test_rich_doc(x, y, &self.tabs[idx], &self.ui, &self.vault.vault_root) {
                     Some(RichHitResult::TextByte { byte_pos }) => byte_pos,
-                    _ => self.active_tab().cursor,
+                    _ => self.tabs[idx].cursor,
                 }
             } else {
-                let tab = self.active_tab().clone();
-                let ui = self.ui.clone();
-                self.painter.hit_test_source_dip(x, y, pane, &tab, &ui)
+                self.painter.hit_test_source_dip(x, y, pane, &self.tabs[idx], &self.ui)
             };
-            let t = self.active_tab_mut();
+            let t = &mut self.tabs[idx];
             t.cursor = pos;
             t.preferred_x = None;
             self.reset_caret_blink();
@@ -1124,6 +1154,7 @@ impl WindowState {
             HitRegion::TabClose(i) => { self.ui.hover_tab = Some(i); self.ui.hover_tab_close = Some(i); IDC_ARROW }
             HitRegion::NewTab => { self.ui.hover_new_tab = true; IDC_ARROW }
             HitRegion::VaultToggleBtn => { self.ui.hover_tab_nav = Some(-2); IDC_ARROW }
+            HitRegion::VertTabsToggleBtn => { self.ui.hover_tab_nav = Some(-3); IDC_ARROW }
             HitRegion::TabScrollLeft => { self.ui.hover_tab_nav = Some(-1); IDC_ARROW }
             HitRegion::Caption(b) => { self.ui.hover_caption = Some(b); IDC_ARROW }
             HitRegion::Scrollbar => { self.ui.hover_scroll = true; IDC_ARROW }
@@ -1134,10 +1165,8 @@ impl WindowState {
             HitRegion::VaultNavView(v) => { self.ui.vault.hover_nav = Some(v); IDC_ARROW }
             HitRegion::VaultSearchBox | HitRegion::VaultTaskInput => IDC_IBEAM,
             HitRegion::EditorPane(0) if self.is_rich_active() => {
-                let tab_c = self.active_tab().clone();
-                let ui_c = self.ui.clone();
-                let vr = self.vault.vault_root.clone();
-                match self.painter.rich_hover_cursor(x, y, &tab_c, &ui_c, &vr) {
+                let idx = self.editing_tab_idx();
+                match self.painter.rich_hover_cursor(x, y, &self.tabs[idx], &self.ui, &self.vault.vault_root) {
                     2 => IDC_HAND,
                     3 => IDC_SIZENWSE,
                     4 => IDC_SIZENESW,
@@ -1267,6 +1296,7 @@ impl WindowState {
             HitRegion::TabClose(i) => self.close_tab(i),
             HitRegion::NewTab => self.new_tab(false),
             HitRegion::VaultToggleBtn => self.toggle_vault(),
+            HitRegion::VertTabsToggleBtn => self.toggle_vertical_tabs(),
             HitRegion::Status(StatusAction::LineCol) => self.open_overlay(OverlayKind::GoToLine),
             HitRegion::Status(StatusAction::Eol) => self.toggle_line_ending(),
             HitRegion::Status(StatusAction::Zoom) => self.set_font_size(16.0),
@@ -1555,6 +1585,7 @@ impl WindowState {
                 0x4C /* L */ => { self.run_command("line_nums"); return true; }
                 0x4D /* M */ => { self.run_command("clean_md"); return true; }
                 0x4E /* N */ => { self.run_command("vault_new"); return true; }
+                0x56 /* V */ => { self.toggle_vertical_tabs(); return true; }
                 0x20 /* SPACE */ => { self.open_quick_capture_from_hotkey(); return true; }
                 _ => {}
             }
@@ -2751,6 +2782,12 @@ impl WindowState {
             }
         }
         SafetyLog::clear(&self.paths.recovery_path_for_id(&self.tabs[idx].doc_id));
+        self.ui.hover_tab = None;
+        self.ui.hover_tab_close = None;
+        self.ui.hover_new_tab = false;
+        self.ui.selected_media_line = None;
+        self.ui.popover = PopoverKind::None;
+        let prev_active = self.ui.active_tab;
         self.tabs.remove(idx);
         if self.tabs.is_empty() {
             let id = AppPaths::new_untitled_id(self.untitled_seq);
@@ -2758,13 +2795,31 @@ impl WindowState {
             self.tabs.push(TabDoc::new_empty(id, "Untitled".to_owned()));
             self.ui.active_tab = 0;
             self.ui.split_mode = SplitMode::None;
+            self.ui.split_tab = None;
+            self.ui.tab_scroll_idx = 0;
+            self.ui.vtabs_scroll = 0.0;
         } else {
-            if self.ui.active_tab >= self.tabs.len() { self.ui.active_tab = self.tabs.len() - 1; }
+            if idx < prev_active {
+                self.ui.active_tab = prev_active - 1;
+            } else if prev_active >= self.tabs.len() {
+                self.ui.active_tab = self.tabs.len() - 1;
+            }
             if let Some(st) = self.ui.split_tab {
-                if st >= self.tabs.len() { self.ui.split_tab = Some(self.ui.active_tab); }
+                self.ui.split_tab = if st == idx {
+                    Some(self.ui.active_tab)
+                } else if st > idx {
+                    Some(st - 1)
+                } else {
+                    Some(st)
+                };
+            }
+            if idx < self.ui.tab_scroll_idx {
+                self.ui.tab_scroll_idx = self.ui.tab_scroll_idx.saturating_sub(1);
             }
         }
         if self.ui.tab_scroll_idx >= self.tabs.len() { self.ui.tab_scroll_idx = self.tabs.len().saturating_sub(1); }
+        let max_vt = (self.tabs.len() as f32 * 34.0 - 200.0).max(0.0);
+        self.ui.vtabs_scroll = self.ui.vtabs_scroll.clamp(0.0, max_vt);
         self.ui.focused_pane = 0;
         self.painter.invalidate_cache();
         self.refresh_active_note_meta();
@@ -3421,6 +3476,7 @@ impl WindowState {
             "zoom_reset" => self.set_font_size(16.0),
             "shortcuts" => self.open_overlay(OverlayKind::Shortcuts),
             "vault_toggle" => self.toggle_vault(),
+            "vertical_tabs" => self.toggle_vertical_tabs(),
             "vault_new" => self.create_new_vault_note(),
             "quick_capture" => self.open_quick_capture_from_hotkey(),
             "vault_tasks" => { self.ui.vault.open = true; self.ui.vault.view = VaultView::Tasks; let _ = self.refresh_vault(true); self.request_redraw(); }
@@ -3634,6 +3690,7 @@ impl WindowState {
             }
         }
         self.settings.vault_open = self.ui.vault.open;
+        self.settings.vertical_tabs = self.ui.vertical_tabs;
         self.settings.save(&self.paths.settings_file);
     }
 
@@ -3792,6 +3849,14 @@ impl WindowState {
         if self.ui.vault.open { let _ = self.refresh_vault(true); } else { self.ui.vault.search_focused = false; }
         self.painter.invalidate_cache();
         self.request_redraw();
+    }
+
+    fn toggle_vertical_tabs(&mut self) {
+        self.ui.vertical_tabs = !self.ui.vertical_tabs;
+        self.settings.vertical_tabs = self.ui.vertical_tabs;
+        self.painter.invalidate_cache();
+        self.request_redraw();
+        self.show_toast(if self.ui.vertical_tabs { "Vertical tabs" } else { "Horizontal tabs" });
     }
 
     fn refresh_vault(&mut self, create_if_missing: bool) -> Result<(), String> {
