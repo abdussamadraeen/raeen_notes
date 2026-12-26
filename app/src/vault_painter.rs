@@ -606,8 +606,7 @@ impl ScreenPainter {
             let card_h = 68.0;
             let gap = 6.0;
 
-            let notes_snapshot = ui.vault.notes.clone();
-            for (idx, note) in notes_snapshot.iter().enumerate() {
+            for (idx, note) in ui.vault.notes.iter().enumerate() {
                 if ui.vault.view != VaultView::Trash {
                     if note.pinned && !printed_pinned {
                         printed_pinned = true;

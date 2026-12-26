@@ -126,6 +126,7 @@ struct WindowState {
     last_click_pos: (f32, f32),
     toast_started: Option<Instant>,
     anim_running: bool,
+    anim_last_at: Option<Instant>,
     wal_timer_armed: bool,
     ipc_rx: mpsc::Receiver<IpcRequest>,
     index_rx: mpsc::Receiver<IndexDoneMsg>,
@@ -303,6 +304,7 @@ pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
         last_click_pos: (0.0, 0.0),
         toast_started: None,
         anim_running: false,
+        anim_last_at: None,
         wal_timer_armed: false,
         ipc_rx,
         index_rx,
@@ -801,14 +803,24 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 st.request_redraw();
             } else if st.active_tab().pdf.is_some() {
                 let idx = st.editing_tab_idx();
-                let cur = st.tabs[idx].scroll_px + (lines_delta as f64) * 34.0;
-                st.tabs[idx].scroll_px = cur.max(0.0);
-                st.tabs[idx].target_scroll_px = st.tabs[idx].scroll_px;
-                let cur_scroll = st.tabs[idx].scroll_px as f32;
+                let cur_scroll = st.tabs[idx].target_scroll_px;
+                let max_h = {
+                    let pdf_pane = m.pdf_pane(st.ui.width);
+                    st.tabs[idx]
+                        .pdf
+                        .as_ref()
+                        .map(|pdf| {
+                            let (_, total_pdf_h) = crate::pdf_painter::pdf_page_placements(pdf, &pdf_pane);
+                            (total_pdf_h - (pdf_pane.h - crate::pdf_painter::PDF_TOOLBAR_H).max(1.0)).max(0.0) as f64
+                        })
+                        .unwrap_or(100_000.0)
+                };
+                let new_tgt = (cur_scroll + (lines_delta as f64) * 38.0).clamp(0.0, max_h);
+                st.tabs[idx].target_scroll_px = new_tgt;
                 if let Some(ref mut pdf) = st.tabs[idx].pdf {
                     let pdf_pane = m.pdf_pane(st.ui.width);
                     let (pls, _) = crate::pdf_painter::pdf_page_placements(pdf, &pdf_pane);
-                    let mid = cur_scroll + pdf_pane.h * 0.35;
+                    let mid = new_tgt as f32 + pdf_pane.h * 0.35;
                     for pl in pls {
                         if pl.y_doc <= mid && pl.y_doc + pl.h >= mid {
                             pdf.current_page = pl.page_idx;
@@ -816,6 +828,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         }
                     }
                 }
+                st.ensure_anim_timer();
                 st.request_redraw();
             } else {
                 st.scroll_by(lines_delta as f64);
@@ -955,7 +968,8 @@ impl WindowState {
     fn ensure_anim_timer(&mut self) {
         if !self.anim_running {
             self.anim_running = true;
-            unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 16, None); }
+            self.anim_last_at = Some(Instant::now());
+            unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 8, None); }
         }
     }
 
@@ -969,14 +983,23 @@ impl WindowState {
     }
 
     fn step_animation(&mut self) {
+        let now = Instant::now();
+        let dt = self
+            .anim_last_at
+            .map(|p| now.duration_since(p).as_secs_f32())
+            .unwrap_or(0.012)
+            .clamp(0.001, 0.05);
+        self.anim_last_at = Some(now);
+        let alpha = (1.0 - (-22.0 * dt).exp()).clamp(0.06, 1.0) as f64;
+
         let mut keep_going = false;
         let mut changed = false;
-        let is_rich = self.is_rich_active();
+        let smooth_px = self.is_rich_active() || self.active_tab().pdf.is_some();
         let tab = self.active_tab_mut();
-        if is_rich {
+        if smooth_px {
             let diff = tab.target_scroll_px - tab.scroll_px;
-            if diff.abs() > 0.3 {
-                tab.scroll_px += diff * 0.42;
+            if diff.abs() > 0.25 {
+                tab.scroll_px += diff * alpha;
                 keep_going = true;
                 changed = true;
             } else if diff != 0.0 {
@@ -986,7 +1009,7 @@ impl WindowState {
         } else {
             let diff = tab.target_scroll_line - tab.scroll_line;
             if diff.abs() > 0.005 {
-                tab.scroll_line += diff * 0.38;
+                tab.scroll_line += diff * alpha;
                 keep_going = true;
                 changed = true;
             } else if diff != 0.0 {
@@ -1013,6 +1036,7 @@ impl WindowState {
 
         if !keep_going {
             self.anim_running = false;
+            self.anim_last_at = None;
             unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_ANIM); }
         }
         if changed {
@@ -1084,11 +1108,10 @@ impl WindowState {
             }
         }
         if !self.ui.word_wrap {
-            let tab_copy = self.active_tab().clone();
-            let ui_copy = self.ui.clone();
-            let cx = self.painter.caret_visual_x(&tab_copy, cursor, &ui_copy, &self.vault.vault_root);
+            let idx = self.editing_tab_idx();
+            let cx = self.painter.caret_visual_x(&self.tabs[idx], cursor, &self.ui, &self.vault.vault_root);
             let avail = (self.painter.last_metrics.primary.text_area_w - 28.0).max(80.0);
-            let tab = self.active_tab_mut();
+            let tab = &mut self.tabs[idx];
             if cx < tab.scroll_x {
                 tab.scroll_x = (cx - 24.0).max(0.0);
             } else if cx > tab.scroll_x + avail {
@@ -1520,10 +1543,8 @@ impl WindowState {
                 let clicks = self.click_count;
 
                 if pane == 0 && self.is_rich_active() {
-                    let tab_copy = self.active_tab().clone();
-                    let ui_copy = self.ui.clone();
-                    let vr = self.vault.vault_root.clone();
-                    if let Some(rhit) = self.painter.hit_test_rich_doc(x, y, &tab_copy, &ui_copy, &vr) {
+                    let idx = self.editing_tab_idx();
+                    if let Some(rhit) = self.painter.hit_test_rich_doc(x, y, &self.tabs[idx], &self.ui, &self.vault.vault_root) {
                         match rhit {
                             RichHitResult::ImageHandle { line_idx, handle } => {
                                 self.ui.selected_media_line = Some(line_idx);
@@ -1606,9 +1627,12 @@ impl WindowState {
                 }
                 self.ui.selected_media_line = None;
 
-                let tab_copy = self.active_tab().clone();
-                let ui_copy = self.ui.clone();
-                let pos = self.painter.hit_test_source_dip(x, y, pane, &tab_copy, &ui_copy);
+                let idx = if pane == 0 {
+                    self.editing_tab_idx()
+                } else {
+                    self.ui.split_tab.unwrap_or(self.ui.active_tab).min(self.tabs.len().saturating_sub(1))
+                };
+                let pos = self.painter.hit_test_source_dip(x, y, pane, &self.tabs[idx], &self.ui);
                 if clicks == 1 && !alt && !shift && !ctrl_down() {
                     if self.handle_markdown_checkbox_click(pos) { return; }
                 }
@@ -2587,10 +2611,10 @@ impl WindowState {
     fn move_horizontal(&mut self, right: bool, word: bool, shift: bool) {
         self.clear_pending_styles();
         if !word && self.is_rich_active() && self.active_tab().extra_carets.is_empty() {
-            let tab_copy = self.active_tab().clone();
-            if !shift && tab_copy.cursor != tab_copy.anchor {
-                let t = if right { tab_copy.cursor.max(tab_copy.anchor) } else { tab_copy.cursor.min(tab_copy.anchor) };
-                let tab = self.active_tab_mut();
+            let idx = self.editing_tab_idx();
+            if !shift && self.tabs[idx].cursor != self.tabs[idx].anchor {
+                let t = if right { self.tabs[idx].cursor.max(self.tabs[idx].anchor) } else { self.tabs[idx].cursor.min(self.tabs[idx].anchor) };
+                let tab = &mut self.tabs[idx];
                 tab.cursor = t;
                 tab.anchor = t;
                 tab.preferred_x = None;
@@ -2600,14 +2624,14 @@ impl WindowState {
                 self.request_redraw();
                 return;
             }
-            let vr = self.vault.vault_root.clone();
+            let cur = self.tabs[idx].cursor;
             let np = self.painter.step_caret_horizontal_rich(
-                &tab_copy,
-                tab_copy.cursor,
+                &self.tabs[idx],
+                cur,
                 if right { 1 } else { -1 },
-                &vr,
+                &self.vault.vault_root,
             );
-            let tab = self.active_tab_mut();
+            let tab = &mut self.tabs[idx];
             tab.cursor = np;
             if !shift { tab.anchor = np; }
             tab.preferred_x = None;
@@ -2652,19 +2676,19 @@ impl WindowState {
     }
 
     fn move_vertical(&mut self, delta_lines: isize, shift: bool) {
+        let idx = self.editing_tab_idx();
         if self.is_rich_active() {
-            let tab_copy = self.active_tab().clone();
-            let vr = self.vault.vault_root.clone();
-            let abs_pref = tab_copy.preferred_x.map(|px| self.painter.last_metrics.primary.text_x + px);
+            let cur = self.tabs[idx].cursor;
+            let abs_pref = self.tabs[idx].preferred_x.map(|px| self.painter.last_metrics.primary.text_x + px);
             let (new_pos, target_x) = self.painter.move_caret_vertical_rich(
-                &tab_copy,
-                tab_copy.cursor,
+                &self.tabs[idx],
+                cur,
                 delta_lines,
                 abs_pref,
-                &vr,
+                &self.vault.vault_root,
             );
             let rel_pref_x = target_x - self.painter.last_metrics.primary.text_x;
-            let tab = self.active_tab_mut();
+            let tab = &mut self.tabs[idx];
             tab.extra_carets.clear();
             tab.cursor = new_pos;
             if !shift { tab.anchor = new_pos; }
@@ -2676,15 +2700,17 @@ impl WindowState {
             return;
         }
 
-        let tab_copy = self.active_tab().clone();
-        let ui_copy = self.ui.clone();
-        let cur_x = tab_copy.preferred_x.unwrap_or_else(|| self.painter.caret_visual_x(&tab_copy, tab_copy.cursor, &ui_copy, &self.vault.vault_root));
-        let (cur_line, _) = tab_copy.engine.byte_to_line_col(tab_copy.cursor);
-        let tgt_line = tab_copy.display.step_visible_line(cur_line, delta_lines, tab_copy.engine.line_count());
-        let ls = tab_copy.engine.line_start_byte(tgt_line);
-        let le = tab_copy.engine.line_end_byte(tgt_line, false);
-        let approx_u16 = ((cur_x / (self.ui.font_size * 0.60)).round().max(0.0)) as usize;
-        let new_pos = tab_copy.engine.line_utf16_to_byte(tgt_line, approx_u16).clamp(ls, le);
+        let cur = self.tabs[idx].cursor;
+        let cur_x = self.tabs[idx].preferred_x.unwrap_or_else(|| self.painter.caret_visual_x(&self.tabs[idx], cur, &self.ui, &self.vault.vault_root));
+        let new_pos = {
+            let t = &self.tabs[idx];
+            let (cur_line, _) = t.engine.byte_to_line_col(cur);
+            let tgt_line = t.display.step_visible_line(cur_line, delta_lines, t.engine.line_count());
+            let ls = t.engine.line_start_byte(tgt_line);
+            let le = t.engine.line_end_byte(tgt_line, false);
+            let approx_u16 = ((cur_x / (self.ui.font_size * 0.60)).round().max(0.0)) as usize;
+            t.engine.line_utf16_to_byte(tgt_line, approx_u16).clamp(ls, le)
+        };
 
         let tab = self.active_tab_mut();
         tab.extra_carets.clear();
@@ -4640,19 +4666,21 @@ impl WindowState {
     fn update_ime_window(&mut self) {
         let himc = unsafe { ImmGetContext(self.hwnd) };
         if himc.0.is_null() { return; }
-        let tab = self.active_tab().clone();
-        let ui = self.ui.clone();
+        let idx = self.editing_tab_idx();
         let m = self.painter.last_metrics;
         let scale = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as f32 / 96.0;
         let (dip_x, dip_y) = if self.is_rich_active() {
-            let vr = self.vault.vault_root.clone();
-            let (cx, cy, _) = self.painter.caret_pos_in_rich_doc(&tab, tab.cursor, &ui, &vr);
-            (cx, m.primary.y + cy - tab.scroll_px as f32)
+            let cur = self.tabs[idx].cursor;
+            let scroll_px = self.tabs[idx].scroll_px as f32;
+            let (cx, cy, _) = self.painter.caret_pos_in_rich_doc(&self.tabs[idx], cur, &self.ui, &self.vault.vault_root);
+            (cx, m.primary.y + cy - scroll_px)
         } else {
-            let cx = self.painter.caret_visual_x(&tab, tab.cursor, &ui, &self.vault.vault_root);
-            let (line, _) = tab.engine.byte_to_line_col(tab.cursor);
-            let vrow = tab.display.logical_to_visual_row(line);
-            (m.primary.text_x + cx - if ui.word_wrap { 0.0 } else { tab.scroll_x }, m.primary.y + 12.0 + (vrow as f64 - tab.scroll_line) as f32 * m.line_h)
+            let cur = self.tabs[idx].cursor;
+            let cx = self.painter.caret_visual_x(&self.tabs[idx], cur, &self.ui, &self.vault.vault_root);
+            let t = &self.tabs[idx];
+            let (line, _) = t.engine.byte_to_line_col(cur);
+            let vrow = t.display.logical_to_visual_row(line);
+            (m.primary.text_x + cx - if self.ui.word_wrap { 0.0 } else { t.scroll_x }, m.primary.y + 12.0 + (vrow as f64 - t.scroll_line) as f32 * m.line_h)
         };
         let form = COMPOSITIONFORM {
             dwStyle: CFS_POINT,
@@ -5717,14 +5745,18 @@ impl WindowState {
     }
 
     fn update_inline_popup(&mut self) {
-        let tab_c = self.active_tab().clone();
-        if !tab_c.is_markdown || !tab_c.extra_carets.is_empty() || self.ui.overlay != OverlayKind::None {
+        let idx = self.editing_tab_idx();
+        if !self.tabs[idx].is_markdown || !self.tabs[idx].extra_carets.is_empty() || self.ui.overlay != OverlayKind::None {
             self.ui.popup.kind = EditorPopupKind::None;
             return;
         }
-        let (line_idx, col_b) = tab_c.engine.byte_to_line_col(tab_c.cursor);
-        let ls = tab_c.engine.line_start_byte(line_idx);
-        let lt = tab_c.engine.line_text(line_idx);
+        let (line_idx, col_b, cursor) = {
+            let t = &self.tabs[idx];
+            let (l, c) = t.engine.byte_to_line_col(t.cursor);
+            (l, c, t.cursor)
+        };
+        let ls = self.tabs[idx].engine.line_start_byte(line_idx);
+        let lt = self.tabs[idx].engine.line_text(line_idx);
         let prefix = &lt[..col_b.min(lt.len())];
 
         let mut next_kind = EditorPopupKind::None;
@@ -5756,16 +5788,17 @@ impl WindowState {
             self.ui.popup.links = self.vault.list_note_titles();
         }
 
-        let ui_c = self.ui.clone();
         let m = self.painter.last_metrics;
-        let (ax, ay) = if self.is_rich_active() {
-            let vr = self.vault.vault_root.clone();
-            let (cx, cy, ch) = self.painter.caret_pos_in_rich_doc(&tab_c, tab_c.cursor, &ui_c, &vr);
-            (cx, m.primary.y + cy - tab_c.scroll_px as f32 + ch)
+        let rich = self.is_rich_active();
+        let (ax, ay) = if rich {
+            let scroll_px = self.tabs[idx].scroll_px as f32;
+            let (cx, cy, ch) = self.painter.caret_pos_in_rich_doc(&self.tabs[idx], cursor, &self.ui, &self.vault.vault_root);
+            (cx, m.primary.y + cy - scroll_px + ch)
         } else {
-            let cx = self.painter.caret_visual_x(&tab_c, tab_c.cursor, &ui_c, &self.vault.vault_root);
-            let vrow = tab_c.display.logical_to_visual_row(line_idx);
-            (m.primary.text_x + cx - if ui_c.word_wrap { 0.0 } else { tab_c.scroll_x }, m.primary.y + 12.0 + ((vrow as f64 - tab_c.scroll_line) as f32 + 1.0) * m.line_h)
+            let cx = self.painter.caret_visual_x(&self.tabs[idx], cursor, &self.ui, &self.vault.vault_root);
+            let t = &self.tabs[idx];
+            let vrow = t.display.logical_to_visual_row(line_idx);
+            (m.primary.text_x + cx - if self.ui.word_wrap { 0.0 } else { t.scroll_x }, m.primary.y + 12.0 + ((vrow as f64 - t.scroll_line) as f32 + 1.0) * m.line_h)
         };
         if self.ui.popup.kind != next_kind || self.ui.popup.query != next_query { self.ui.popup.selected = 0; }
         self.ui.popup.kind = next_kind;

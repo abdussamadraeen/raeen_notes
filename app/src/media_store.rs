@@ -175,13 +175,39 @@ pub(crate) unsafe fn encode_wic_source_to_jpeg(wic: &IWICImagingFactory, src: &I
 }
 
 unsafe fn wic_decode_source_pbgra(
-    _wic: &IWICImagingFactory,
+    wic: &IWICImagingFactory,
     src: &IWICBitmapSource,
 ) -> Result<(Vec<u8>, u32, u32), String> {
     unsafe {
+        let mut sw = 0u32;
+        let mut sh = 0u32;
+        src.GetSize(&mut sw, &mut sh).map_err(|e| format!("{e}"))?;
+        if sw == 0 || sh == 0 || sw > 16384 || sh > 16384 {
+            return Err("invalid image dimensions".to_owned());
+        }
+        const MAX_GPU_DIM: u32 = 2048;
+        let scaled_src: IWICBitmapSource = if sw > MAX_GPU_DIM || sh > MAX_GPU_DIM {
+            let scale = (MAX_GPU_DIM as f64 / sw.max(sh) as f64).min(1.0);
+            let nw = (sw as f64 * scale).round().max(1.0) as u32;
+            let nh = (sh as f64 * scale).round().max(1.0) as u32;
+            let scaler = wic
+                .CreateBitmapScaler()
+                .map_err(|e| format!("CreateBitmapScaler failed: {e}"))?;
+            scaler
+                .Initialize(
+                    src,
+                    nw,
+                    nh,
+                    windows::Win32::Graphics::Imaging::WICBitmapInterpolationModeFant,
+                )
+                .map_err(|e| format!("BitmapScaler Initialize failed: {e}"))?;
+            windows::core::Interface::cast(&scaler).map_err(|e| format!("{e}"))?
+        } else {
+            src.clone()
+        };
         let converter = windows::Win32::Graphics::Imaging::WICConvertBitmapSource(
             &GUID_WICPixelFormat32bppPBGRA,
-            src,
+            &scaled_src,
         )
         .map_err(|e| format!("WICConvertBitmapSource failed: {e}"))?;
         let mut w = 0u32;

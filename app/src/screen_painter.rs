@@ -1,6 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{hash_map::DefaultHasher, HashMap};
+use std::hash::{Hash, Hasher};
 use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use slate_core::{
     frontmatter_body_start_line, parse_media_attrs, parse_media_embed, MediaAlign, SpanKind,
@@ -141,6 +143,24 @@ pub(crate) struct VisualBlock {
     pub disp_u16_len: usize,
     pub highlight_ranges: Vec<(u32, u32)>,
     pub layout: Option<IDWriteTextLayout>,
+}
+
+#[derive(Clone)]
+struct CachedRichLine {
+    raw_text: String,
+    trim_bytes: usize,
+    max_w_bits: u32,
+    font_bits: u32,
+    kind_tag: u8,
+    flags_mask: u8,
+    theme_id: u8,
+    disp_to_raw_u16: Vec<u16>,
+    raw_to_disp_u16: Vec<u16>,
+    disp_u16_len: usize,
+    highlight_ranges: Vec<(u32, u32)>,
+    words: usize,
+    height: f32,
+    layout: Option<IDWriteTextLayout>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -342,15 +362,15 @@ fn strip_inline_rich(raw: &str, trim_prefix_bytes: usize) -> StrippedRichLine {
                 }
             }
         }
-        // *italic* (avoid ** or space immediately after opening *)
+        // *italic* (avoid ** and literal math spacing like `2 * 3`)
         if raw_bytes[i] == b'*'
             && raw_bytes.get(i + 1).copied().map(|b| b != b'*' && b != b' ').unwrap_or(false)
         {
             if let Some(rel_end) = raw[i + 1..].find('*') {
-                if rel_end > 0 && !raw[i + 1..i + 1 + rel_end].starts_with(' ') {
+                let inner = &raw[i + 1..i + 1 + rel_end];
+                if rel_end > 0 && !inner.starts_with(' ') && !inner.ends_with(' ') {
                     skip_ascii(1, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
                     let start_d = disp_u16_idx as u32;
-                    let inner = &raw[i + 1..i + 1 + rel_end];
                     for ch in inner.chars() {
                         push_char(
                             ch,
@@ -606,7 +626,8 @@ pub struct ScreenPainter {
     md_h5_fmt: Option<IDWriteTextFormat>,
     md_h6_fmt: Option<IDWriteTextFormat>,
     layout_cache: HashMap<LayoutKey, (IDWriteTextLayout, Vec<u16>, bool)>,
-    pub(crate) rich_doc: Option<RichDocLayout>,
+    rich_line_cache: HashMap<u64, CachedRichLine>,
+    pub(crate) rich_doc: Option<Rc<RichDocLayout>>,
     pub(crate) sticky_hits: Vec<([f32; 4], usize)>,
     pub(crate) fold_hits: Vec<([f32; 4], usize)>,
     image_cache: HashMap<PathBuf, Option<(ID2D1Bitmap1, u32, u32)>>,
@@ -667,6 +688,7 @@ impl ScreenPainter {
             md_h5_fmt: None,
             md_h6_fmt: None,
             layout_cache: HashMap::new(),
+            rich_line_cache: HashMap::new(),
             rich_doc: None,
             sticky_hits: Vec::new(),
             fold_hits: Vec::new(),
@@ -805,6 +827,7 @@ impl ScreenPainter {
                 }
             }
             self.layout_cache.clear();
+            self.rich_line_cache.clear();
             self.rich_doc = None;
         }
     }
@@ -817,6 +840,7 @@ impl ScreenPainter {
                 unsafe { gpu.dc.SetDpi(self.dpi, self.dpi); }
             }
             self.layout_cache.clear();
+            self.rich_line_cache.clear();
             self.rich_doc = None;
         }
     }
@@ -827,12 +851,13 @@ impl ScreenPainter {
             self.font_size = clamped;
             self.rebuild_formats();
             self.layout_cache.clear();
+            self.rich_line_cache.clear();
             self.rich_doc = None;
         }
     }
 
     pub fn invalidate_cache(&mut self) {
-        self.layout_cache.clear();
+        // Keep `layout_cache` and `rich_line_cache` warm across tab switches (both key on revision/hash/font/theme).
         self.rich_doc = None;
     }
 
@@ -972,8 +997,8 @@ impl ScreenPainter {
         dc: &ID2D1DeviceContext,
         path: &Path,
     ) -> Option<(ID2D1Bitmap1, u32, u32)> {
-        if let Some(Some(cached)) = self.image_cache.get(path) {
-            return Some(cached.clone());
+        if let Some(cached) = self.image_cache.get(path) {
+            return cached.clone();
         }
         if self.image_cache.len() > 80 {
             self.image_cache.clear();
@@ -1000,9 +1025,7 @@ impl ScreenPainter {
                 .map(|bmp| (bmp, w, h))
             }
         });
-        if loaded.is_some() {
-            self.image_cache.insert(path.to_path_buf(), loaded.clone());
-        }
+        self.image_cache.insert(path.to_path_buf(), loaded.clone());
         loaded
     }
 
@@ -1332,7 +1355,7 @@ impl ScreenPainter {
         tab: &TabDoc,
         pane_text_w: f32,
         vault_root: &Path,
-    ) -> Option<RichDocLayout> {
+    ) -> Option<Rc<RichDocLayout>> {
         let key = DocCacheKey {
             doc_id: tab.doc_id.clone(),
             revision: tab.revision,
@@ -1343,12 +1366,12 @@ impl ScreenPainter {
         };
         if let Some(ref cached) = self.rich_doc {
             if cached.key == key {
-                return Some(cached.clone());
+                return Some(Rc::clone(cached));
             }
         }
 
         let gpu = self.gpu.take()?;
-        let dc = &gpu.dc;
+        let dc = gpu.dc.clone();
         let md_heading_brush = gpu.md_heading_brush.clone();
         let md_muted_brush = gpu.md_muted_brush.clone();
         let md_text_brush = gpu.md_text_brush.clone();
@@ -1359,18 +1382,23 @@ impl ScreenPainter {
         let head_len = tab.engine.len_bytes().min(2048);
         let head = tab.engine.slice_to_string(0, head_len);
         if head.contains("SLATE-ENC-V1:") {
-            let doc = RichDocLayout {
+            let doc = Rc::new(RichDocLayout {
                 key,
                 blocks: Vec::new(),
                 total_h: 200.0,
                 encrypted: true,
                 word_count: 0,
-            };
+            });
             self.gpu = Some(gpu);
-            self.rich_doc = Some(doc.clone());
+            self.rich_doc = Some(Rc::clone(&doc));
             return Some(doc);
         }
 
+        if self.rich_line_cache.len() > 4096 {
+            self.rich_line_cache.clear();
+        }
+        let font_bits = self.font_size.to_bits();
+        let theme_id = self.theme.kind as u8;
         let fm_skip = frontmatter_body_start_line(&head);
         let mut blocks = Vec::with_capacity(total_lines.saturating_sub(fm_skip));
         let mut cur_y = 22.0f32;
@@ -1378,7 +1406,7 @@ impl ScreenPainter {
         let mut total_words = 0usize;
 
         let dwrite = self.dwrite.clone();
-        let mono_family = self.mono_family.clone();
+        let mono_family_w = to_wide_str(&self.mono_family);
         let build_styled_layout = |stripped: &StrippedRichLine,
                                    fmt: Option<&IDWriteTextFormat>,
                                    max_w: f32,
@@ -1420,8 +1448,7 @@ impl ScreenPainter {
                                     let _ = l.SetDrawingEffect(&md_text_brush, range);
                                 }
                                 SpanStyle::Code => {
-                                    let mono_w = to_wide_str(&mono_family);
-                                    let _ = l.SetFontFamilyName(PCWSTR(mono_w.as_ptr()), range);
+                                    let _ = l.SetFontFamilyName(PCWSTR(mono_family_w.as_ptr()), range);
                                     let _ = l.SetDrawingEffect(&md_code_brush, range);
                                 }
                                 SpanStyle::Link => {
@@ -1719,7 +1746,7 @@ impl ScreenPainter {
                 }
                 let ext = resolved.extension().and_then(|s| s.to_str()).unwrap_or("");
                 if is_supported_image_ext(ext) || resolved.exists() {
-                    if let Some((_bmp, iw, ih)) = unsafe { self.get_or_load_image(dc, &resolved) } {
+                    if let Some((_bmp, iw, ih)) = unsafe { self.get_or_load_image(&dc, &resolved) } {
                         let scale = (pane_text_w / iw.max(1) as f32).min(1.0);
                         let dw = if let Some(req_w) = attrs.width_px {
                             (req_w as f32).clamp(64.0, pane_text_w)
@@ -1830,23 +1857,85 @@ impl ScreenPainter {
                     (BlockKind::Prose, 0, 0.0, 0.0, (self.font_size * 1.60).round(), 2.0)
                 };
 
-            let stripped = strip_inline_rich(&raw, trim_bytes);
-            total_words += stripped.display.split_whitespace().count();
-            let fmt = match kind {
-                BlockKind::H1 => self.md_h1_fmt.as_ref().or(self.md_prose_fmt.as_ref()),
-                BlockKind::H2 => self.md_h2_fmt.as_ref().or(self.md_prose_fmt.as_ref()),
-                BlockKind::H3 => self.md_h3_fmt.as_ref().or(self.md_prose_fmt.as_ref()),
-                BlockKind::H4 => self.md_h4_fmt.as_ref().or(self.md_prose_fmt.as_ref()),
-                BlockKind::H5 => self.md_h5_fmt.as_ref().or(self.md_prose_fmt.as_ref()),
-                BlockKind::H6 => self.md_h6_fmt.as_ref().or(self.md_prose_fmt.as_ref()),
-                _ => self.md_prose_fmt.as_ref().or(self.mono_fmt.as_ref()),
-            };
             let right_pad = if matches!(kind, BlockKind::Quote { .. }) { 16.0 } else { 0.0 };
             let max_w = (pane_text_w - text_x_rel - right_pad).max(60.0);
             let strike_all = matches!(kind, BlockKind::Task { done: true });
             let italic_all = matches!(kind, BlockKind::Quote { .. });
-            let (d_layout, _disp_u16, disp_len, lh) =
-                build_styled_layout(&stripped, fmt, max_w, false, strike_all, italic_all);
+            let kind_tag: u8 = match kind {
+                BlockKind::H1 => 1,
+                BlockKind::H2 => 2,
+                BlockKind::H3 => 3,
+                BlockKind::H4 => 4,
+                BlockKind::H5 => 5,
+                BlockKind::H6 => 6,
+                _ => 0,
+            };
+            let flags_mask = (u8::from(strike_all) << 1) | (u8::from(italic_all) << 2);
+            let max_w_bits = max_w.to_bits();
+            let mut hasher = DefaultHasher::new();
+            raw.hash(&mut hasher);
+            trim_bytes.hash(&mut hasher);
+            max_w_bits.hash(&mut hasher);
+            font_bits.hash(&mut hasher);
+            kind_tag.hash(&mut hasher);
+            flags_mask.hash(&mut hasher);
+            theme_id.hash(&mut hasher);
+            let hkey = hasher.finish();
+
+            let (d_layout, disp_to_raw_u16, raw_to_disp_u16, disp_len, highlight_ranges, words, lh) =
+                if let Some(c) = self.rich_line_cache.get(&hkey).filter(|c| {
+                    c.trim_bytes == trim_bytes
+                        && c.max_w_bits == max_w_bits
+                        && c.font_bits == font_bits
+                        && c.kind_tag == kind_tag
+                        && c.flags_mask == flags_mask
+                        && c.theme_id == theme_id
+                        && c.raw_text == raw
+                }) {
+                    (
+                        c.layout.clone(),
+                        c.disp_to_raw_u16.clone(),
+                        c.raw_to_disp_u16.clone(),
+                        c.disp_u16_len,
+                        c.highlight_ranges.clone(),
+                        c.words,
+                        c.height,
+                    )
+                } else {
+                    let stripped = strip_inline_rich(&raw, trim_bytes);
+                    let wc = stripped.display.split_whitespace().count();
+                    let fmt = match kind {
+                        BlockKind::H1 => self.md_h1_fmt.as_ref().or(self.md_prose_fmt.as_ref()),
+                        BlockKind::H2 => self.md_h2_fmt.as_ref().or(self.md_prose_fmt.as_ref()),
+                        BlockKind::H3 => self.md_h3_fmt.as_ref().or(self.md_prose_fmt.as_ref()),
+                        BlockKind::H4 => self.md_h4_fmt.as_ref().or(self.md_prose_fmt.as_ref()),
+                        BlockKind::H5 => self.md_h5_fmt.as_ref().or(self.md_prose_fmt.as_ref()),
+                        BlockKind::H6 => self.md_h6_fmt.as_ref().or(self.md_prose_fmt.as_ref()),
+                        _ => self.md_prose_fmt.as_ref().or(self.mono_fmt.as_ref()),
+                    };
+                    let (dl, _disp_u16, dl_len, lh_val) =
+                        build_styled_layout(&stripped, fmt, max_w, false, strike_all, italic_all);
+                    let cached = CachedRichLine {
+                        raw_text: raw,
+                        trim_bytes,
+                        max_w_bits,
+                        font_bits,
+                        kind_tag,
+                        flags_mask,
+                        theme_id,
+                        disp_to_raw_u16: stripped.disp_to_raw_u16.clone(),
+                        raw_to_disp_u16: stripped.raw_to_disp_u16.clone(),
+                        disp_u16_len: dl_len,
+                        highlight_ranges: stripped.highlight_ranges.clone(),
+                        words: wc,
+                        height: lh_val,
+                        layout: dl.clone(),
+                    };
+                    self.rich_line_cache.insert(hkey, cached);
+                    (dl, stripped.disp_to_raw_u16, stripped.raw_to_disp_u16, dl_len, stripped.highlight_ranges, wc, lh_val)
+                };
+
+            total_words += words;
             let h = lh.max(min_h);
             let pad_v = if matches!(kind, BlockKind::Quote { .. }) { 12.0 } else { 0.0 };
             let block_h = h + pad_v;
@@ -1859,24 +1948,24 @@ impl ScreenPainter {
                 text_x_rel,
                 marker_x_rel,
                 kind,
-                disp_to_raw_u16: stripped.disp_to_raw_u16,
-                raw_to_disp_u16: stripped.raw_to_disp_u16,
+                disp_to_raw_u16,
+                raw_to_disp_u16,
                 disp_u16_len: disp_len,
-                highlight_ranges: stripped.highlight_ranges,
+                highlight_ranges,
                 layout: d_layout,
             });
             cur_y += block_h + gap_after;
         }
 
-        let doc = RichDocLayout {
+        let doc = Rc::new(RichDocLayout {
             key,
             blocks,
             total_h: cur_y + 44.0,
             encrypted: false,
             word_count: total_words,
-        };
+        });
         self.gpu = Some(gpu);
-        self.rich_doc = Some(doc.clone());
+        self.rich_doc = Some(Rc::clone(&doc));
         Some(doc)
     }
 
@@ -2269,39 +2358,8 @@ impl ScreenPainter {
         ui: &UiSnapshot,
         vault_root: &Path,
     ) -> u8 {
-        let m = self.last_metrics;
-        let pane = m.primary;
-        let Some(doc) = self.ensure_rich_doc_layout(tab, pane.text_area_w, vault_root) else {
-            return 1;
-        };
-        if doc.encrypted || doc.blocks.is_empty() {
-            return 0;
-        }
-        let scroll_y = tab.scroll_px as f32;
-        if let Some(sel_line) = ui.selected_media_line {
-            if let Some(blk) = doc.blocks.iter().find(|b| b.line_idx == sel_line) {
-                if let Some(rect) = Self::image_box_rect(blk, &pane, scroll_y, ui) {
-                    let (_pill, btns) = Self::image_toolbar_buttons(rect, &pane);
-                    for (br, _, _) in btns {
-                        if x >= br[0] && x <= br[0] + br[2] && y >= br[1] && y <= br[1] + br[3] {
-                            return 2;
-                        }
-                    }
-                    for (hid, hx, hy) in Self::image_handle_centers(rect) {
-                        if (x - hx).abs() <= 9.0 && (y - hy).abs() <= 9.0 {
-                            return match hid {
-                                0 | 4 => 3,
-                                2 | 6 => 4,
-                                3 | 7 => 5,
-                                _ => 6,
-                            };
-                        }
-                    }
-                }
-            }
-        }
         let Some(hit) = self.hit_test_rich_doc(x, y, tab, ui, vault_root) else {
-            return 1;
+            return 0;
         };
         match hit {
             RichHitResult::ImageHandle { handle, .. } => match handle {
@@ -2314,8 +2372,8 @@ impl ScreenPainter {
             | RichHitResult::ImageToolbar { .. }
             | RichHitResult::CodeCopy { .. }
             | RichHitResult::TaskCheckbox { .. }
-            | RichHitResult::Audio { .. } => 2,
-            RichHitResult::Sketch { .. } => 2,
+            | RichHitResult::Audio { .. }
+            | RichHitResult::Sketch { .. } => 2,
             RichHitResult::TextByte { byte_pos } => {
                 let (li, col_b) = tab.engine.byte_to_line_col(byte_pos);
                 let ls = tab.engine.line_start_byte(li);
@@ -2449,8 +2507,6 @@ impl ScreenPainter {
 
         let active_idx = ui.active_tab.min(tabs.len().saturating_sub(1));
         {
-            let rev = tabs[active_idx].revision;
-            let eng = tabs[active_idx].engine.clone();
             let (_fw, _lw) = sidebar_dims(ui, width);
             let approx_w = (width - _fw - _lw - 90.0).max(120.0);
             let wrap_cols = if ui.word_wrap {
@@ -2458,15 +2514,15 @@ impl ScreenPainter {
             } else {
                 None
             };
-            tabs[active_idx].display.sync(&eng, rev, wrap_cols, 4);
+            let t = &mut tabs[active_idx];
+            t.display.sync(&t.engine, t.revision, wrap_cols, 4);
         }
 
-        // Pre-build RichDocLayout BEFORE compute_metrics so scrollbar thumb size reflects exact pixels!
+        // Pre-build Rc<RichDocLayout> BEFORE final metrics so scrollbar thumb reflects exact pixels (zero TabDoc clones!)
         let pre_metrics = self.compute_metrics(width, height, tabs, ui, vault_root);
         let rich_mode = self.is_rich_clean(&tabs[active_idx], ui);
         let rich_layout_opt = if rich_mode {
-            let tab_snap = tabs[active_idx].clone();
-            let doc = self.ensure_rich_doc_layout(&tab_snap, pre_metrics.primary.text_area_w, vault_root);
+            let doc = self.ensure_rich_doc_layout(&tabs[active_idx], pre_metrics.primary.text_area_w, vault_root);
             if let Some(ref d) = doc {
                 let max_px = (d.total_h - pre_metrics.primary.h).max(0.0) as f64;
                 tabs[active_idx].scroll_px = tabs[active_idx].scroll_px.clamp(0.0, max_px);
@@ -2480,14 +2536,13 @@ impl ScreenPainter {
         let metrics = self.compute_metrics(width, height, tabs, ui, vault_root);
         self.last_metrics = metrics;
 
-        if self.layout_cache.len() > 300 {
+        if self.layout_cache.len() > 512 {
             self.layout_cache.clear();
         }
 
         let Some(gpu) = self.gpu.take() else { return };
         let dc = &gpu.dc;
         let theme = self.theme;
-        let active = tabs[active_idx].clone();
 
         // Decode embedded 3D Raeen Notes squircle logo ONCE into GPU memory (zero disk I/O).
         if self.app_logo.is_none() {
@@ -2511,13 +2566,22 @@ impl ScreenPainter {
             }
         }
 
-        // Preload any images/sketches referenced in visible rich blocks BEFORE begin-draw if needed
+        // Preload ONLY visible images/sketches overlapping the viewport!
         let mut loaded_images: Vec<Option<(ID2D1Bitmap1, u32, u32)>> = Vec::new();
         let mut loaded_sketches: Vec<Option<Vec<InkStroke>>> = Vec::new();
         if let Some(ref doc) = rich_layout_opt {
             loaded_images.resize(doc.blocks.len(), None);
             loaded_sketches.resize(doc.blocks.len(), None);
+            let scroll_y = tabs[active_idx].scroll_px as f32;
+            let vis_top = scroll_y - 120.0;
+            let vis_bot = scroll_y + metrics.primary.h + 120.0;
             for (i, blk) in doc.blocks.iter().enumerate() {
+                if blk.y_top + blk.height < vis_top {
+                    continue;
+                }
+                if blk.y_top > vis_bot {
+                    break;
+                }
                 if let BlockKind::Image { ref path, .. } = blk.kind {
                     loaded_images[i] = unsafe { self.get_or_load_image(dc, path) };
                 } else if let BlockKind::Sketch { ref path, .. } = blk.kind {
@@ -2528,7 +2592,7 @@ impl ScreenPainter {
 
         // Preload ONLY visible PDF pages directly into GPU memory (ZERO PNGs on disk!)
         let mut pdf_page_bmps: Vec<(u32, ID2D1Bitmap1)> = Vec::new();
-        if let Some(ref pdf) = active.pdf {
+        if let Some(ref pdf) = tabs[active_idx].pdf {
             let pdf_pane = metrics.pdf_pane(width);
             let (placements, total_pdf_h) = crate::pdf_painter::pdf_page_placements(pdf, &pdf_pane);
             let view_h = (pdf_pane.h - crate::pdf_painter::PDF_TOOLBAR_H).max(1.0);
@@ -2600,7 +2664,7 @@ impl ScreenPainter {
             } else if ui.vault.open && ui.vault.gallery_mode {
                 dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                 self.draw_gallery_workspace(dc, brush, rs, tabs, ui, vault_root, &metrics);
-            } else if let Some(ref pdf) = active.pdf {
+            } else if let Some(ref pdf) = tabs[active_idx].pdf {
                 dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                 let pdf_pane = metrics.pdf_pane(width);
                 self.draw_pdf_workspace(
@@ -2655,7 +2719,7 @@ impl ScreenPainter {
                     self.draw_page_template(dc, brush, &ui.page_style, ps_x, ps_y, ps_w, ps_h);
                     if metrics.action_bar_h > 1.0 && !doc.encrypted {
                         dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-                        self.draw_action_bar(dc, brush, rs, &active, ui, vault_root, &metrics);
+                        self.draw_action_bar(dc, brush, rs, &tabs[active_idx], ui, vault_root, &metrics);
                     }
                     if doc.encrypted {
                         dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
@@ -2670,6 +2734,7 @@ impl ScreenPainter {
                         );
                     } else {
                         dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+                        let active = &tabs[active_idx];
                         let rich_top_line = if active.scroll_px > 48.0 {
                             let sy = active.scroll_px as f32 + 24.0;
                             doc.blocks.iter().find(|b| b.y_top + b.height > sy).map(|b| b.line_idx).unwrap_or(0)
@@ -2680,7 +2745,7 @@ impl ScreenPainter {
                             dc,
                             brush,
                             rs,
-                            &active,
+                            active,
                             ui,
                             vault_root,
                             &metrics.primary,
@@ -2691,42 +2756,39 @@ impl ScreenPainter {
                         );
                         if rich_top_line > 0 && active.is_markdown {
                             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-                            self.draw_sticky_heading_bar(dc, brush, &active, &metrics.primary, rich_top_line, ui);
+                            self.draw_sticky_heading_bar(dc, brush, active, &metrics.primary, rich_top_line, ui);
                         }
-                        if active.is_markdown && active.engine.len_bytes() > 0 && ps_w >= 260.0 {
-                            let sample_len = active.engine.len_bytes().min(128 * 1024);
-                            let sample = active.engine.slice_to_string(0, sample_len);
-                            let words = sample.split_whitespace().count();
-                            if words > 0 {
-                                let mins = (words / 200).max(1);
-                                let info = if words == 1 {
-                                    "1 word".to_owned()
-                                } else {
-                                    format!("{words} words · {mins} min")
-                                };
-                                let pw = (info.chars().count() as f32 * 6.2 + 18.0).clamp(66.0, 156.0);
-                                let px = ps_x + ps_w - pw - 14.0;
-                                let py = (metrics.primary.y + metrics.primary.h - 28.0).max(metrics.primary.y + 40.0);
-                                if let Some(ref ufmt) = self.ui_micro_fmt {
-                                    dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-                                    self.fill_rounded(dc, brush, px, py, pw, 20.0, 10.0, D2D1_COLOR_F { a: 0.78, ..theme.surface_bg });
-                                    self.stroke_rounded(dc, brush, px, py, pw, 20.0, 10.0, theme.border_subtle, 0.8);
-                                    self.draw_ui_text(dc, brush, ufmt, &info, px, py, px + pw, py + 20.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_CENTER);
-                                }
+                        if active.is_markdown && doc.word_count > 0 && ps_w >= 260.0 {
+                            let words = doc.word_count;
+                            let mins = (words / 200).max(1);
+                            let info = if words == 1 {
+                                "1 word".to_owned()
+                            } else {
+                                format!("{words} words · {mins} min")
+                            };
+                            let pw = (info.chars().count() as f32 * 6.2 + 18.0).clamp(66.0, 156.0);
+                            let px = ps_x + ps_w - pw - 14.0;
+                            let py = (metrics.primary.y + metrics.primary.h - 28.0).max(metrics.primary.y + 40.0);
+                            if let Some(ref ufmt) = self.ui_micro_fmt {
+                                dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                                self.fill_rounded(dc, brush, px, py, pw, 20.0, 10.0, D2D1_COLOR_F { a: 0.78, ..theme.surface_bg });
+                                self.stroke_rounded(dc, brush, px, py, pw, 20.0, 10.0, theme.border_subtle, 0.8);
+                                self.draw_ui_text(dc, brush, ufmt, &info, px, py, px + pw, py + 20.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_CENTER);
                             }
                         }
                     }
                 } else {
+                    let active = &tabs[active_idx];
                     self.fill_rect(dc, brush, metrics.primary.x, metrics.editor_top, width - metrics.primary.x, metrics.editor_h, theme.sheet_bg);
                     if metrics.action_bar_h > 1.0 {
                         dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-                        self.draw_action_bar(dc, brush, rs, &active, ui, vault_root, &metrics);
+                        self.draw_action_bar(dc, brush, rs, active, ui, vault_root, &metrics);
                     }
                     dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
                     self.draw_source_pane(
                         dc,
                         brush,
-                        &active,
+                        active,
                         ui,
                         &metrics.primary,
                         &metrics,
@@ -2737,7 +2799,7 @@ impl ScreenPainter {
                         let (src_top, _) = active.display.visual_row_to_logical(active.scroll_line.floor().max(0.0) as usize);
                         if src_top > 0 {
                             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-                            self.draw_sticky_heading_bar(dc, brush, &active, &metrics.primary, src_top, ui);
+                            self.draw_sticky_heading_bar(dc, brush, active, &metrics.primary, src_top, ui);
                         }
                     }
                     if let Some(ref sec_rect) = metrics.secondary {
@@ -2778,12 +2840,12 @@ impl ScreenPainter {
             // 5. Status Bar (only in Source / Code / plain-file mode)
             if metrics.show_status_bar {
                 dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
-                self.draw_status_bar(dc, brush, width, height, &active, ui);
+                self.draw_status_bar(dc, brush, width, height, &tabs[active_idx], ui);
             }
 
             // 6. Floating Overlays, Popovers & Modals
             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            if active.disk_conflict {
+            if tabs[active_idx].disk_conflict {
                 self.draw_conflict_chip(dc, brush, &metrics);
             }
             match ui.overlay {
@@ -3100,7 +3162,24 @@ impl ScreenPainter {
             let selected_media = ui.selected_media_line == Some(blk.line_idx);
 
             match &blk.kind {
-                BlockKind::Blank => {}
+                BlockKind::Blank => {
+                    if i == 0 && doc.blocks.len() == 1 && tab.engine.is_empty() {
+                        if let Some(ref fmt) = self.md_prose_fmt {
+                            self.draw_ui_text(
+                                dc,
+                                brush,
+                                fmt,
+                                "Title or start writing…  Type / for tables, photos, sketch, voice",
+                                pane.text_x + 2.0,
+                                y,
+                                pane.text_x + pane.text_area_w,
+                                y + blk.height,
+                                theme.text_muted,
+                                DWRITE_TEXT_ALIGNMENT_LEADING,
+                            );
+                        }
+                    }
+                }
                 BlockKind::Divider => {
                     self.fill_rect(dc, brush, pane.text_x, y + blk.height * 0.5, pane.text_area_w, 1.0, theme.border);
                 }
@@ -3441,6 +3520,32 @@ impl ScreenPainter {
                             theme.text
                         });
                         dc.DrawTextLayout(pt(text_x, y + pad_top), layout, brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                    }
+                    if blk.disp_u16_len == 0 {
+                        let hint_opt = match blk.kind {
+                            BlockKind::H1 => Some(("Title", &self.md_h1_fmt)),
+                            BlockKind::H2 => Some(("Heading", &self.md_h2_fmt)),
+                            BlockKind::H3 => Some(("Subheading", &self.md_h3_fmt)),
+                            BlockKind::H4 => Some(("Section", &self.md_h4_fmt)),
+                            BlockKind::Quote { callout: 0 } => Some(("Quote", &self.md_prose_fmt)),
+                            _ => None,
+                        };
+                        if let Some((ph, fmt_opt)) = hint_opt {
+                            if let Some(hfmt) = fmt_opt {
+                                self.draw_ui_text(
+                                    dc,
+                                    brush,
+                                    hfmt,
+                                    ph,
+                                    text_x + 2.0,
+                                    y + pad_top,
+                                    pane.text_x + pane.text_area_w,
+                                    y + blk.height,
+                                    theme.text_muted,
+                                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                                );
+                            }
+                        }
                     }
                 }
             }
