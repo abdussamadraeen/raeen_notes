@@ -632,6 +632,14 @@ pub enum HitRegion {
     PdfZoomIn,
     PdfOcrPage,
     PdfSaveAnnotated,
+    PdfRotatePage,
+    PdfThumbToggle,
+    PdfThumbPage(u32),
+    PdfSearchToggle,
+    PdfSearchInput,
+    PdfSearchPrev,
+    PdfSearchNext,
+    PdfSearchClose,
 }
 
 #[derive(Clone, Copy, Debug, Default)]

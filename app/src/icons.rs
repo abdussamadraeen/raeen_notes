@@ -77,6 +77,9 @@ pub(crate) enum IconKind {
     Square,
     Redo,
     Lasso,
+    TextBox,
+    RotateRight,
+    PageThumbs,
 }
 
 /// Crisp anti-aliased Direct2D vector icons snapped to a 16x16 coordinate box
@@ -532,6 +535,34 @@ pub(crate) unsafe fn draw_icon(
             line(3.4, 8.6, 3.4, 10.8);
             line(3.4, 10.8, 5.5, 12.6);
             line(5.5, 12.6, 9.5, 12.6);
+        }
+        IconKind::TextBox => {
+            dc.DrawRoundedRectangle(&rrect(2.4, 2.8, 11.2, 10.4, 2.0), brush, stroke_w, round_stroke);
+            line(5.2, 5.6, 10.8, 5.6);
+            line(8.0, 5.6, 8.0, 11.0);
+        }
+        IconKind::RotateRight => {
+            let pts = [
+                (11.8, 6.2),
+                (9.8, 4.0),
+                (6.6, 3.8),
+                (4.0, 5.6),
+                (3.6, 8.8),
+                (5.2, 11.6),
+                (8.2, 12.6),
+                (11.2, 11.4),
+            ];
+            for w in pts.windows(2) {
+                line(w[0].0, w[0].1, w[1].0, w[1].1);
+            }
+            line(12.2, 3.4, 12.0, 6.4);
+            line(9.2, 6.2, 12.0, 6.4);
+        }
+        IconKind::PageThumbs => {
+            dc.DrawRoundedRectangle(&rrect(2.0, 2.6, 12.0, 10.8, 1.8), brush, stroke_w, round_stroke);
+            line(6.2, 2.8, 6.2, 13.2);
+            dc.DrawRoundedRectangle(&rrect(3.1, 4.4, 2.1, 2.8, 0.5), brush, stroke_w * 0.85, round_stroke);
+            dc.DrawRoundedRectangle(&rrect(3.1, 8.6, 2.1, 2.8, 0.5), brush, stroke_w * 0.85, round_stroke);
         }
         IconKind::Lasso => {
             dc.DrawEllipse(&D2D1_ELLIPSE { point: pt(8.0, 7.2), radiusX: 4.8, radiusY: 3.6 }, brush, stroke_w, round_stroke);

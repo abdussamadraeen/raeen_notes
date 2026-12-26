@@ -37,6 +37,53 @@ pub fn ocr_image_file(path: &Path) -> Result<String, String> {
     ocr_software_bitmap(&bmp)
 }
 
+/// One recognized OCR word with normalized `[0.0, 1.0]` coordinates relative to the bitmap.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OcrWordBox {
+    pub text: String,
+    pub x_norm: f32,
+    pub y_norm: f32,
+    pub w_norm: f32,
+    pub h_norm: f32,
+}
+
+/// Runs free offline Windows OCR on an in-memory `SoftwareBitmap` and returns positioned word boxes.
+pub fn ocr_software_bitmap_words(bmp: &SoftwareBitmap) -> Result<Vec<OcrWordBox>, String> {
+    let bw = bmp.PixelWidth().map_err(|e| format!("OCR bitmap width failed: {e}"))? as f32;
+    let bh = bmp.PixelHeight().map_err(|e| format!("OCR bitmap height failed: {e}"))? as f32;
+    if bw <= 0.0 || bh <= 0.0 {
+        return Ok(Vec::new());
+    }
+    let engine = create_best_ocr_engine()?;
+    let result = engine
+        .RecognizeAsync(bmp)
+        .map_err(|e| format!("OCR recognize failed: {e}"))?
+        .join()
+        .map_err(|e| format!("OCR wait failed: {e}"))?;
+
+    let lines = result.Lines().map_err(|e| format!("OCR lines failed: {e}"))?;
+    let mut out = Vec::new();
+    for line in lines {
+        let Ok(words) = line.Words() else { continue };
+        for word in words {
+            let Ok(text) = word.Text() else { continue };
+            let text_str = text.to_string();
+            if text_str.is_empty() {
+                continue;
+            }
+            let Ok(rc) = word.BoundingRect() else { continue };
+            out.push(OcrWordBox {
+                text: text_str,
+                x_norm: (rc.X / bw).clamp(0.0, 1.0),
+                y_norm: (rc.Y / bh).clamp(0.0, 1.0),
+                w_norm: (rc.Width / bw).clamp(0.0, 1.0),
+                h_norm: (rc.Height / bh).clamp(0.0, 1.0),
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// Runs free offline Windows OCR directly on an in-memory `SoftwareBitmap` (zero temp files!).
 pub fn ocr_software_bitmap(bmp: &SoftwareBitmap) -> Result<String, String> {
     let engine = create_best_ocr_engine()?;

@@ -1520,6 +1520,9 @@ impl WindowState {
                 let scroll = self.active_tab().scroll_px as f32;
                 let tool = self.active_tab().pdf.as_ref().map(|p| p.tool).unwrap_or_default();
                 if tool == crate::pdf_viewer::PdfTool::Hand {
+                    if let Some(ref mut pdf) = self.active_tab_mut().pdf {
+                        pdf.commit_active_text_box();
+                    }
                     self.dragging_pdf_pan = Some((y, self.active_tab().scroll_px));
                     unsafe { SetCapture(self.hwnd); }
                     return;
@@ -1529,8 +1532,18 @@ impl WindowState {
                         if let Some((pg, x_pt, y_pt)) =
                             crate::pdf_painter::pdf_point_at_xy(x, y, pdf, &pdf_pane, scroll)
                         {
-                            unsafe { SetCapture(hwnd); }
-                            pdf.begin_draw(pg, x_pt, y_pt);
+                            if tool == crate::pdf_viewer::PdfTool::Text {
+                                pdf.begin_draw(pg, x_pt, y_pt);
+                                self.ensure_caret_visible();
+                            } else {
+                                pdf.commit_active_text_box();
+                                unsafe { SetCapture(hwnd); }
+                                pdf.begin_draw(pg, x_pt, y_pt);
+                            }
+                            self.request_redraw();
+                            return;
+                        } else if pdf.active_text_box.is_some() {
+                            pdf.commit_active_text_box();
                             self.request_redraw();
                             return;
                         }
@@ -1874,9 +1887,30 @@ impl WindowState {
                 self.request_redraw();
                 return true;
             }
+            if let Some(ref mut pdf) = self.active_tab_mut().pdf {
+                if pdf.active_text_box.take().is_some() {
+                    self.request_redraw();
+                    return true;
+                }
+                if pdf.search_open {
+                    pdf.search_open = false;
+                    pdf.search_hits.clear();
+                    pdf.active_search_hit = None;
+                    self.request_redraw();
+                    return true;
+                }
+            }
             return false;
         }
         if vk == VK_F3 {
+            if self.active_tab().pdf.as_ref().is_some_and(|p| p.search_open && !p.search_query.is_empty()) {
+                if let Some(ref mut pdf) = self.active_tab_mut().pdf {
+                    pdf.step_search(if shift { -1 } else { 1 });
+                }
+                self.scroll_to_pdf_current_page();
+                self.request_redraw();
+                return true;
+            }
             if !self.ui.find.query.is_empty() { self.step_match(!shift); } else { self.open_overlay(OverlayKind::Find); }
             return true;
         }
@@ -1953,13 +1987,51 @@ impl WindowState {
                 0x57 /* W */ => { self.close_tab(self.ui.active_tab); return true; }
                 0x41 /* A */ if shift => { self.open_overlay(OverlayKind::TabSwitcher); return true; }
                 0xDC /* \ */ => { self.toggle_vault(); return true; }
-                0x46 /* F */ => { self.open_overlay(OverlayKind::Find); return true; }
+                0x46 /* F */ => {
+                    if self.active_tab().pdf.is_some() {
+                        if let Some(ref mut pdf) = self.active_tab_mut().pdf {
+                            pdf.commit_active_text_box();
+                            pdf.search_open = true;
+                            if !pdf.search_query.is_empty() && pdf.search_hits.is_empty() {
+                                pdf.run_search();
+                            }
+                        }
+                        self.scroll_to_pdf_current_page();
+                        self.ensure_caret_visible();
+                        self.request_redraw();
+                    } else {
+                        self.open_overlay(OverlayKind::Find);
+                    }
+                    return true;
+                }
                 0x48 /* H */ => { self.open_overlay(OverlayKind::Replace); return true; }
                 0x47 /* G */ => { self.open_overlay(OverlayKind::GoToLine); return true; }
                 0x50 /* P */ => { self.open_overlay(OverlayKind::Palette); return true; }
                 0x54 /* T */ if shift => { self.set_theme(self.theme_kind.next()); return true; }
-                0x5A /* Z */ => { if shift { self.redo(); } else { self.undo(); } return true; }
-                0x59 /* Y */ => { self.redo(); return true; }
+                0x5A /* Z */ => {
+                    if self.active_tab().pdf.is_some() {
+                        if let Some(ref mut pdf) = self.active_tab_mut().pdf {
+                            let pg = pdf.current_page;
+                            if shift { pdf.redo_page(pg); } else { pdf.undo_page(pg); }
+                        }
+                        self.request_redraw();
+                        return true;
+                    }
+                    if shift { self.redo(); } else { self.undo(); }
+                    return true;
+                }
+                0x59 /* Y */ => {
+                    if self.active_tab().pdf.is_some() {
+                        if let Some(ref mut pdf) = self.active_tab_mut().pdf {
+                            let pg = pdf.current_page;
+                            pdf.redo_page(pg);
+                        }
+                        self.request_redraw();
+                        return true;
+                    }
+                    self.redo();
+                    return true;
+                }
                 0x41 /* A */ if self.ui.overlay == OverlayKind::None => {
                     let tab = self.active_tab_mut();
                     tab.extra_carets.clear();
@@ -2120,6 +2192,63 @@ impl WindowState {
             }
         }
 
+        if self.active_tab().pdf.is_some() {
+            let mut did_edit = false;
+            let mut jump_page = None;
+            if let Some(ref mut pdf) = self.active_tab_mut().pdf {
+                if let Some((_, _, _, _, ref mut body)) = pdf.active_text_box {
+                    match vk {
+                        VK_BACK => { body.pop(); did_edit = true; }
+                        VK_RETURN => {
+                            if shift {
+                                body.push('\n');
+                            } else {
+                                pdf.commit_active_text_box();
+                            }
+                            did_edit = true;
+                        }
+                        _ => {}
+                    }
+                } else if pdf.search_open {
+                    match vk {
+                        VK_BACK => {
+                            pdf.search_query.pop();
+                            pdf.run_search();
+                            did_edit = true;
+                            jump_page = Some(pdf.current_page);
+                        }
+                        VK_RETURN => {
+                            pdf.step_search(if shift { -1 } else { 1 });
+                            did_edit = true;
+                            jump_page = Some(pdf.current_page);
+                        }
+                        _ => {}
+                    }
+                } else if matches!(vk, VK_PRIOR | VK_NEXT | VK_HOME | VK_END) {
+                    let next_pg = match vk {
+                        VK_PRIOR => pdf.current_page.saturating_sub(1),
+                        VK_NEXT => (pdf.current_page + 1).min(pdf.page_count.saturating_sub(1)),
+                        VK_HOME => 0,
+                        _ => pdf.page_count.saturating_sub(1),
+                    };
+                    pdf.current_page = next_pg;
+                    jump_page = Some(next_pg);
+                    did_edit = true;
+                }
+            }
+            if let Some(pg) = jump_page {
+                self.scroll_to_pdf_page(pg);
+            }
+            if did_edit {
+                self.ensure_caret_visible();
+                self.request_redraw();
+                return true;
+            }
+            if matches!(vk, VK_BACK | VK_DELETE | VK_RETURN | VK_TAB | VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT) {
+                return true;
+            }
+        }
+
         match vk {
             VK_LEFT => { self.move_horizontal(false, ctrl, shift); true }
             VK_RIGHT => { self.move_horizontal(true, ctrl, shift); true }
@@ -2171,6 +2300,28 @@ impl WindowState {
             }
             OverlayKind::Shortcuts | OverlayKind::SketchModal | OverlayKind::ImageLightbox => {}
             OverlayKind::None => {
+                if self.active_tab().pdf.is_some() {
+                    let mut search_changed = false;
+                    let mut text_changed = false;
+                    if let Some(ref mut pdf) = self.active_tab_mut().pdf {
+                        if let Some((_, _, _, _, ref mut body)) = pdf.active_text_box {
+                            body.push(ch);
+                            text_changed = true;
+                        } else if pdf.search_open {
+                            pdf.search_query.push(ch);
+                            pdf.run_search();
+                            search_changed = true;
+                        }
+                    }
+                    if search_changed {
+                        self.scroll_to_pdf_current_page();
+                    }
+                    if text_changed || search_changed {
+                        self.ensure_caret_visible();
+                        self.request_redraw();
+                    }
+                    return;
+                }
                 if self.ui.vault.task_input_focused {
                     self.ui.vault.task_input.push(ch);
                     self.request_redraw();
@@ -4547,8 +4698,6 @@ impl WindowState {
     }
 
     fn handle_pdf_action(&mut self, hit: HitRegion, click_x: f32, click_y: f32) {
-        let m = self.painter.last_metrics;
-        let pdf_pane = m.pdf_pane(self.ui.width);
         match hit {
             HitRegion::PdfCustomColor => {
                 self.ui.popover = if self.ui.popover == PopoverKind::PdfColorPicker {
@@ -4609,11 +4758,13 @@ impl WindowState {
             }
             HitRegion::PdfTool(id) => {
                 if let Some(ref mut pdf) = self.active_tab_mut().pdf {
+                    pdf.commit_active_text_box();
                     pdf.tool = match id {
                         1 => crate::pdf_viewer::PdfTool::Pen,
                         2 => crate::pdf_viewer::PdfTool::Highlight,
                         3 => crate::pdf_viewer::PdfTool::Rect,
-                        4 => crate::pdf_viewer::PdfTool::Eraser,
+                        4 => crate::pdf_viewer::PdfTool::Text,
+                        5 => crate::pdf_viewer::PdfTool::Eraser,
                         _ => crate::pdf_viewer::PdfTool::Hand,
                     };
                 }
@@ -4675,22 +4826,89 @@ impl WindowState {
             }
             HitRegion::PdfPrevPage | HitRegion::PdfNextPage => {
                 let is_next = matches!(hit, HitRegion::PdfNextPage);
-                let mut target_scroll = None;
-                if let Some(ref mut pdf) = self.active_tab_mut().pdf {
+                let target_pg = self.active_tab_mut().pdf.as_mut().map(|pdf| {
+                    pdf.commit_active_text_box();
                     let next_p = if is_next {
                         (pdf.current_page + 1).min(pdf.page_count.saturating_sub(1))
                     } else {
                         pdf.current_page.saturating_sub(1)
                     };
                     pdf.current_page = next_p;
-                    let (pls, _) = crate::pdf_painter::pdf_page_placements(pdf, &pdf_pane);
-                    if let Some(pl) = pls.iter().find(|p| p.page_idx == next_p) {
-                        target_scroll = Some((pl.y_doc - 12.0).max(0.0) as f64);
+                    next_p
+                });
+                if let Some(pg) = target_pg {
+                    self.scroll_to_pdf_page(pg);
+                }
+                self.request_redraw();
+            }
+            HitRegion::PdfRotatePage => {
+                let mut rot_info = None;
+                if let Some(ref mut pdf) = self.active_tab_mut().pdf {
+                    pdf.commit_active_text_box();
+                    pdf.rotate_current_page();
+                    let pg = pdf.current_page;
+                    let deg = pdf.page_rotation(pg);
+                    rot_info = Some((pg, deg));
+                }
+                if let Some((pg, deg)) = rot_info {
+                    self.scroll_to_pdf_page(pg);
+                    self.show_toast(format!("Rotated page {} to {deg}°", pg + 1));
+                }
+            }
+            HitRegion::PdfThumbToggle => {
+                if let Some(ref mut pdf) = self.active_tab_mut().pdf {
+                    pdf.show_thumbs = !pdf.show_thumbs;
+                }
+                self.request_redraw();
+            }
+            HitRegion::PdfThumbPage(pg) => {
+                if let Some(ref mut pdf) = self.active_tab_mut().pdf {
+                    pdf.commit_active_text_box();
+                    pdf.current_page = pg.min(pdf.page_count.saturating_sub(1));
+                }
+                self.scroll_to_pdf_page(pg);
+                self.request_redraw();
+            }
+            HitRegion::PdfSearchToggle => {
+                let mut open_now = false;
+                if let Some(ref mut pdf) = self.active_tab_mut().pdf {
+                    pdf.commit_active_text_box();
+                    pdf.search_open = !pdf.search_open;
+                    open_now = pdf.search_open;
+                    if !open_now {
+                        pdf.search_hits.clear();
+                        pdf.active_search_hit = None;
+                    } else if !pdf.search_query.is_empty() && pdf.search_hits.is_empty() {
+                        pdf.run_search();
                     }
                 }
-                if let Some(sc) = target_scroll {
-                    self.active_tab_mut().scroll_px = sc;
-                    self.active_tab_mut().target_scroll_px = sc;
+                if open_now {
+                    self.scroll_to_pdf_current_page();
+                    self.ensure_caret_visible();
+                }
+                self.request_redraw();
+            }
+            HitRegion::PdfSearchInput => {
+                if let Some(ref mut pdf) = self.active_tab_mut().pdf {
+                    pdf.commit_active_text_box();
+                    pdf.search_open = true;
+                }
+                self.ensure_caret_visible();
+                self.request_redraw();
+            }
+            HitRegion::PdfSearchPrev | HitRegion::PdfSearchNext => {
+                let delta = if matches!(hit, HitRegion::PdfSearchNext) { 1 } else { -1 };
+                if let Some(ref mut pdf) = self.active_tab_mut().pdf {
+                    pdf.step_search(delta);
+                }
+                self.scroll_to_pdf_current_page();
+                self.request_redraw();
+            }
+            HitRegion::PdfSearchClose => {
+                if let Some(ref mut pdf) = self.active_tab_mut().pdf {
+                    pdf.search_open = false;
+                    pdf.search_hits.clear();
+                    pdf.active_search_hit = None;
                 }
                 self.request_redraw();
             }
@@ -4709,21 +4927,46 @@ impl WindowState {
                 }
             }
             HitRegion::PdfSaveAnnotated => {
+                if let Some(ref mut pdf) = self.active_tab_mut().pdf {
+                    pdf.commit_active_text_box();
+                }
                 let data = self.active_tab().pdf.as_ref().map(|p| {
-                    (p.path.clone(), p.page_sizes.clone(), p.annots.clone())
+                    (p.path.clone(), p.page_sizes.clone(), p.annots.clone(), p.page_rotations.clone())
                 });
-                if let Some((src, sizes, annots)) = data {
+                if let Some((src, sizes, annots, rots)) = data {
                     if let Some(dst) = self.dialog_save_pdf_path(
                         src.file_stem().and_then(|s| s.to_str()).unwrap_or("annotated"),
                     ) {
-                        match crate::pdf_viewer::save_annotated_pdf_incremental(&src, &dst, &sizes, &annots) {
-                            Ok(n) => self.show_toast(format!("Saved PDF with {n} native annotations")),
+                        match crate::pdf_viewer::save_annotated_pdf_incremental(&src, &dst, &sizes, &annots, &rots) {
+                            Ok(n) => self.show_toast(format!("Saved PDF with {n} native edits")),
                             Err(e) => self.show_toast(e),
                         }
                     }
                 }
             }
             _ => {}
+        }
+    }
+
+    fn scroll_to_pdf_page(&mut self, page_idx: u32) {
+        let m = self.painter.last_metrics;
+        let pdf_pane = m.pdf_pane(self.ui.width);
+        let target_scroll = self.active_tab().pdf.as_ref().and_then(|pdf| {
+            let (pls, _) = crate::pdf_painter::pdf_page_placements(pdf, &pdf_pane);
+            pls.into_iter()
+                .find(|p| p.page_idx == page_idx)
+                .map(|pl| (pl.y_doc - 12.0).max(0.0) as f64)
+        });
+        if let Some(sc) = target_scroll {
+            let tab = self.active_tab_mut();
+            tab.scroll_px = sc;
+            tab.target_scroll_px = sc;
+        }
+    }
+
+    fn scroll_to_pdf_current_page(&mut self) {
+        if let Some(pg) = self.active_tab().pdf.as_ref().map(|p| p.current_page) {
+            self.scroll_to_pdf_page(pg);
         }
     }
 

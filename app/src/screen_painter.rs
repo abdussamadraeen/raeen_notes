@@ -2918,6 +2918,26 @@ impl ScreenPainter {
                     pdf_page_bmps.push((pl.page_idx, bmp));
                 }
             }
+            if pdf.show_thumbs {
+                let (_, thumbs) = crate::pdf_painter::pdf_thumbs_strip_rects(pdf, &pdf_pane);
+                for (_, pg) in thumbs {
+                    if pdf_page_bmps.iter().any(|(idx, _)| *idx == pg) {
+                        continue;
+                    }
+                    if let Some((bmp, _, _)) = unsafe {
+                        crate::pdf_painter::ensure_pdf_page_bitmap(
+                            dc,
+                            &mut self.pdf_page_cache,
+                            &pdf.path,
+                            &pdf.doc_hash,
+                            pg,
+                            240,
+                        )
+                    } {
+                        pdf_page_bmps.push((pg, bmp));
+                    }
+                }
+            }
         }
 
         // Put GPU temporarily back if draw_vault_drawer needs `self.get_or_load_image` -> wait:
@@ -2975,6 +2995,7 @@ impl ScreenPainter {
                     &pdf_page_bmps,
                     self.dpi / 96.0,
                     ui.hover_region,
+                    ui.caret_visible,
                 );
             } else {
                 let sheet_col = if theme.kind.is_dark() {

@@ -21,7 +21,18 @@ pub enum PdfTool {
     Pen,
     Highlight,
     Rect,
+    Text,
     Eraser,
+}
+
+/// One recognized word hit inside a PDF page for in-memory Ctrl+F search.
+#[derive(Clone, Debug)]
+pub struct PdfSearchHit {
+    pub page_idx: u32,
+    pub x_pt: f32,
+    pub y_pt: f32,
+    pub w_pt: f32,
+    pub h_pt: f32,
 }
 
 pub const PDF_INK_PALETTE: &[u32] = &[
@@ -43,8 +54,10 @@ pub enum PdfAnnot {
         color_rgb: u32,
         width_pt: f32,
         alpha: f32,
-        /// Normalized coordinates in page point space `[0..w_pt, 0..h_pt]`.
+        /// Normalized coordinates in unrotated page point space `[0..w_pt, 0..h_pt]`.
         points: Vec<(f32, f32)>,
+        /// Optional per-point calligraphic widths; empty uses uniform `width_pt`.
+        widths: Vec<f32>,
     },
     Rect {
         color_rgb: u32,
@@ -54,6 +67,15 @@ pub enum PdfAnnot {
         y0: f32,
         x1: f32,
         y1: f32,
+    },
+    Text {
+        color_rgb: u32,
+        font_pt: f32,
+        alpha: f32,
+        x_pt: f32,
+        y_pt: f32,
+        w_pt: f32,
+        text: String,
     },
 }
 
@@ -81,9 +103,23 @@ pub struct PdfTabState {
     pub annots: HashMap<u32, Vec<PdfAnnot>>,
     pub redo_stack: HashMap<u32, Vec<PdfAnnot>>,
     pub active_annot: Option<(u32, PdfAnnot)>,
+    pub active_stroke_started: std::time::Instant,
+    pub active_times_ms: Vec<f64>,
     pub last_erase_pt: Option<(u32, f32, f32)>,
     pub current_page: u32,
     pub dirty_annots: bool,
+    /// Per-page clockwise rotation override (`0`, `90`, `180`, `270`).
+    pub page_rotations: HashMap<u32, u16>,
+    /// In-place editable PDF text box `(page_idx, x_pt, y_pt, font_pt, text)`.
+    pub active_text_box: Option<(u32, f32, f32, f32, String)>,
+    /// Whether the left miniature page thumbnail rail is visible.
+    pub show_thumbs: bool,
+    /// Inline PDF text search bar state (powered by in-memory Windows OCR word boxes).
+    pub search_open: bool,
+    pub search_query: String,
+    pub search_hits: Vec<PdfSearchHit>,
+    pub active_search_hit: Option<usize>,
+    pub page_ocr_cache: HashMap<u32, Vec<crate::ocr_pdf::OcrWordBox>>,
 }
 
 impl PdfTabState {
@@ -131,9 +167,19 @@ impl PdfTabState {
             annots: HashMap::new(),
             redo_stack: HashMap::new(),
             active_annot: None,
+            active_stroke_started: std::time::Instant::now(),
+            active_times_ms: Vec::new(),
             last_erase_pt: None,
             current_page: 0,
             dirty_annots: false,
+            page_rotations: HashMap::new(),
+            active_text_box: None,
+            show_thumbs: false,
+            search_open: false,
+            search_query: String::new(),
+            search_hits: Vec::new(),
+            active_search_hit: None,
+            page_ocr_cache: HashMap::new(),
         };
         st.load_sidecar_annots();
         Ok(st)
@@ -184,6 +230,7 @@ impl PdfTabState {
                             width_pt,
                             alpha,
                             points,
+                            widths,
                         } => {
                             o.insert("t".into(), Json::Str("s".into()));
                             o.insert("c".into(), Json::Int(*color_rgb as i64));
@@ -196,6 +243,11 @@ impl PdfTabState {
                                 })
                                 .collect();
                             o.insert("p".into(), Json::Arr(pts));
+                            if !widths.is_empty() {
+                                let ws: Vec<Json> =
+                                    widths.iter().map(|&w| Json::Num(w as f64)).collect();
+                                o.insert("ws".into(), Json::Arr(ws));
+                            }
                         }
                         PdfAnnot::Rect {
                             color_rgb,
@@ -215,11 +267,41 @@ impl PdfTabState {
                             o.insert("x1".into(), Json::Num(*x1 as f64));
                             o.insert("y1".into(), Json::Num(*y1 as f64));
                         }
+                        PdfAnnot::Text {
+                            color_rgb,
+                            font_pt,
+                            alpha,
+                            x_pt,
+                            y_pt,
+                            w_pt,
+                            text,
+                        } => {
+                            o.insert("t".into(), Json::Str("x".into()));
+                            o.insert("c".into(), Json::Int(*color_rgb as i64));
+                            o.insert("fs".into(), Json::Num(*font_pt as f64));
+                            o.insert("a".into(), Json::Num(*alpha as f64));
+                            o.insert("x".into(), Json::Num(*x_pt as f64));
+                            o.insert("y".into(), Json::Num(*y_pt as f64));
+                            o.insert("w".into(), Json::Num(*w_pt as f64));
+                            o.insert("s".into(), Json::Str(text.clone()));
+                        }
                     }
                     Json::Obj(o)
                 })
                 .collect();
             root.insert(pg.to_string(), Json::Arr(arr));
+        }
+        if !self.page_rotations.is_empty() {
+            let mut rots = Json::obj();
+            for (&pg, &rot) in &self.page_rotations {
+                let r = rot % 360;
+                if r != 0 {
+                    rots.insert(pg.to_string(), Json::Int(r as i64));
+                }
+            }
+            if !rots.is_empty() {
+                root.insert("_rot".into(), Json::Obj(rots));
+            }
         }
         let _ = fs::write(
             self.annot_store_path(),
@@ -236,6 +318,19 @@ impl PdfTabState {
             return;
         };
         for (k, v) in map {
+            if k == "_rot" {
+                if let Json::Obj(rmap) = v {
+                    for (rk, rv) in rmap {
+                        if let (Ok(pg), Some(deg)) = (rk.parse::<u32>(), rv.as_i64()) {
+                            let d = (deg.rem_euclid(360)) as u16;
+                            if d == 90 || d == 180 || d == 270 {
+                                self.page_rotations.insert(pg, d);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             let Ok(pg) = k.parse::<u32>() else { continue };
             let Json::Arr(arr) = v else { continue };
             let mut list = Vec::new();
@@ -259,12 +354,20 @@ impl PdfTabState {
                             }
                         }
                     }
+                    let mut ws = Vec::new();
+                    if let Some(Json::Arr(wa)) = item.get("ws") {
+                        ws.extend(wa.iter().filter_map(json_num));
+                    }
+                    if ws.len() != pts.len() {
+                        ws.clear();
+                    }
                     if !pts.is_empty() {
                         list.push(PdfAnnot::Stroke {
                             color_rgb: c,
                             width_pt: w,
                             alpha: a,
                             points: pts,
+                            widths: ws,
                         });
                     }
                 } else if t == "r" {
@@ -282,6 +385,23 @@ impl PdfTabState {
                         x1,
                         y1,
                     });
+                } else if t == "x" {
+                    let fs = item.get("fs").and_then(json_num).unwrap_or(13.0);
+                    let x_pt = item.get("x").and_then(json_num).unwrap_or(36.0);
+                    let y_pt = item.get("y").and_then(json_num).unwrap_or(36.0);
+                    let w_pt = item.get("w").and_then(json_num).unwrap_or(220.0);
+                    let text = item.get("s").and_then(|x| x.as_str()).unwrap_or("").to_owned();
+                    if !text.trim().is_empty() {
+                        list.push(PdfAnnot::Text {
+                            color_rgb: c,
+                            font_pt: fs,
+                            alpha: a,
+                            x_pt,
+                            y_pt,
+                            w_pt,
+                            text,
+                        });
+                    }
                 }
             }
             if !list.is_empty() {
@@ -302,6 +422,9 @@ impl PdfTabState {
             }
             PdfTool::Pen => {
                 self.set_color_rgb(self.color_rgb);
+                self.active_stroke_started = std::time::Instant::now();
+                self.active_times_ms.clear();
+                self.active_times_ms.push(0.0);
                 self.active_annot = Some((
                     page_idx,
                     PdfAnnot::Stroke {
@@ -309,6 +432,7 @@ impl PdfTabState {
                         width_pt: w_base,
                         alpha: op,
                         points: vec![(px_pt, py_pt)],
+                        widths: vec![w_base],
                     },
                 ));
             }
@@ -321,6 +445,7 @@ impl PdfTabState {
                         width_pt: (w_base * 4.5).clamp(8.0, 36.0),
                         alpha: (0.30 * op).clamp(0.10, 0.70),
                         points: vec![(px_pt, py_pt)],
+                        widths: Vec::new(),
                     },
                 ));
             }
@@ -338,6 +463,11 @@ impl PdfTabState {
                         y1: py_pt,
                     },
                 ));
+            }
+            PdfTool::Text => {
+                self.commit_active_text_box();
+                let font_pt = (self.size_pt * 4.8).clamp(10.0, 32.0);
+                self.active_text_box = Some((page_idx, px_pt, py_pt, font_pt, String::new()));
             }
         }
     }
@@ -358,7 +488,12 @@ impl PdfTabState {
                 return;
             }
             match annot {
-                PdfAnnot::Stroke { points, .. } => {
+                PdfAnnot::Stroke {
+                    points,
+                    widths,
+                    width_pt,
+                    ..
+                } => {
                     if let Some(&(lx, ly)) = points.last() {
                         let d2 = (px_pt - lx) * (px_pt - lx) + (py_pt - ly) * (py_pt - ly);
                         if d2 < 2.0 * 2.0 {
@@ -371,11 +506,22 @@ impl PdfTabState {
                         (px_pt, py_pt)
                     };
                     points.push(stabilized);
+                    if !widths.is_empty() {
+                        self.active_times_ms
+                            .push(self.active_stroke_started.elapsed().as_secs_f64() * 1000.0);
+                        *widths = slate_core::compute_velocity_widths(
+                            points,
+                            &self.active_times_ms,
+                            *width_pt,
+                            slate_core::InkTool::Fountain,
+                        );
+                    }
                 }
                 PdfAnnot::Rect { x1, y1, .. } => {
                     *x1 = px_pt;
                     *y1 = py_pt;
                 }
+                PdfAnnot::Text { .. } => {}
             }
         }
     }
@@ -383,10 +529,16 @@ impl PdfTabState {
     pub fn end_draw(&mut self) {
         self.last_erase_pt = None;
         if let Some((pg, mut annot)) = self.active_annot.take() {
-            if let PdfAnnot::Stroke { ref mut points, .. } = annot {
+            if let PdfAnnot::Stroke {
+                ref mut points,
+                ref mut widths,
+                ..
+            } = annot
+            {
                 if self.tool == PdfTool::Pen && self.auto_shape && points.len() >= 5 {
                     if let Some(snapped) = slate_core::recognize_and_snap_shape(points) {
                         *points = snapped;
+                        widths.clear();
                     }
                 }
             }
@@ -395,6 +547,7 @@ impl PdfTabState {
                 PdfAnnot::Rect { x0, y0, x1, y1, .. } => {
                     (x1 - x0).abs() > 3.0 || (y1 - y0).abs() > 3.0
                 }
+                PdfAnnot::Text { text, .. } => !text.trim().is_empty(),
             };
             if valid {
                 self.redo_stack.remove(&pg);
@@ -405,6 +558,160 @@ impl PdfTabState {
         }
     }
 
+    pub fn commit_active_text_box(&mut self) {
+        let Some((pg, x_pt, y_pt, font_pt, text)) = self.active_text_box.take() else {
+            return;
+        };
+        let trimmed = text.trim_end().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        let (pw, _ph) = self.page_sizes.get(pg as usize).copied().unwrap_or((612.0, 792.0));
+        let w_pt = (pw - x_pt - 18.0).clamp(140.0, 260.0);
+        self.redo_stack.remove(&pg);
+        self.annots.entry(pg).or_default().push(PdfAnnot::Text {
+            color_rgb: self.color_rgb,
+            font_pt,
+            alpha: self.opacity.clamp(0.15, 1.0),
+            x_pt,
+            y_pt,
+            w_pt,
+            text: trimmed,
+        });
+        self.dirty_annots = true;
+        self.save_sidecar_annots();
+    }
+
+    pub fn page_rotation(&self, page_idx: u32) -> u16 {
+        self.page_rotations.get(&page_idx).copied().unwrap_or(0) % 360
+    }
+
+    pub fn displayed_page_size(&self, page_idx: u32) -> (f32, f32) {
+        let (w, h) = self.page_sizes.get(page_idx as usize).copied().unwrap_or((612.0, 792.0));
+        let rot = self.page_rotation(page_idx);
+        if rot == 90 || rot == 270 { (h, w) } else { (w, h) }
+    }
+
+    pub fn rotate_current_page(&mut self) {
+        let pg = self.current_page;
+        let next = (self.page_rotation(pg) + 90) % 360;
+        if next == 0 {
+            self.page_rotations.remove(&pg);
+        } else {
+            self.page_rotations.insert(pg, next);
+        }
+        self.dirty_annots = true;
+        self.save_sidecar_annots();
+    }
+
+    pub fn run_search(&mut self) {
+        let q = self.search_query.trim().to_ascii_lowercase();
+        self.search_hits.clear();
+        self.active_search_hit = None;
+        if q.is_empty() {
+            return;
+        }
+        let tokens: Vec<&str> = q.split_whitespace().collect();
+        if tokens.is_empty() {
+            return;
+        }
+
+        // Index current page first and lazily OCR uncached pages (capped at 20 uncached pages per pass).
+        let mut order: Vec<u32> = Vec::with_capacity(self.page_count as usize);
+        if self.current_page < self.page_count {
+            order.push(self.current_page);
+        }
+        for pg in 0..self.page_count {
+            if pg != self.current_page {
+                order.push(pg);
+            }
+        }
+        let mut uncached_used = 0usize;
+        for pg in order {
+            if !self.page_ocr_cache.contains_key(&pg) {
+                if uncached_used >= 20 {
+                    continue;
+                }
+                uncached_used += 1;
+                if let Ok(words) = ocr_pdf_page_words_in_memory(&self.path, pg) {
+                    self.page_ocr_cache.insert(pg, words);
+                }
+            }
+        }
+
+        for pg in 0..self.page_count {
+            let Some(words) = self.page_ocr_cache.get(&pg) else {
+                continue;
+            };
+            let (pw, ph) = self.page_sizes.get(pg as usize).copied().unwrap_or((612.0, 792.0));
+            if tokens.len() == 1 {
+                let needle = tokens[0];
+                for w in words {
+                    if w.text.to_ascii_lowercase().contains(needle) {
+                        self.search_hits.push(PdfSearchHit {
+                            page_idx: pg,
+                            x_pt: w.x_norm * pw,
+                            y_pt: w.y_norm * ph,
+                            w_pt: (w.w_norm * pw).max(6.0),
+                            h_pt: (w.h_norm * ph).max(6.0),
+                        });
+                    }
+                }
+            } else if words.len() >= tokens.len() {
+                for win in words.windows(tokens.len()) {
+                    let ok = win.iter().enumerate().all(|(i, w)| {
+                        let t = w.text.to_ascii_lowercase();
+                        if i == 0 || i + 1 == tokens.len() {
+                            t.contains(tokens[i])
+                        } else {
+                            t == tokens[i]
+                        }
+                    });
+                    if ok {
+                        let mut x0 = f32::MAX;
+                        let mut y0 = f32::MAX;
+                        let mut x1 = f32::MIN;
+                        let mut y1 = f32::MIN;
+                        for w in win {
+                            x0 = x0.min(w.x_norm * pw);
+                            y0 = y0.min(w.y_norm * ph);
+                            x1 = x1.max((w.x_norm + w.w_norm) * pw);
+                            y1 = y1.max((w.y_norm + w.h_norm) * ph);
+                        }
+                        self.search_hits.push(PdfSearchHit {
+                            page_idx: pg,
+                            x_pt: x0,
+                            y_pt: y0,
+                            w_pt: (x1 - x0).max(8.0),
+                            h_pt: (y1 - y0).max(8.0),
+                        });
+                    }
+                }
+            }
+        }
+        if !self.search_hits.is_empty() {
+            let first = self
+                .search_hits
+                .iter()
+                .position(|h| h.page_idx >= self.current_page)
+                .unwrap_or(0);
+            self.active_search_hit = Some(first);
+            self.current_page = self.search_hits[first].page_idx;
+        }
+    }
+
+    pub fn step_search(&mut self, delta: isize) {
+        let len = self.search_hits.len();
+        if len == 0 {
+            self.active_search_hit = None;
+            return;
+        }
+        let cur = self.active_search_hit.unwrap_or(0) as isize;
+        let next = (cur + delta).rem_euclid(len as isize) as usize;
+        self.active_search_hit = Some(next);
+        self.current_page = self.search_hits[next].page_idx;
+    }
+
     fn erase_segment(&mut self, page_idx: u32, ax: f32, ay: f32, bx: f32, by: f32) {
         let base_r = (self.size_pt * 2.0).clamp(8.0, 24.0);
         if let Some(list) = self.annots.get_mut(&page_idx) {
@@ -412,17 +719,17 @@ impl PdfTabState {
             let mut next = Vec::with_capacity(list.len());
             for a in list.drain(..) {
                 match a {
-                    PdfAnnot::Stroke { color_rgb, width_pt, alpha, points } => {
+                    PdfAnnot::Stroke { color_rgb, width_pt, alpha, points, widths } => {
                         let r = base_r + width_pt * 0.45;
-                        if let Some(frags) = slate_core::split_polyline_by_eraser(&points, &[], ax, ay, bx, by, r) {
+                        if let Some(frags) = slate_core::split_polyline_by_eraser(&points, &widths, ax, ay, bx, by, r) {
                             changed = true;
-                            for (pts, _) in frags {
-                                next.push(PdfAnnot::Stroke { color_rgb, width_pt, alpha, points: pts });
+                            for (pts, ws) in frags {
+                                next.push(PdfAnnot::Stroke { color_rgb, width_pt, alpha, points: pts, widths: ws });
                             }
                         } else if slate_core::stroke_hits_point(&points, bx, by, r) {
                             changed = true;
                         } else {
-                            next.push(PdfAnnot::Stroke { color_rgb, width_pt, alpha, points });
+                            next.push(PdfAnnot::Stroke { color_rgb, width_pt, alpha, points, widths });
                         }
                     }
                     PdfAnnot::Rect { color_rgb, alpha, filled, x0, y0, x1, y1 } => {
@@ -432,6 +739,15 @@ impl PdfTabState {
                             changed = true;
                         } else {
                             next.push(PdfAnnot::Rect { color_rgb, alpha, filled, x0, y0, x1, y1 });
+                        }
+                    }
+                    PdfAnnot::Text { color_rgb, font_pt, alpha, x_pt, y_pt, w_pt, text } => {
+                        let lines = text.lines().count().max(1) as f32;
+                        let h = lines * font_pt * 1.42 + 8.0;
+                        if bx >= x_pt - 6.0 && bx <= x_pt + w_pt + 6.0 && by >= y_pt - 6.0 && by <= y_pt + h {
+                            changed = true;
+                        } else {
+                            next.push(PdfAnnot::Text { color_rgb, font_pt, alpha, x_pt, y_pt, w_pt, text });
                         }
                     }
                 }
@@ -540,8 +856,30 @@ pub fn render_pdf_page_pbgra(
     Ok((pixels, bw, bh))
 }
 
-/// Runs free offline Windows OCR directly on an **in-memory** rendered PDF page (no PNG written!).
-pub fn ocr_pdf_page_in_memory(pdf_path: &Path, page_idx: u32) -> Result<String, String> {
+/// Maps an unrotated PDF page point `(x, y)` in `[0..w0, 0..h0]` to displayed rotated page space.
+pub fn unrot_to_disp_pt(x: f32, y: f32, w0: f32, h0: f32, rot: u16) -> (f32, f32) {
+    match rot % 360 {
+        90 => (h0 - y, x),
+        180 => (w0 - x, h0 - y),
+        270 => (y, w0 - x),
+        _ => (x, y),
+    }
+}
+
+/// Inverse of `unrot_to_disp_pt`: maps displayed rotated page point back to unrotated PDF space `[0..w0, 0..h0]`.
+pub fn disp_to_unrot_pt(dx: f32, dy: f32, w0: f32, h0: f32, rot: u16) -> (f32, f32) {
+    match rot % 360 {
+        90 => (dy, h0 - dx),
+        180 => (w0 - dx, h0 - dy),
+        270 => (w0 - dy, dx),
+        _ => (dx, dy),
+    }
+}
+
+fn render_pdf_page_software_bitmap(
+    pdf_path: &Path,
+    page_idx: u32,
+) -> Result<windows::Graphics::Imaging::SoftwareBitmap, String> {
     let doc = load_winrt_pdf(pdf_path)?;
     let page = doc
         .GetPage(page_idx)
@@ -565,16 +903,30 @@ pub fn ocr_pdf_page_in_memory(pdf_path: &Path, page_idx: u32) -> Result<String, 
         .map_err(|e| format!("decode stream: {e}"))?
         .join()
         .map_err(|e| format!("decode wait: {e}"))?;
-    let bmp = decoder
+    decoder
         .GetSoftwareBitmapAsync()
         .map_err(|e| format!("bitmap: {e}"))?
         .join()
-        .map_err(|e| format!("bitmap wait: {e}"))?;
+        .map_err(|e| format!("bitmap wait: {e}"))
+}
+
+/// Runs free offline Windows OCR directly on an **in-memory** rendered PDF page (no PNG written!).
+pub fn ocr_pdf_page_in_memory(pdf_path: &Path, page_idx: u32) -> Result<String, String> {
+    let bmp = render_pdf_page_software_bitmap(pdf_path, page_idx)?;
     crate::ocr_pdf::ocr_software_bitmap(&bmp)
 }
 
+/// Runs free offline Windows OCR on an in-memory rendered PDF page and returns normalized word bounding boxes.
+pub fn ocr_pdf_page_words_in_memory(
+    pdf_path: &Path,
+    page_idx: u32,
+) -> Result<Vec<crate::ocr_pdf::OcrWordBox>, String> {
+    let bmp = render_pdf_page_software_bitmap(pdf_path, page_idx)?;
+    crate::ocr_pdf::ocr_software_bitmap_words(&bmp)
+}
+
 /// PdfCraft-inspired pure-Rust **ISO 32000 incremental PDF update** writer!
-/// Appends real `/Ink` and `/Square` annotation dictionaries + updated page `/Annots`
+/// Appends real `/Ink`, `/Square`, `/FreeText` annotation dictionaries + page `/Annots` / `/Rotate`
 /// right after the original PDF bytes (`original_bytes[..]` stays 100% untouched!).
 /// Edge, Chrome, Adobe Acrobat, and mobile PDF viewers display them natively.
 pub fn save_annotated_pdf_incremental(
@@ -582,6 +934,7 @@ pub fn save_annotated_pdf_incremental(
     dst_pdf: &Path,
     page_sizes: &[(f32, f32)],
     annots_by_page: &HashMap<u32, Vec<PdfAnnot>>,
+    rotations: &HashMap<u32, u16>,
 ) -> Result<usize, String> {
     let orig = fs::read(src_pdf).map_err(|e| format!("read source PDF failed: {e}"))?;
     let text = String::from_utf8_lossy(&orig);
@@ -613,14 +966,38 @@ pub fn save_annotated_pdf_incremental(
     let mut new_objs: Vec<(u32, usize)> = Vec::new();
     let mut total_written = 0usize;
 
-    let mut sorted_pages: Vec<u32> = annots_by_page.keys().copied().collect();
+    let mut sorted_pages: Vec<u32> = annots_by_page
+        .keys()
+        .chain(rotations.keys())
+        .copied()
+        .collect();
     sorted_pages.sort_unstable();
+    sorted_pages.dedup();
+
+    let has_text_annots = annots_by_page
+        .values()
+        .flatten()
+        .any(|a| matches!(a, PdfAnnot::Text { .. }));
+    let font_id = if has_text_annots {
+        let fid = next_id;
+        next_id += 1;
+        let off = out.len();
+        out.extend_from_slice(
+            format!(
+                "{fid} 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n"
+            )
+            .as_bytes(),
+        );
+        new_objs.push((fid, off));
+        Some(fid)
+    } else {
+        None
+    };
 
     for pg_idx in sorted_pages {
-        let Some(items) = annots_by_page.get(&pg_idx) else {
-            continue;
-        };
-        if items.is_empty() {
+        let items: &[PdfAnnot] = annots_by_page.get(&pg_idx).map(|v| v.as_slice()).unwrap_or(&[]);
+        let rot = rotations.get(&pg_idx).copied().unwrap_or(0) % 360;
+        if items.is_empty() && rot == 0 {
             continue;
         }
         let Some(&(page_obj_id, page_obj_gen)) = page_refs.get(pg_idx as usize) else {
@@ -640,6 +1017,7 @@ pub fn save_annotated_pdf_incremental(
                     width_pt,
                     alpha,
                     points,
+                    ..
                 } => {
                     // Convert points to PDF bottom-left user space & include Catmull-Rom
                     // cubic control points in tight `/Rect` (modeled after PdfCraft `ink_bounds`).
@@ -782,6 +1160,54 @@ pub fn save_annotated_pdf_incremental(
                     );
                     ((aid, annot_obj), (ap_id, ap_obj))
                 }
+                PdfAnnot::Text {
+                    color_rgb,
+                    font_pt,
+                    alpha,
+                    x_pt,
+                    y_pt,
+                    w_pt,
+                    text: body,
+                } => {
+                    let fid = font_id.unwrap_or(1);
+                    let wrapped = wrap_pdf_text_lines(body, *w_pt, *font_pt);
+                    let line_h = font_pt * 1.32;
+                    let box_h = (wrapped.len().max(1) as f32) * line_h + 6.0;
+                    let top_y = (ph - *y_pt).clamp(10.0, ph);
+                    let bot_y = (top_y - box_h).max(0.0);
+                    let rect = [x_pt.max(0.0), bot_y, x_pt.max(0.0) + w_pt.max(40.0), top_y];
+                    let (r, g, b) = rgb_f32(*color_rgb);
+
+                    let mut stream = String::new();
+                    stream.push_str(&format!(
+                        "q /GS0 gs BT /F1 {font_pt:.2} Tf {r:.3} {g:.3} {b:.3} rg\n"
+                    ));
+                    for (li, line) in wrapped.iter().enumerate() {
+                        let baseline_y = top_y - 3.0 - font_pt - (li as f32) * line_h;
+                        let escaped = pdf_escape_winansi(line);
+                        stream.push_str(&format!(
+                            "1 0 0 1 {:.2} {:.2} Tm ({escaped}) Tj\n",
+                            rect[0] + 2.0,
+                            baseline_y
+                        ));
+                    }
+                    stream.push_str("ET Q\n");
+
+                    let ap_id = next_id;
+                    next_id += 1;
+                    let ap_obj = format!(
+                        "{ap_id} 0 obj\n<< /Type /XObject /Subtype /Form /FormType 1 /BBox [{:.2} {:.2} {:.2} {:.2}] /Resources << /Font << /F1 {fid} 0 R >> /ExtGState << /GS0 << /Type /ExtGState /CA {alpha:.2} /ca {alpha:.2} >> >> >> /Length {} >>\nstream\n{stream}endstream\nendobj\n",
+                        rect[0], rect[1], rect[2], rect[3], stream.len()
+                    );
+                    let full_esc = pdf_escape_winansi(body);
+                    let aid = next_id;
+                    next_id += 1;
+                    let annot_obj = format!(
+                        "{aid} 0 obj\n<< /Type /Annot /Subtype /FreeText /Rect [{:.2} {:.2} {:.2} {:.2}] /Contents ({full_esc}) /DA (/F1 {font_pt:.2} Tf {r:.3} {g:.3} {b:.3} rg) /C [{r:.3} {g:.3} {b:.3}] /CA {alpha:.2} /BS << /W 0 >> /AP << /N {ap_id} 0 R >> /F 4 >>\nendobj\n",
+                        rect[0], rect[1], rect[2], rect[3]
+                    );
+                    ((aid, annot_obj), (ap_id, ap_obj))
+                }
             };
             let ap_off = out.len();
             out.extend_from_slice(ap_stream_obj.1.as_bytes());
@@ -794,8 +1220,18 @@ pub fn save_annotated_pdf_incremental(
             total_written += 1;
         }
 
-        // Write updated page dictionary with appended /Annots (incremental override!)
-        let patched_dict = replace_or_insert_annots(&orig_page_dict, &annot_refs_str.join(" "));
+        // Write updated page dictionary with appended /Annots and/or /Rotate (incremental override!)
+        let mut patched_dict = if !items.is_empty() {
+            replace_or_insert_annots(&orig_page_dict, &annot_refs_str.join(" "))
+        } else {
+            orig_page_dict.clone()
+        };
+        if rot > 0 {
+            patched_dict = replace_or_insert_rotate(&patched_dict, rot);
+            if items.is_empty() {
+                total_written += 1;
+            }
+        }
         let p_offset = out.len();
         out.extend_from_slice(
             format!("{page_obj_id} {page_obj_gen} obj\n{patched_dict}\nendobj\n").as_bytes(),
@@ -994,6 +1430,80 @@ fn replace_or_insert_annots(page_dict: &str, refs_joined: &str) -> String {
     page_dict.to_owned()
 }
 
+fn replace_or_insert_rotate(page_dict: &str, rot: u16) -> String {
+    if let Some(pos) = page_dict.find("/Rotate") {
+        let rest = &page_dict[pos + 7..];
+        let mut end = pos + 7;
+        let bytes = rest.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'-') {
+            i += 1;
+        }
+        end += i;
+        let mut s = String::new();
+        s.push_str(&page_dict[..pos]);
+        s.push_str(&format!("/Rotate {rot}"));
+        s.push_str(&page_dict[end..]);
+        return s;
+    }
+    if let Some(end) = page_dict.rfind(">>") {
+        let mut s = String::new();
+        s.push_str(&page_dict[..end]);
+        s.push_str(&format!(" /Rotate {rot} >>"));
+        return s;
+    }
+    page_dict.to_owned()
+}
+
+fn pdf_escape_winansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '(' => out.push_str("\\("),
+            ')' => out.push_str("\\)"),
+            '\r' => {}
+            '\n' => out.push_str("\\n"),
+            c if (' '..='~').contains(&c) => out.push(c),
+            c if (c as u32) <= 0xFF => out.push_str(&format!("\\{:03o}", c as u32)),
+            _ => out.push('?'),
+        }
+    }
+    out
+}
+
+fn wrap_pdf_text_lines(text: &str, w_pt: f32, font_pt: f32) -> Vec<String> {
+    let max_chars = ((w_pt / (font_pt * 0.54)).floor() as usize).max(10);
+    let mut lines = Vec::new();
+    for raw in text.lines() {
+        if raw.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        let mut cur = String::new();
+        for word in raw.split_whitespace() {
+            let need = if cur.is_empty() { word.len() } else { cur.len() + 1 + word.len() };
+            if !cur.is_empty() && need > max_chars {
+                lines.push(std::mem::take(&mut cur));
+            }
+            if !cur.is_empty() {
+                cur.push(' ');
+            }
+            cur.push_str(word);
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+        }
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1016,16 +1526,18 @@ mod tests {
                     width_pt: 2.5,
                     alpha: 1.0,
                     points: vec![(100.0, 100.0), (160.0, 118.0), (220.0, 140.0)],
+                    widths: vec![2.3, 2.5, 2.4],
                 },
                 PdfAnnot::Stroke {
                     color_rgb: 0xF59E0B,
                     width_pt: 14.0,
                     alpha: 0.30,
                     points: vec![(80.0, 200.0), (180.0, 200.0), (260.0, 204.0)],
+                    widths: Vec::new(),
                 },
             ],
         );
-        let n = save_annotated_pdf_incremental(&src, &dst, &[(612.0, 792.0)], &annots).unwrap();
+        let n = save_annotated_pdf_incremental(&src, &dst, &[(612.0, 792.0)], &annots, &HashMap::new()).unwrap();
         assert_eq!(n, 2);
 
         let saved = fs::read(&dst).unwrap();
@@ -1038,6 +1550,48 @@ mod tests {
         assert!(saved_s.contains(" c\n"), "smooth Catmull-Rom cubic Bezier operator missing");
         assert!(saved_s.contains("/Prev 190"));
         assert!(saved_s.contains("/Annots [5 0 R 7 0 R]"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_pdf_save_writes_freetext_and_rotate() {
+        let base_pdf = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\nxref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \ntrailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n190\n%%EOF\n";
+        let dir = std::env::temp_dir().join(format!("slate_pdf_ft_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let src = dir.join("orig.pdf");
+        let dst = dir.join("out.pdf");
+        fs::write(&src, base_pdf).unwrap();
+
+        let mut annots = HashMap::new();
+        annots.insert(
+            0u32,
+            vec![PdfAnnot::Text {
+                color_rgb: 0x2563EB,
+                font_pt: 14.0,
+                alpha: 1.0,
+                x_pt: 72.0,
+                y_pt: 120.0,
+                w_pt: 200.0,
+                text: "Hello Raeen PDF!".to_owned(),
+            }],
+        );
+        let mut rots = HashMap::new();
+        rots.insert(0u32, 90u16);
+        let n = save_annotated_pdf_incremental(&src, &dst, &[(612.0, 792.0)], &annots, &rots).unwrap();
+        assert_eq!(n, 1);
+
+        let saved_s = String::from_utf8(fs::read(&dst).unwrap()).unwrap();
+        assert!(saved_s.contains("/BaseFont /Helvetica"));
+        assert!(saved_s.contains("/Subtype /FreeText"));
+        assert!(saved_s.contains("(Hello Raeen PDF!) Tj"));
+        assert!(saved_s.contains("/Rotate 90"));
+
+        // Verify rotation round-trips identically for all 4 quadrants.
+        for rot in [0u16, 90, 180, 270] {
+            let (dx, dy) = unrot_to_disp_pt(123.5, 456.25, 612.0, 792.0, rot);
+            let (rx, ry) = disp_to_unrot_pt(dx, dy, 612.0, 792.0, rot);
+            assert!((rx - 123.5).abs() < 0.001 && (ry - 456.25).abs() < 0.001);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }
