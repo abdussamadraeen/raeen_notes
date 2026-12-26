@@ -468,6 +468,9 @@ pub struct UiSnapshot {
     pub pending_bold: bool,
     pub pending_italic: bool,
     pub pending_highlight: bool,
+    pub focus_mode: bool,
+    pub selecting: bool,
+    pub hover_sel_btn: Option<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

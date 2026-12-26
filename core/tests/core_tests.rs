@@ -518,6 +518,7 @@ fn shared_themes_commands_ink_rich_doc_and_vault_fs() {
     // Commands & templates registry
     let reg = slate_core::commands_registry_json();
     assert!(reg.contains("\"table\"") && reg.contains("\"meeting\"") && reg.contains("\"export_pdf\""));
+    assert!(reg.contains("\"focus_mode\"") && reg.matches("\"id\":\"quick_capture\"").count() == 1);
     let tbl = slate_core::slash_expansion("table", "2026-12-24").unwrap();
     assert!(tbl.contains("|     |     |     |") && !tbl.contains("Column 1"));
     assert!(!slate_core::build_markdown_table(3, 3).contains("Col 1"));

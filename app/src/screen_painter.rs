@@ -183,6 +183,7 @@ pub(crate) struct RichDocLayout {
 }
 
 pub(crate) enum RichHitResult {
+    SelectionFmt { btn: u8 },
     TextByte { byte_pos: usize },
     TaskCheckbox { line_idx: usize },
     Image { line_idx: usize, path: PathBuf },
@@ -596,6 +597,9 @@ struct GpuPipeline {
     md_text_brush: ID2D1SolidColorBrush,
     md_code_brush: ID2D1SolidColorBrush,
     md_link_brush: ID2D1SolidColorBrush,
+    md_marker_brush: ID2D1SolidColorBrush,
+    md_quote_brush: ID2D1SolidColorBrush,
+    md_fence_brush: ID2D1SolidColorBrush,
     round_stroke: Option<ID2D1StrokeStyle>,
 }
 
@@ -780,6 +784,9 @@ impl ScreenPainter {
             let md_text_brush = dc.CreateSolidColorBrush(&self.theme.text, None)?;
             let md_code_brush = dc.CreateSolidColorBrush(&self.theme.md_code, None)?;
             let md_link_brush = dc.CreateSolidColorBrush(&self.theme.md_link, None)?;
+            let md_marker_brush = dc.CreateSolidColorBrush(&self.theme.md_marker, None)?;
+            let md_quote_brush = dc.CreateSolidColorBrush(&self.theme.md_quote, None)?;
+            let md_fence_brush = dc.CreateSolidColorBrush(&self.theme.md_fence, None)?;
             let round_stroke = ID2D1Factory::CreateStrokeStyle(
                 &self.d2d_factory,
                 &D2D1_STROKE_STYLE_PROPERTIES {
@@ -809,6 +816,9 @@ impl ScreenPainter {
                 md_text_brush,
                 md_code_brush,
                 md_link_brush,
+                md_marker_brush,
+                md_quote_brush,
+                md_fence_brush,
                 round_stroke,
             })
         }
@@ -824,6 +834,9 @@ impl ScreenPainter {
                     gpu.md_text_brush.SetColor(&self.theme.text);
                     gpu.md_code_brush.SetColor(&self.theme.md_code);
                     gpu.md_link_brush.SetColor(&self.theme.md_link);
+                    gpu.md_marker_brush.SetColor(&self.theme.md_marker);
+                    gpu.md_quote_brush.SetColor(&self.theme.md_quote);
+                    gpu.md_fence_brush.SetColor(&self.theme.md_fence);
                 }
             }
             self.layout_cache.clear();
@@ -2137,6 +2150,48 @@ impl ScreenPainter {
         Self::caret_doc_coords(tab, &doc, &m.primary, byte_pos, lh)
     }
 
+    pub(crate) fn selection_toolbar_buttons(
+        tab: &TabDoc,
+        doc: &RichDocLayout,
+        pane: &PaneRect,
+        ui: &UiSnapshot,
+        line_h: f32,
+    ) -> Option<([f32; 4], [([f32; 4], u8); 6])> {
+        if ui.selecting
+            || tab.read_only
+            || ui.overlay != OverlayKind::None
+            || ui.popover != PopoverKind::None
+            || ui.context_menu.open
+            || ui.selected_media_line.is_some()
+            || pane.w < 240.0
+        {
+            return None;
+        }
+        let (sel_s, sel_e) = tab.selection_range()?;
+        let (x0, y0_doc, h0) = Self::caret_doc_coords(tab, doc, pane, sel_s, line_h);
+        let (x1, y1_doc, _) = Self::caret_doc_coords(tab, doc, pane, sel_e, line_h);
+        let scroll_y = tab.scroll_px as f32;
+        let sel_screen_y = pane.y + y0_doc - scroll_y;
+        if sel_screen_y + h0 < pane.y - 4.0 || sel_screen_y > pane.y + pane.h - 8.0 {
+            return None;
+        }
+        let mid_x = if (y1_doc - y0_doc).abs() < 4.0 { (x0 + x1) * 0.5 } else { x0 + 60.0 };
+        let pw = 178.0f32;
+        let ph = 30.0f32;
+        let px = (mid_x - pw * 0.5).clamp(pane.x + 10.0, (pane.x + pane.w - pw - 10.0).max(pane.x + 10.0));
+        let above_y = sel_screen_y - ph - 8.0;
+        let py = if above_y >= pane.y + 8.0 {
+            above_y
+        } else {
+            (sel_screen_y + h0 + 6.0).min(pane.y + pane.h - ph - 8.0)
+        };
+        let mut btns = [([0.0; 4], 0u8); 6];
+        for i in 0..6u8 {
+            btns[i as usize] = ([px + 5.0 + i as f32 * 28.0, py + 3.0, 26.0, 24.0], i);
+        }
+        Some(([px, py, pw, ph], btns))
+    }
+
     fn hit_test_block_at_doc_xy(
         x: f32,
         doc_y: f32,
@@ -2349,45 +2404,6 @@ impl ScreenPainter {
         (Self::hit_test_block_at_doc_xy(target_x, target_y, blk, &pane, tab), target_x)
     }
 
-    /// Returns OS hover cursor kind (`0=Arrow, 1=IBeam, 2=Hand, 3=NWSE, 4=NESW, 5=WE, 6=NS`).
-    pub(crate) fn rich_hover_cursor(
-        &mut self,
-        x: f32,
-        y: f32,
-        tab: &TabDoc,
-        ui: &UiSnapshot,
-        vault_root: &Path,
-    ) -> u8 {
-        let Some(hit) = self.hit_test_rich_doc(x, y, tab, ui, vault_root) else {
-            return 0;
-        };
-        match hit {
-            RichHitResult::ImageHandle { handle, .. } => match handle {
-                0 | 4 => 3,
-                2 | 6 => 4,
-                3 | 7 => 5,
-                _ => 6,
-            },
-            RichHitResult::Image { .. }
-            | RichHitResult::ImageToolbar { .. }
-            | RichHitResult::CodeCopy { .. }
-            | RichHitResult::TaskCheckbox { .. }
-            | RichHitResult::Audio { .. }
-            | RichHitResult::Sketch { .. } => 2,
-            RichHitResult::TextByte { byte_pos } => {
-                let (li, col_b) = tab.engine.byte_to_line_col(byte_pos);
-                let ls = tab.engine.line_start_byte(li);
-                let le = tab.engine.line_end_byte(li, false);
-                let line_str = tab.engine.slice_to_string(ls, le);
-                if rich_link_at_line_byte(&line_str, col_b).is_some() {
-                    2
-                } else {
-                    1
-                }
-            }
-        }
-    }
-
     pub(crate) fn hit_test_rich_doc(
         &mut self,
         x: f32,
@@ -2403,6 +2419,15 @@ impl ScreenPainter {
             return None;
         }
         let scroll_y = tab.scroll_px as f32;
+
+        // Priority 0: Floating Selection Formatting Pill
+        if let Some((_pill, btns)) = Self::selection_toolbar_buttons(tab, &doc, &pane, ui, self.line_height()) {
+            for (br, btn_id) in btns {
+                if x >= br[0] && x <= br[0] + br[2] && y >= br[1] && y <= br[1] + br[3] {
+                    return Some(RichHitResult::SelectionFmt { btn: btn_id });
+                }
+            }
+        }
 
         // Priority 1: Active image resize handles & attached toolbar buttons
         if let Some(sel_line) = ui.selected_media_line {
@@ -2733,8 +2758,13 @@ impl ScreenPainter {
                             metrics.primary.h,
                         );
                     } else {
-                        dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
                         let active = &tabs[active_idx];
+                        let is_scrolling = (active.scroll_px - active.target_scroll_px).abs() > 0.5 || ui.dragging_scroll;
+                        dc.SetTextAntialiasMode(if is_scrolling {
+                            D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE
+                        } else {
+                            D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE
+                        });
                         let rich_top_line = if active.scroll_px > 48.0 {
                             let sy = active.scroll_px as f32 + 24.0;
                             doc.blocks.iter().find(|b| b.y_top + b.height > sy).map(|b| b.line_idx).unwrap_or(0)
@@ -2750,6 +2780,7 @@ impl ScreenPainter {
                             vault_root,
                             &metrics.primary,
                             doc,
+                            sheet_col,
                             &loaded_images,
                             &loaded_sketches,
                             playing_audio,
@@ -2784,7 +2815,12 @@ impl ScreenPainter {
                         dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                         self.draw_action_bar(dc, brush, rs, active, ui, vault_root, &metrics);
                     }
-                    dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+                    let is_scrolling = (active.scroll_line - active.target_scroll_line).abs() > 0.02 || ui.dragging_scroll;
+                    dc.SetTextAntialiasMode(if is_scrolling {
+                        D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE
+                    } else {
+                        D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE
+                    });
                     self.draw_source_pane(
                         dc,
                         brush,
@@ -3106,6 +3142,7 @@ impl ScreenPainter {
         _vault_root: &Path,
         pane: &PaneRect,
         doc: &RichDocLayout,
+        sheet_bg: D2D1_COLOR_F,
         loaded_images: &[Option<(ID2D1Bitmap1, u32, u32)>],
         loaded_sketches: &[Option<Vec<InkStroke>>],
         playing_audio: Option<&Path>,
@@ -3338,7 +3375,39 @@ impl ScreenPainter {
                             self.draw_ink_polyline(dc, brush, rs, &st.points, sx + 10.0, y + 8.0, scale, scale, hex(st.color_rgb, st.alpha), (st.width * scale).max(1.2));
                         }
                         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
-                        dc.PopAxisAlignedClip();
+                        // Floating Selection Formatting Pill (Craft / Notion quick style bar)
+        if let Some((pill, btns)) = Self::selection_toolbar_buttons(tab, doc, pane, ui, self.line_height()) {
+            self.fill_rounded(dc, brush, pill[0] + 1.0, pill[1] + 4.0, pill[2], pill[3], 9.0, theme.shadow);
+            self.fill_rounded(dc, brush, pill[0], pill[1], pill[2], pill[3], 9.0, theme.overlay_bg);
+            self.stroke_rounded(dc, brush, pill[0], pill[1], pill[2], pill[3], 9.0, theme.overlay_border, 1.0);
+            for (br, bid) in btns {
+                let hov = ui.hover_sel_btn == Some(bid);
+                if hov {
+                    self.fill_rounded(dc, brush, br[0], br[1], br[2], br[3], 6.0, theme.tab_hover_bg);
+                }
+                let col = if hov { theme.accent } else { theme.text_secondary };
+                match bid {
+                    0 => draw_icon(dc, brush, rs, IconKind::Bold, br[0] + br[2] * 0.5, br[1] + br[3] * 0.5, 12.5, col, 1.45),
+                    1 => draw_icon(dc, brush, rs, IconKind::Italic, br[0] + br[2] * 0.5, br[1] + br[3] * 0.5, 12.5, col, 1.45),
+                    2 => {
+                        self.fill_rounded(dc, brush, br[0] + 4.0, br[1] + 4.0, br[2] - 8.0, br[3] - 8.0, 4.0, theme.md_highlight_bg);
+                        if let Some(ref bfmt) = self.ui_bold_fmt {
+                            self.draw_ui_text(dc, brush, bfmt, "H", br[0], br[1], br[0] + br[2], br[1] + br[3], if hov { theme.accent } else { theme.text }, DWRITE_TEXT_ALIGNMENT_CENTER);
+                        }
+                    }
+                    3 => {
+                        if let Some(ref sfmt) = self.ui_small_fmt {
+                            self.draw_ui_text(dc, brush, sfmt, "S", br[0], br[1], br[0] + br[2], br[1] + br[3], col, DWRITE_TEXT_ALIGNMENT_CENTER);
+                        }
+                        self.fill_rect(dc, brush, br[0] + 7.0, br[1] + br[3] * 0.5, br[2] - 14.0, 1.2, col);
+                    }
+                    4 => draw_icon(dc, brush, rs, IconKind::Code, br[0] + br[2] * 0.5, br[1] + br[3] * 0.5, 13.0, col, 1.4),
+                    _ => draw_icon(dc, brush, rs, IconKind::Link, br[0] + br[2] * 0.5, br[1] + br[3] * 0.5, 12.5, col, 1.4),
+                }
+            }
+        }
+
+        dc.PopAxisAlignedClip();
                     }
                 }
                 BlockKind::Audio { path, label } => {
@@ -3550,6 +3619,23 @@ impl ScreenPainter {
                 }
             }
 
+            // Typora-grade Focus Mode: calmly dim blocks outside the active line/selection
+            if ui.focus_mode && blk.line_idx != caret_line && !matches!(blk.kind, BlockKind::Blank | BlockKind::Divider) {
+                let blk_full_end = tab.engine.line_end_byte(blk.line_idx, true);
+                let sel_touches = tab.selection_range().is_some_and(|(ss, se)| se > blk.line_start_b && ss < blk_full_end);
+                if !sel_touches {
+                    self.fill_rect(
+                        dc,
+                        brush,
+                        pane.text_x - 24.0,
+                        y - 1.0,
+                        pane.text_area_w + 48.0,
+                        blk.height + 2.0,
+                        D2D1_COLOR_F { a: 0.62, ..sheet_bg },
+                    );
+                }
+            }
+
             // Crisp, unmistakable caret synced with exact mapped position!
             if ui.focused && ui.caret_visible && blk.line_idx == caret_line {
                 if matches!(blk.kind, BlockKind::Image { .. } | BlockKind::MissingImage { .. } | BlockKind::Sketch { .. } | BlockKind::Audio { .. }) {
@@ -3600,6 +3686,38 @@ impl ScreenPainter {
                         _ => IconKind::Image,
                     };
                     draw_icon(dc, brush, rs, icon, br[0] + br[2] * 0.5, br[1] + br[3] * 0.5, 12.5, col, 1.35);
+                }
+            }
+        }
+
+        // Floating Selection Formatting Pill (Craft / Notion quick style bar)
+        if let Some((pill, btns)) = Self::selection_toolbar_buttons(tab, doc, pane, ui, self.line_height()) {
+            self.fill_rounded(dc, brush, pill[0] + 1.0, pill[1] + 4.0, pill[2], pill[3], 9.0, theme.shadow);
+            self.fill_rounded(dc, brush, pill[0], pill[1], pill[2], pill[3], 9.0, theme.overlay_bg);
+            self.stroke_rounded(dc, brush, pill[0], pill[1], pill[2], pill[3], 9.0, theme.overlay_border, 1.0);
+            for (br, bid) in btns {
+                let hov = ui.hover_sel_btn == Some(bid);
+                if hov {
+                    self.fill_rounded(dc, brush, br[0], br[1], br[2], br[3], 6.0, theme.tab_hover_bg);
+                }
+                let col = if hov { theme.accent } else { theme.text_secondary };
+                match bid {
+                    0 => draw_icon(dc, brush, rs, IconKind::Bold, br[0] + br[2] * 0.5, br[1] + br[3] * 0.5, 12.5, col, 1.45),
+                    1 => draw_icon(dc, brush, rs, IconKind::Italic, br[0] + br[2] * 0.5, br[1] + br[3] * 0.5, 12.5, col, 1.45),
+                    2 => {
+                        self.fill_rounded(dc, brush, br[0] + 4.0, br[1] + 4.0, br[2] - 8.0, br[3] - 8.0, 4.0, theme.md_highlight_bg);
+                        if let Some(ref bfmt) = self.ui_bold_fmt {
+                            self.draw_ui_text(dc, brush, bfmt, "H", br[0], br[1], br[0] + br[2], br[1] + br[3], if hov { theme.accent } else { theme.text }, DWRITE_TEXT_ALIGNMENT_CENTER);
+                        }
+                    }
+                    3 => {
+                        if let Some(ref sfmt) = self.ui_small_fmt {
+                            self.draw_ui_text(dc, brush, sfmt, "S", br[0], br[1], br[0] + br[2], br[1] + br[3], col, DWRITE_TEXT_ALIGNMENT_CENTER);
+                        }
+                        self.fill_rect(dc, brush, br[0] + 7.0, br[1] + br[3] * 0.5, br[2] - 14.0, 1.2, col);
+                    }
+                    4 => draw_icon(dc, brush, rs, IconKind::Code, br[0] + br[2] * 0.5, br[1] + br[3] * 0.5, 13.0, col, 1.4),
+                    _ => draw_icon(dc, brush, rs, IconKind::Link, br[0] + br[2] * 0.5, br[1] + br[3] * 0.5, 12.5, col, 1.4),
                 }
             }
         }
@@ -3946,7 +4064,7 @@ impl ScreenPainter {
 
     fn get_or_build_source_layout(
         &mut self,
-        dc: &ID2D1DeviceContext,
+        _dc: &ID2D1DeviceContext,
         tab: &TabDoc,
         line_idx: usize,
         wrap_w: f32,
@@ -3988,28 +4106,27 @@ impl ScreenPainter {
             let _ = layout.SetWordWrapping(if wrap_w > 0.0 { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP });
         }
         if do_md && !utf16.is_empty() {
-            let theme = self.theme;
-            for sp in md_spans_for_line(&text, in_fence) {
-                let len = sp.utf16_len.min((utf16.len() as u32).saturating_sub(sp.utf16_start));
-                if len == 0 { continue; }
-                let range = DWRITE_TEXT_RANGE { startPosition: sp.utf16_start, length: len };
-                let color = match sp.kind {
-                    SpanKind::Heading | SpanKind::Bold => {
-                        unsafe { let _ = layout.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range); }
-                        theme.md_heading
-                    }
-                    SpanKind::Italic => {
-                        unsafe { let _ = layout.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range); }
-                        theme.text
-                    }
-                    SpanKind::Marker => theme.md_marker,
-                    SpanKind::Code => theme.md_code,
-                    SpanKind::Quote => theme.md_quote,
-                    SpanKind::Link => theme.md_link,
-                    SpanKind::Fence => theme.md_fence,
-                };
-                if let Ok(b) = unsafe { dc.CreateSolidColorBrush(&color, None) } {
-                    unsafe { let _ = layout.SetDrawingEffect(&b, range); }
+            if let Some(ref gpu) = self.gpu {
+                for sp in md_spans_for_line(&text, in_fence) {
+                    let len = sp.utf16_len.min((utf16.len() as u32).saturating_sub(sp.utf16_start));
+                    if len == 0 { continue; }
+                    let range = DWRITE_TEXT_RANGE { startPosition: sp.utf16_start, length: len };
+                    let brush_ref = match sp.kind {
+                        SpanKind::Heading | SpanKind::Bold => {
+                            unsafe { let _ = layout.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range); }
+                            &gpu.md_heading_brush
+                        }
+                        SpanKind::Italic => {
+                            unsafe { let _ = layout.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range); }
+                            &gpu.md_text_brush
+                        }
+                        SpanKind::Marker => &gpu.md_marker_brush,
+                        SpanKind::Code => &gpu.md_code_brush,
+                        SpanKind::Quote => &gpu.md_quote_brush,
+                        SpanKind::Link => &gpu.md_link_brush,
+                        SpanKind::Fence => &gpu.md_fence_brush,
+                    };
+                    unsafe { let _ = layout.SetDrawingEffect(brush_ref, range); }
                 }
             }
         }

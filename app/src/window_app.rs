@@ -16,7 +16,7 @@ use slate_core::{
     CaseTransform, CoalesceKind, DisplayMap, HistoryTree, Json, LineEnding, MediaAlign, SafetyLog,
     SearchOptions, TextEngine,
 };
-use windows::core::{w, PCWSTR};
+use windows::core::{s, w, PCWSTR};
 use windows::Win32::Foundation::{HGLOBAL, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE,
@@ -28,7 +28,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
@@ -128,6 +128,7 @@ struct WindowState {
     anim_running: bool,
     anim_last_at: Option<Instant>,
     wal_timer_armed: bool,
+    last_hover_pos: (f32, f32),
     ipc_rx: mpsc::Receiver<IpcRequest>,
     index_rx: mpsc::Receiver<IndexDoneMsg>,
     index_tx: mpsc::Sender<IndexDoneMsg>,
@@ -282,6 +283,9 @@ pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
         pending_bold: false,
         pending_italic: false,
         pending_highlight: false,
+        focus_mode: false,
+        selecting: false,
+        hover_sel_btn: None,
     };
 
     let vault_root = paths.resolve_vault_dir(&settings);
@@ -306,6 +310,7 @@ pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
         anim_running: false,
         anim_last_at: None,
         wal_timer_armed: false,
+        last_hover_pos: (-1000.0, -1000.0),
         ipc_rx,
         index_rx,
         index_tx,
@@ -652,6 +657,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_MOUSELEAVE_MSG => {
             st.tracking_mouse = false;
+            st.last_hover_pos = (-1000.0, -1000.0);
+            st.ui.hover_sel_btn = None;
             st.ui.vtabs_hover = false;
             st.ui.hover_tab = None;
             st.ui.hover_tab_close = None;
@@ -703,6 +710,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             if st.dragging_sel || st.ui.dragging_scroll || st.dragging_splitter {
                 st.dragging_sel = false;
+                st.ui.selecting = false;
                 st.ui.dragging_scroll = false;
                 st.dragging_splitter = false;
                 unsafe { let _ = ReleaseCapture(); }
@@ -853,6 +861,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_CLOSE => {
+            if st.anim_running {
+                st.anim_running = false;
+                set_winmm_timer_period(false);
+            }
             unsafe {
                 let _ = KillTimer(Some(hwnd), TIMER_CARET);
                 let _ = KillTimer(Some(hwnd), TIMER_ANIM);
@@ -968,6 +980,7 @@ impl WindowState {
     fn ensure_anim_timer(&mut self) {
         if !self.anim_running {
             self.anim_running = true;
+            set_winmm_timer_period(true);
             self.anim_last_at = Some(Instant::now());
             unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 8, None); }
         }
@@ -1035,7 +1048,10 @@ impl WindowState {
         }
 
         if !keep_going {
-            self.anim_running = false;
+            if self.anim_running {
+                self.anim_running = false;
+                set_winmm_timer_period(false);
+            }
             self.anim_last_at = None;
             unsafe { let _ = KillTimer(Some(self.hwnd), TIMER_ANIM); }
         }
@@ -1227,11 +1243,13 @@ impl WindowState {
                     && y < self.painter.last_metrics.editor_bottom
                     && x < crate::vault_painter::vtabs_draw_width(&self.ui, self.ui.width)));
         self.ui.vtabs_hover = new_vtabs_hover;
+        let prev_sel_btn = self.ui.hover_sel_btn;
         let prev = (
             (self.ui.hover_tab, self.ui.hover_tab_close, self.ui.hover_new_tab, self.ui.hover_tab_nav, self.ui.hover_caption, self.ui.hover_scroll),
             (self.ui.hover_status, self.ui.vault.hover_card, self.ui.vault.hover_folder, self.ui.vault.hover_nav),
             (self.ui.table_pick, self.ui.hover_tooltip.map(|t| t.0), self.ui.hover_region),
         );
+        self.ui.hover_sel_btn = None;
         self.ui.hover_tab = None;
         self.ui.hover_tab_close = None;
         self.ui.hover_new_tab = false;
@@ -1277,15 +1295,51 @@ impl WindowState {
             HitRegion::VaultSearchBox | HitRegion::VaultTaskInput => IDC_IBEAM,
             HitRegion::EditorPane(0) if self.is_rich_active() => {
                 let idx = self.editing_tab_idx();
-                match self.painter.rich_hover_cursor(x, y, &self.tabs[idx], &self.ui, &self.vault.vault_root) {
-                    2 => IDC_HAND,
-                    3 => IDC_SIZENWSE,
-                    4 => IDC_SIZENESW,
-                    5 => IDC_SIZEWE,
-                    6 => IDC_SIZENS,
-                    0 => IDC_ARROW,
-                    _ => IDC_IBEAM,
+                let dist = (x - self.last_hover_pos.0).hypot(y - self.last_hover_pos.1);
+                if self.tabs[idx].has_selection() || dist >= 1.8 {
+                    self.last_hover_pos = (x, y);
+                    let rhit = self.painter.hit_test_rich_doc(x, y, &self.tabs[idx], &self.ui, &self.vault.vault_root);
+                    if let Some(RichHitResult::SelectionFmt { btn }) = rhit {
+                        self.ui.hover_sel_btn = Some(btn);
+                    }
+                    let cid = match rhit {
+                        None => IDC_ARROW,
+                        Some(RichHitResult::ImageHandle { handle, .. }) => match handle {
+                            0 | 4 => IDC_SIZENWSE,
+                            2 | 6 => IDC_SIZENESW,
+                            3 | 7 => IDC_SIZEWE,
+                            _ => IDC_SIZENS,
+                        },
+                        Some(
+                            RichHitResult::SelectionFmt { .. }
+                            | RichHitResult::Image { .. }
+                            | RichHitResult::ImageToolbar { .. }
+                            | RichHitResult::CodeCopy { .. }
+                            | RichHitResult::TaskCheckbox { .. }
+                            | RichHitResult::Audio { .. }
+                            | RichHitResult::Sketch { .. },
+                        ) => IDC_HAND,
+                        Some(RichHitResult::TextByte { byte_pos }) => {
+                            let (li, col_b) = self.tabs[idx].engine.byte_to_line_col(byte_pos);
+                            let ls = self.tabs[idx].engine.line_start_byte(li);
+                            let le = self.tabs[idx].engine.line_end_byte(li, false);
+                            let line_str = self.tabs[idx].engine.slice_to_string(ls, le);
+                            if rich_link_at_line_byte(&line_str, col_b).is_some() { IDC_HAND } else { IDC_IBEAM }
+                        }
+                    };
+                    unsafe { if let Ok(c) = LoadCursorW(None, cid) { SetCursor(Some(c)); } }
+                } else {
+                    self.ui.hover_sel_btn = prev_sel_btn;
                 }
+                let next = (
+                    (self.ui.hover_tab, self.ui.hover_tab_close, self.ui.hover_new_tab, self.ui.hover_tab_nav, self.ui.hover_caption, self.ui.hover_scroll),
+                    (self.ui.hover_status, self.ui.vault.hover_card, self.ui.vault.hover_folder, self.ui.vault.hover_nav),
+                    (self.ui.table_pick, self.ui.hover_tooltip.map(|t| t.0), self.ui.hover_region),
+                );
+                if prev != next || prev_vtabs_hover != new_vtabs_hover || prev_sel_btn != self.ui.hover_sel_btn {
+                    self.request_redraw();
+                }
+                return;
             }
             HitRegion::EditorPane(_) | HitRegion::FindQueryInput | HitRegion::FindReplaceInput => IDC_IBEAM,
             _ => IDC_ARROW,
@@ -1296,7 +1350,7 @@ impl WindowState {
             (self.ui.hover_status, self.ui.vault.hover_card, self.ui.vault.hover_folder, self.ui.vault.hover_nav),
             (self.ui.table_pick, self.ui.hover_tooltip.map(|t| t.0), self.ui.hover_region),
         );
-        if prev != next || prev_vtabs_hover != new_vtabs_hover { self.request_redraw(); }
+        if prev != next || prev_vtabs_hover != new_vtabs_hover || prev_sel_btn != self.ui.hover_sel_btn { self.request_redraw(); }
     }
 
     fn on_left_down(&mut self, x: f32, y: f32, shift: bool, alt: bool) {
@@ -1546,6 +1600,17 @@ impl WindowState {
                     let idx = self.editing_tab_idx();
                     if let Some(rhit) = self.painter.hit_test_rich_doc(x, y, &self.tabs[idx], &self.ui, &self.vault.vault_root) {
                         match rhit {
+                            RichHitResult::SelectionFmt { btn } => {
+                                match btn {
+                                    0 => self.toggle_inline_wrap("**"),
+                                    1 => self.toggle_inline_wrap("*"),
+                                    2 => self.toggle_inline_wrap("=="),
+                                    3 => self.toggle_inline_wrap("~~"),
+                                    4 => self.toggle_inline_wrap("`"),
+                                    _ => self.wrap_selection_as_link(),
+                                }
+                                return;
+                            }
                             RichHitResult::ImageHandle { line_idx, handle } => {
                                 self.ui.selected_media_line = Some(line_idx);
                                 if let Some(ref doc) = self.painter.rich_doc {
@@ -1678,6 +1743,7 @@ impl WindowState {
         tab.history.seal_current();
         if start_drag {
             self.dragging_sel = true;
+            self.ui.selecting = true;
             unsafe { SetCapture(hwnd); }
         }
         self.reset_caret_blink();
@@ -1748,6 +1814,7 @@ impl WindowState {
                 0x4E /* N */ => { self.run_command("vault_new"); return true; }
                 0x53 /* S */ => { self.toggle_split(); return true; }
                 0x56 /* V */ => { self.toggle_vertical_tabs(); return true; }
+                0x5A /* Z */ => { self.run_command("focus_mode"); return true; }
                 0x20 /* SPACE */ => { self.open_quick_capture_from_hotkey(); return true; }
                 _ => {}
             }
@@ -3285,6 +3352,36 @@ impl WindowState {
                     self.request_redraw();
                     return;
                 }
+                // Notion/Craft smart URL paste onto selection: turn selected phrase into `[phrase](url)`!
+                if self.active_tab().is_markdown && !self.active_tab().read_only {
+                    if let Some((s, e)) = self.active_tab().selection_range() {
+                        let url = txt.trim();
+                        if (url.starts_with("https://") || url.starts_with("http://"))
+                            && !url.contains(char::is_whitespace)
+                            && url.len() <= 2048
+                        {
+                            let sel_txt = self.active_tab().engine.slice_to_string(s, e);
+                            if !sel_txt.contains('\n') && !sel_txt.contains('\r') && !sel_txt.trim().is_empty() {
+                                let linked = format!("[{sel_txt}]({url})");
+                                {
+                                    let tab = self.active_tab_mut();
+                                    let end = tab.engine.replace(s, e, &linked);
+                                    tab.anchor = end;
+                                    tab.cursor = end;
+                                    tab.preferred_x = None;
+                                    tab.revision += 1;
+                                    tab.history.record(tab.engine.clone(), tab.cursor, tab.anchor, "Link", CoalesceKind::None);
+                                }
+                                self.ensure_caret_visible();
+                                self.reset_caret_blink();
+                                self.arm_wal_timer();
+                                self.request_redraw();
+                                self.show_toast("Link added");
+                                return;
+                            }
+                        }
+                    }
+                }
                 let eol = self.active_tab().line_ending.as_str();
                 let norm = txt.replace("\r\n", "\n").replace('\r', "\n");
                 let final_txt = if eol == "\n" { norm } else { norm.replace('\n', eol) };
@@ -3397,6 +3494,36 @@ impl WindowState {
             }
             self.reset_caret_blink();
         }
+        self.request_redraw();
+    }
+
+    fn wrap_selection_as_link(&mut self) {
+        let clip_url = get_clipboard_text(self.hwnd)
+            .map(|u| u.trim().to_owned())
+            .filter(|u| (u.starts_with("https://") || u.starts_with("http://")) && !u.contains(char::is_whitespace) && u.len() <= 2048);
+        {
+            let tab = self.active_tab_mut();
+            if tab.read_only { return; }
+            let Some((s, e)) = tab.selection_range() else { return; };
+            let sel = tab.engine.slice_to_string(s, e);
+            if sel.contains('\n') || sel.contains('\r') { return; }
+            if let Some(url) = clip_url {
+                let linked = format!("[{sel}]({url})");
+                let end = tab.engine.replace(s, e, &linked);
+                tab.anchor = end;
+                tab.cursor = end;
+            } else {
+                let linked = format!("[{sel}](https://)");
+                let end = tab.engine.replace(s, e, &linked);
+                tab.anchor = end - 1;
+                tab.cursor = end - 1;
+            }
+            tab.revision += 1;
+            tab.history.record(tab.engine.clone(), tab.cursor, tab.anchor, "Link", CoalesceKind::None);
+        }
+        self.ensure_caret_visible();
+        self.reset_caret_blink();
+        self.arm_wal_timer();
         self.request_redraw();
     }
 
@@ -4606,6 +4733,11 @@ impl WindowState {
             "shortcuts" => self.open_overlay(OverlayKind::Shortcuts),
             "vault_toggle" => self.toggle_vault(),
             "vertical_tabs" => self.toggle_vertical_tabs(),
+            "focus_mode" => {
+                self.ui.focus_mode = !self.ui.focus_mode;
+                self.show_toast(if self.ui.focus_mode { "Focus Mode ON" } else { "Focus Mode OFF" });
+                self.request_redraw();
+            }
             "vault_new" => self.create_new_vault_note(),
             "quick_capture" => self.open_quick_capture_from_hotkey(),
             "vault_tasks" => { self.ui.vault.open = true; self.ui.vault.view = VaultView::Tasks; let _ = self.refresh_vault(true); self.request_redraw(); }
@@ -6592,6 +6724,16 @@ fn strip_verbatim(path: PathBuf) -> PathBuf {
         if let Some(rest) = s.strip_prefix(r"\\?\") { return PathBuf::from(rest); }
     }
     path
+}
+
+fn set_winmm_timer_period(begin: bool) {
+    type TimePeriodFn = unsafe extern "system" fn(u32) -> u32;
+    let Ok(h) = (unsafe { LoadLibraryW(w!("winmm.dll")) }) else { return; };
+    let name = if begin { s!("timeBeginPeriod") } else { s!("timeEndPeriod") };
+    if let Some(proc_fn) = unsafe { GetProcAddress(h, name) } {
+        let f: TimePeriodFn = unsafe { std::mem::transmute(proc_fn) };
+        let _ = unsafe { f(1) };
+    }
 }
 
 fn to_wide_str(s: &str) -> Vec<u16> {
