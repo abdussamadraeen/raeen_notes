@@ -16,8 +16,8 @@ use crate::screen_painter::ScreenPainter;
 use crate::theme::hex;
 use crate::vault_store::{local_now_parts, VaultNoteSummary};
 
-pub(crate) const FOLDERS_W: f32 = 176.0;
-pub(crate) const LIST_W: f32 = 228.0;
+pub(crate) const FOLDERS_W: f32 = 160.0;
+pub(crate) const LIST_W: f32 = 216.0;
 /// Reserves room for the 22px Raeen Notes logo + Folders toggle + Vertical Tabs toggle.
 pub(crate) const VAULT_TOGGLE_W: f32 = 96.0;
 
@@ -29,13 +29,25 @@ pub(crate) fn sidebar_dims(ui: &UiSnapshot, width: f32) -> (f32, f32) {
     if !ui.vault.open {
         return (0.0, 0.0);
     }
-    let fw = if width >= 760.0 { FOLDERS_W.min(width * 0.22) } else { 0.0 };
+    let min_for_folders = if ui.vertical_tabs { 920.0 } else { 740.0 };
+    let fw = if width >= min_for_folders { FOLDERS_W.min(width * 0.21) } else { 0.0 };
     let lw = if ui.vault.view == VaultView::Tasks || ui.vault.gallery_mode {
         0.0
     } else {
-        LIST_W.min((width - fw) * 0.42).max(200.0)
+        LIST_W.min((width - fw) * 0.40).max(186.0)
     };
     (fw, lw)
+}
+
+fn vtabs_inline_new_tab_y(top: f32, bottom: f32, tab_count: usize, scroll: f32) -> (f32, bool) {
+    let list_top = top + 38.0;
+    let footer_y = bottom - 36.0;
+    let inline_y = list_top + tab_count as f32 * 35.0 + 4.0 - scroll;
+    if inline_y + 32.0 <= footer_y + 2.0 {
+        (inline_y.max(list_top), true)
+    } else {
+        (footer_y, false)
+    }
 }
 
 fn local_day_from_epoch_ms(ms: i64) -> i64 {
@@ -165,41 +177,43 @@ impl ScreenPainter {
             dc,
             brush,
             ui_micro,
-            &format!("TABS ({})", tabs.len()),
-            12.0,
-            top + 10.0,
+            &format!("TABS  ·  {}", tabs.len()),
+            14.0,
+            top + 8.0,
             vw - 38.0,
             top + 32.0,
             theme.text_muted,
             DWRITE_TEXT_ALIGNMENT_LEADING,
         );
 
-        let nbx = vw - 30.0;
-        let nby = top + 10.0;
-        if ui.hover_new_tab {
-            self.fill_rounded(dc, brush, nbx, nby, 22.0, 22.0, 6.0, theme.surface_hover);
+        let cbx = vw - 30.0;
+        let cby = top + 9.0;
+        if ui.hover_region == HitRegion::VertTabsCollapse {
+            self.fill_rounded(dc, brush, cbx, cby, 22.0, 22.0, 6.0, theme.surface_hover);
         }
-        draw_icon(dc, brush, rs, IconKind::Plus, nbx + 11.0, nby + 11.0, 12.5, theme.accent, 1.5);
+        draw_icon(dc, brush, rs, IconKind::VerticalTabs, cbx + 11.0, cby + 11.0, 13.0, theme.text_secondary, 1.35);
 
-        let list_top = top + 40.0;
-        let footer_h = 38.0;
+        let list_top = top + 38.0;
+        let (nt_y, is_inline) = vtabs_inline_new_tab_y(top, bottom, tabs.len(), ui.vtabs_scroll);
+        let clip_bottom = if is_inline { bottom - 8.0 } else { bottom - 38.0 };
         dc.PushAxisAlignedClip(
-            &D2D_RECT_F { left: 0.0, top: list_top, right: vw - 1.0, bottom: bottom - footer_h },
+            &D2D_RECT_F { left: 0.0, top: list_top, right: vw - 1.0, bottom: clip_bottom },
             D2D1_ANTIALIAS_MODE_ALIASED,
         );
 
         let mut ry = list_top - ui.vtabs_scroll;
         let row_h = 31.0;
-        let step = 34.0;
+        let step = 35.0;
         for (idx, tab) in tabs.iter().enumerate() {
-            if ry + row_h >= list_top - 4.0 && ry <= bottom {
+            if ry + row_h >= list_top - 4.0 && ry <= clip_bottom {
                 let active = idx == ui.active_tab;
                 let hovered = ui.hover_tab == Some(idx);
                 if active {
-                    self.fill_rounded(dc, brush, 8.0, ry, vw - 16.0, row_h, 7.0, theme.accent_soft);
+                    self.fill_rounded(dc, brush, 8.0, ry, vw - 16.0, row_h, 8.0, theme.tab_active_bg);
+                    self.stroke_rounded(dc, brush, 8.0, ry, vw - 16.0, row_h, 8.0, theme.border, 1.0);
                     self.fill_rounded(dc, brush, 10.0, ry + 7.0, 3.0, row_h - 14.0, 1.5, theme.accent);
                 } else if hovered {
-                    self.fill_rounded(dc, brush, 8.0, ry, vw - 16.0, row_h, 7.0, theme.surface_hover);
+                    self.fill_rounded(dc, brush, 8.0, ry, vw - 16.0, row_h, 8.0, theme.surface_hover);
                 }
                 let ico = if tab.pdf.is_some() {
                     IconKind::FilePdf
@@ -229,7 +243,7 @@ impl ScreenPainter {
                     ry,
                     vw - 30.0,
                     ry + row_h,
-                    if active { theme.accent } else { theme.text },
+                    if active { theme.text } else { theme.text_secondary },
                     DWRITE_TEXT_ALIGNMENT_LEADING,
                 );
                 let cx = vw - 19.0;
@@ -249,15 +263,14 @@ impl ScreenPainter {
         }
         dc.PopAxisAlignedClip();
 
-        // Edge-style pinned "+ New tab   Ctrl+N" footer row
-        let fy = bottom - footer_h;
-        self.fill_rect(dc, brush, 8.0, fy, vw - 16.0, 1.0, theme.border_subtle);
+        // Edge-style "+ New tab   Ctrl+N" placed directly below the last tab (or anchored if overflow)
+        self.fill_rect(dc, brush, 10.0, nt_y - 3.0, vw - 20.0, 1.0, theme.border_subtle);
         if ui.hover_new_tab {
-            self.fill_rounded(dc, brush, 8.0, fy + 5.0, vw - 16.0, 28.0, 7.0, theme.surface_hover);
+            self.fill_rounded(dc, brush, 8.0, nt_y + 1.0, vw - 16.0, 29.0, 8.0, theme.surface_hover);
         }
-        draw_icon(dc, brush, rs, IconKind::Plus, 22.0, fy + 19.0, 13.0, theme.text_secondary, 1.4);
-        self.draw_ui_text(dc, brush, ui_small, "New tab", 34.0, fy + 5.0, vw - 52.0, fy + 33.0, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
-        self.draw_ui_text(dc, brush, ui_micro, "Ctrl+N", vw - 52.0, fy + 5.0, vw - 14.0, fy + 33.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
+        draw_icon(dc, brush, rs, IconKind::Plus, 22.0, nt_y + 15.5, 13.0, theme.text_secondary, 1.4);
+        self.draw_ui_text(dc, brush, ui_small, "New tab", 34.0, nt_y + 1.0, vw - 52.0, nt_y + 30.0, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
+        self.draw_ui_text(dc, brush, ui_micro, "Ctrl+N", vw - 52.0, nt_y + 1.0, vw - 14.0, nt_y + 30.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
     }
 
     pub(crate) unsafe fn draw_vault_drawer(
@@ -976,17 +989,19 @@ impl ScreenPainter {
         // Pane 0: Edge-style Vertical Tabs Rail (works whether Folders drawer is open or collapsed)
         if m.vtabs_w > 20.0 && x < m.vtabs_w {
             let vw = m.vtabs_w;
-            if y >= m.editor_bottom - 38.0 {
+            if x >= vw - 34.0 && y >= m.editor_top + 6.0 && y <= m.editor_top + 34.0 {
+                return Some(HitRegion::VertTabsCollapse);
+            }
+            let (nt_y, is_inline) = vtabs_inline_new_tab_y(m.editor_top, m.editor_bottom, tab_count, ui.vtabs_scroll);
+            if y >= nt_y && y <= nt_y + 32.0 {
                 return Some(HitRegion::NewTab);
             }
-            if x >= vw - 34.0 && y >= m.editor_top + 6.0 && y <= m.editor_top + 36.0 {
-                return Some(HitRegion::NewTab);
-            }
-            let list_top = m.editor_top + 40.0;
-            if y >= list_top && y < m.editor_bottom - 38.0 {
+            let list_top = m.editor_top + 38.0;
+            let list_end = if is_inline { nt_y } else { m.editor_bottom - 38.0 };
+            if y >= list_top && y < list_end {
                 let ry_off = y - list_top + ui.vtabs_scroll;
-                let idx = (ry_off / 34.0).floor() as isize;
-                if idx >= 0 && (idx as usize) < tab_count && (ry_off % 34.0) <= 32.0 {
+                let idx = (ry_off / 35.0).floor() as isize;
+                if idx >= 0 && (idx as usize) < tab_count && (ry_off % 35.0) <= 32.0 {
                     let ti = idx as usize;
                     if x >= vw - 30.0 {
                         return Some(HitRegion::TabClose(ti));
@@ -994,7 +1009,7 @@ impl ScreenPainter {
                     return Some(HitRegion::Tab(ti));
                 }
             }
-            return Some(HitRegion::OverlayBody);
+            return Some(HitRegion::VertTabsBg);
         }
 
         if !ui.vault.open {

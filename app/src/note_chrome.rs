@@ -173,7 +173,8 @@ fn layout_action_buttons(
             label: lbl,
             icon: ico,
         });
-        lx += bw + 2.5;
+        let extra_gap = if matches!(reg, HitRegion::FmtHighlight | HitRegion::FmtDivider) { 9.0 } else { 2.5 };
+        lx += bw + extra_gap;
     }
 
     lx += 8.0;
@@ -264,6 +265,9 @@ pub(crate) fn chrome_tooltip(reg: HitRegion) -> Option<&'static str> {
     Some(match reg {
         HitRegion::VaultToggleBtn => "Folders (Ctrl+\\)",
         HitRegion::VertTabsToggleBtn => "Vertical Tabs (Ctrl+Alt+V)",
+        HitRegion::VertTabsCollapse => "Turn off vertical tabs (Ctrl+Alt+V)",
+        HitRegion::TabScrollLeft => "Previous Tabs",
+        HitRegion::TabScrollRight => "Next Tabs",
         HitRegion::FmtH1 => "Heading 1",
         HitRegion::FmtH2 => "Heading 2",
         HitRegion::FmtBold => "Bold (Ctrl+B)",
@@ -519,6 +523,9 @@ impl ScreenPainter {
                         self.draw_ui_text(dc, brush, fmt, b.label, bx, by, bx + bw, by + bh, fg, DWRITE_TEXT_ALIGNMENT_CENTER);
                     }
                 }
+            }
+            if matches!(b.region, HitRegion::FmtHighlight | HitRegion::FmtDivider) {
+                self.fill_rect(dc, brush, bx + bw + 4.5, by + 6.0, 1.0, bh - 12.0, theme.border_subtle);
             }
         }
     }
@@ -837,6 +844,23 @@ impl ScreenPainter {
         }
     }
 
+    pub(crate) fn context_menu_bounds(ui: &UiSnapshot, width: f32, height: f32) -> (f32, f32, f32, f32, Vec<(f32, f32)>) {
+        let pw = 248.0f32;
+        let row_h = 30.0f32;
+        let sep_h = 9.0f32;
+        let mut y_acc = 6.0f32;
+        let mut rows = Vec::with_capacity(ui.context_menu.items.len());
+        for item in &ui.context_menu.items {
+            let h = if item.action_id == "---" { sep_h } else { row_h };
+            rows.push((y_acc, h));
+            y_acc += h;
+        }
+        let ph = y_acc + 6.0;
+        let px = ui.context_menu.x.clamp(8.0, (width - pw - 8.0).max(8.0));
+        let py = ui.context_menu.y.clamp(42.0, (height - ph - 8.0).max(42.0));
+        (px, py, pw, ph, rows)
+    }
+
     pub(crate) unsafe fn draw_context_menu(
         &self,
         dc: &ID2D1DeviceContext,
@@ -846,26 +870,26 @@ impl ScreenPainter {
         let theme = self.theme;
         let Some(ref ui_small) = self.ui_small_fmt else { return };
         let Some(ref ui_micro) = self.ui_micro_fmt else { return };
-        let count = ui.context_menu.items.len();
-        let pw = 216.0f32;
-        let row_h = 30.0f32;
-        let ph = count as f32 * row_h + 12.0;
-        let px = ui.context_menu.x.clamp(8.0, (ui.width - pw - 8.0).max(8.0));
-        let py = ui.context_menu.y.clamp(42.0, (ui.height - ph - 8.0).max(42.0));
+        let (px, py, pw, ph, rows) = Self::context_menu_bounds(ui, ui.width, ui.height);
 
         self.fill_rounded(dc, brush, px + 2.0, py + 6.0, pw, ph, 10.0, theme.shadow);
         self.fill_rounded(dc, brush, px, py, pw, ph, 10.0, theme.overlay_bg);
         self.stroke_rounded(dc, brush, px, py, pw, ph, 10.0, theme.overlay_border, 1.0);
 
         for (i, item) in ui.context_menu.items.iter().enumerate() {
-            let ry = py + 6.0 + i as f32 * row_h;
+            let (dy, rh) = rows[i];
+            let ry = py + dy;
+            if item.action_id == "---" {
+                self.fill_rect(dc, brush, px + 10.0, ry + 4.0, pw - 20.0, 1.0, theme.border_subtle);
+                continue;
+            }
             if ui.hover_region == HitRegion::ContextMenuRow(i) {
-                self.fill_rounded(dc, brush, px + 6.0, ry + 1.0, pw - 12.0, row_h - 2.0, 6.0, theme.overlay_hover);
+                self.fill_rounded(dc, brush, px + 6.0, ry + 1.0, pw - 12.0, rh - 2.0, 6.0, theme.overlay_hover);
             }
             let txt_col = if item.danger { theme.danger } else { theme.text };
-            self.draw_ui_text(dc, brush, ui_small, item.label, px + 14.0, ry, px + pw - 56.0, ry + row_h, txt_col, DWRITE_TEXT_ALIGNMENT_LEADING);
+            self.draw_ui_text(dc, brush, ui_small, item.label, px + 14.0, ry, px + pw - 74.0, ry + rh, txt_col, DWRITE_TEXT_ALIGNMENT_LEADING);
             if !item.shortcut.is_empty() {
-                self.draw_ui_text(dc, brush, ui_micro, item.shortcut, px + pw - 60.0, ry, px + pw - 12.0, ry + row_h, theme.text_muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
+                self.draw_ui_text(dc, brush, ui_micro, item.shortcut, px + pw - 74.0, ry, px + pw - 12.0, ry + rh, theme.text_muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
             }
         }
     }
@@ -1333,15 +1357,15 @@ impl ScreenPainter {
         }
 
         if ui.context_menu.open && !ui.context_menu.items.is_empty() {
-            let pw = 216.0f32;
-            let row_h = 30.0f32;
-            let ph = ui.context_menu.items.len() as f32 * row_h + 12.0;
-            let px = ui.context_menu.x.clamp(8.0, (width - pw - 8.0).max(8.0));
-            let py = ui.context_menu.y.clamp(42.0, (height - ph - 8.0).max(42.0));
+            let (px, py, pw, ph, rows) = Self::context_menu_bounds(ui, width, height);
             if x >= px && x <= px + pw && y >= py && y <= py + ph {
-                let slot = ((y - (py + 6.0)) / row_h).floor() as usize;
-                if slot < ui.context_menu.items.len() {
-                    return Some(HitRegion::ContextMenuRow(slot));
+                for (slot, (dy, rh)) in rows.iter().enumerate() {
+                    if y >= py + dy && y < py + dy + rh {
+                        if ui.context_menu.items[slot].action_id == "---" {
+                            return Some(HitRegion::OverlayBody);
+                        }
+                        return Some(HitRegion::ContextMenuRow(slot));
+                    }
                 }
                 return Some(HitRegion::OverlayBody);
             }

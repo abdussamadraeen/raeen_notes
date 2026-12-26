@@ -973,7 +973,7 @@ impl ScreenPainter {
         let active = &tabs[ui.active_tab.min(tabs.len().saturating_sub(1))];
         let line_h = self.line_height();
         let vtabs_w = if ui.vertical_tabs {
-            178.0f32.min((width * 0.22).max(120.0))
+            (if ui.vault.open { 166.0f32 } else { 196.0f32 }).min((width * 0.22).max(132.0))
         } else {
             0.0
         };
@@ -1086,14 +1086,15 @@ impl ScreenPainter {
             (has_sb, primary.y + 4.0 + scroll_frac * (track_h - thumb_h).max(0.0), thumb_h)
         };
 
-        // Titlebar controls layout
-        let show_tabs = !ui.vertical_tabs && (tabs.len() > 1 || !ui.vault.open || active.ephemeral || active.path.is_none());
+        // Titlebar controls layout (compact right cluster -> generous horizontal tab space)
+        let show_tabs = !ui.vertical_tabs;
         let caption_total_w = CAPTION_BTN_W * 3.0;
-        let theme_btn = [width - caption_total_w - 104.0, 7.0, 94.0, 24.0];
-        let share_btn = [theme_btn[0] - 78.0, 7.0, 70.0, 24.0];
-        let cmd_pill = if width >= 720.0 {
-            let pw = if width >= 1120.0 { 220.0 } else if width >= 900.0 { 180.0 } else { 140.0 };
-            [share_btn[0] - pw - 10.0, 7.0, pw, 24.0]
+        let theme_btn = [width - caption_total_w - 88.0, 7.0, 82.0, 24.0];
+        let share_btn = [theme_btn[0] - 70.0, 7.0, 64.0, 24.0];
+        let cmd_pill = if width >= 1040.0 {
+            [share_btn[0] - 126.0 - 8.0, 7.0, 126.0, 24.0]
+        } else if width >= 700.0 {
+            [share_btn[0] - 30.0 - 8.0, 7.0, 30.0, 24.0]
         } else {
             [0.0; 4]
         };
@@ -1101,11 +1102,11 @@ impl ScreenPainter {
         let base_left = 8.0 + VAULT_TOGGLE_W;
         let controls_right_x = if cmd_pill[2] > 0.0 { cmd_pill[0] - 10.0 } else { share_btn[0] - 10.0 };
         let raw_avail = (controls_right_x - base_left - NEW_TAB_W - 8.0).max(60.0);
-        let min_tab_w = 100.0f32;
+        let min_tab_w = 104.0f32;
         let need_overflow = show_tabs && (tabs.len() as f32 * min_tab_w > raw_avail);
         let tab_left_start = if need_overflow { base_left + NAV_ARROW_W } else { base_left };
         let avail_tabs_w = if need_overflow {
-            (controls_right_x - base_left - NEW_TAB_W - NAV_ARROW_W * 2.0 - 12.0).max(60.0)
+            (controls_right_x - base_left - NEW_TAB_W - NAV_ARROW_W * 2.0 - 14.0).max(60.0)
         } else {
             raw_avail
         };
@@ -1118,7 +1119,7 @@ impl ScreenPainter {
             let start_idx = ui.tab_scroll_idx.min(tabs.len().saturating_sub(1));
             let remaining = tabs.len() - start_idx;
             let tab_w = if remaining > 0 {
-                (avail_tabs_w / remaining as f32).clamp(min_tab_w, 196.0)
+                (avail_tabs_w / remaining as f32).clamp(min_tab_w, 208.0)
             } else {
                 160.0
             };
@@ -1315,7 +1316,7 @@ impl ScreenPainter {
 
         let fm_skip = frontmatter_body_start_line(&head);
         let mut blocks = Vec::with_capacity(total_lines.saturating_sub(fm_skip));
-        let mut cur_y = 46.0f32;
+        let mut cur_y = 22.0f32;
         let mut in_fence = false;
         let mut total_words = 0usize;
 
@@ -2825,6 +2826,8 @@ impl ScreenPainter {
                     self.fill_rect(dc, brush, x + 10.0, ty + 0.5, tw - 20.0, 1.5, theme.accent);
                 } else if hovered {
                     self.fill_rounded(dc, brush, x, ty + 1.0, tw, th - 4.0, 6.0, theme.tab_hover_bg);
+                } else if slot + 1 < metrics.tab_count_drawn && metrics.tab_indices[slot + 1] != ui.active_tab {
+                    self.fill_rect(dc, brush, x + tw + 0.5, 11.0, 1.0, 16.0, theme.border_subtle);
                 }
                 if let Some(fmt) = if active { &self.ui_bold_fmt } else { &self.ui_fmt } {
                     self.draw_ui_text(dc, brush, fmt, tab.display_title(), x + 10.0, ty, (x + tw - 26.0).max(x + 20.0), TITLEBAR_H, if active { theme.text } else { theme.text_muted }, DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -2842,16 +2845,26 @@ impl ScreenPainter {
                 }
                 x += tw + 2.0;
             }
+            if metrics.tab_overflow {
+                let rx = metrics.new_tab_x - NAV_ARROW_W - 2.0;
+                let can_right = metrics.tab_count_drawn > 0 && metrics.tab_indices[metrics.tab_count_drawn - 1] + 1 < tabs.len();
+                if ui.hover_region == HitRegion::TabScrollRight && can_right {
+                    self.fill_rounded(dc, brush, rx, 6.0, NAV_ARROW_W - 2.0, 24.0, 5.0, theme.tab_hover_bg);
+                }
+                if let Some(ref fmt) = self.ui_small_fmt {
+                    self.draw_ui_text(dc, brush, fmt, "›", rx, 5.0, rx + NAV_ARROW_W - 2.0, 32.0, if can_right { theme.text } else { theme.gutter_text }, DWRITE_TEXT_ALIGNMENT_CENTER);
+                }
+            }
             let nx = metrics.new_tab_x;
             if ui.hover_new_tab {
                 self.fill_rounded(dc, brush, nx, 6.0, 26.0, 24.0, 5.0, theme.tab_hover_bg);
             }
             draw_icon(dc, brush, rs, IconKind::Plus, nx + 13.0, 18.0, 12.5, theme.text_secondary, 1.4);
         } else {
-            // Calm Apple Notes titlebar breadcrumb in single-note Vault mode!
+            // Calm Edge/Apple titlebar breadcrumb when Vertical Tabs owns the tab list
             let active = &tabs[ui.active_tab.min(tabs.len().saturating_sub(1))];
             let folder = active_folder_label(active, vault_root);
-            let clean_name = active.title.trim_end_matches(".md").trim_end_matches(".txt");
+            let clean_name = active.display_title();
             let crumb = format!("{folder}  ›  {clean_name}");
             let r_limit = if metrics.cmd_pill[2] > 0.0 { metrics.cmd_pill[0] - 16.0 } else { metrics.share_btn[0] - 16.0 };
             if let Some(ref fmt) = self.ui_bold_fmt {
@@ -2859,16 +2872,20 @@ impl ScreenPainter {
             }
         }
 
-        // Right controls: Search Pill | Share button | Theme toggle | _ □ ×
+        // Compact right titlebar controls: Search / Commands | Share | Theme | _ □ ×
         let [cx_p, cy_p, cw_p, ch_p] = metrics.cmd_pill;
         if cw_p > 0.0 {
             let cmd_hov = ui.hover_region == HitRegion::TitleCommandPill;
             self.fill_rounded(dc, brush, cx_p, cy_p, cw_p, ch_p, 7.0, if cmd_hov { theme.surface_hover } else { theme.input_bg });
             self.stroke_rounded(dc, brush, cx_p, cy_p, cw_p, ch_p, 7.0, if cmd_hov { theme.border } else { theme.border_subtle }, 1.0);
-            draw_icon(dc, brush, rs, IconKind::Search, cx_p + 13.0, cy_p + ch_p * 0.5, 12.0, theme.text_muted, 1.3);
-            if let Some(ref sfmt) = self.ui_small_fmt {
-                self.draw_ui_text(dc, brush, sfmt, "Search or commands…", cx_p + 25.0, cy_p, cx_p + cw_p - 44.0, cy_p + ch_p, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
-                self.draw_ui_text(dc, brush, sfmt, "Ctrl+P", cx_p + cw_p - 44.0, cy_p, cx_p + cw_p - 8.0, cy_p + ch_p, theme.gutter_text, DWRITE_TEXT_ALIGNMENT_TRAILING);
+            if cw_p <= 44.0 {
+                draw_icon(dc, brush, rs, IconKind::Search, cx_p + cw_p * 0.5, cy_p + ch_p * 0.5, 12.5, theme.text_secondary, 1.35);
+            } else {
+                draw_icon(dc, brush, rs, IconKind::Search, cx_p + 13.0, cy_p + ch_p * 0.5, 12.0, theme.text_muted, 1.3);
+                if let Some(ref sfmt) = self.ui_small_fmt {
+                    self.draw_ui_text(dc, brush, sfmt, "Commands", cx_p + 25.0, cy_p, cx_p + cw_p - 44.0, cy_p + ch_p, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
+                    self.draw_ui_text(dc, brush, sfmt, "Ctrl+P", cx_p + cw_p - 44.0, cy_p, cx_p + cw_p - 8.0, cy_p + ch_p, theme.gutter_text, DWRITE_TEXT_ALIGNMENT_TRAILING);
+                }
             }
         }
 
@@ -2877,9 +2894,9 @@ impl ScreenPainter {
         let s_hov = ui.hover_region == HitRegion::TitleShareBtn;
         self.fill_rounded(dc, brush, sx, sy, sw, sh, 7.0, if s_open { theme.accent_soft } else if s_hov { theme.surface_hover } else { theme.surface_bg });
         self.stroke_rounded(dc, brush, sx, sy, sw, sh, 7.0, if s_open { theme.accent } else { theme.border_subtle }, 1.0);
-        draw_icon(dc, brush, rs, IconKind::Share, sx + 14.0, sy + sh * 0.5, 12.5, theme.accent, 1.35);
+        draw_icon(dc, brush, rs, IconKind::Share, sx + 13.0, sy + sh * 0.5, 12.0, theme.accent, 1.35);
         if let Some(ref sfmt) = self.ui_small_fmt {
-            self.draw_ui_text(dc, brush, sfmt, "Share", sx + 23.0, sy, sx + sw - 6.0, sy + sh, if s_open { theme.accent } else { theme.text }, DWRITE_TEXT_ALIGNMENT_LEADING);
+            self.draw_ui_text(dc, brush, sfmt, "Share", sx + 22.0, sy, sx + sw - 5.0, sy + sh, if s_open { theme.accent } else { theme.text }, DWRITE_TEXT_ALIGNMENT_LEADING);
         }
 
         let [tx, ty, tw, th] = metrics.theme_btn;
@@ -2889,12 +2906,12 @@ impl ScreenPainter {
         self.stroke_rounded(dc, brush, tx, ty, tw, th, 7.0, if t_open { theme.accent } else { theme.border_subtle }, 1.0);
         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         brush.SetColor(&theme.accent);
-        dc.FillEllipse(&D2D1_ELLIPSE { point: pt(tx + 12.0, ty + th * 0.5), radiusX: 4.5, radiusY: 4.5 }, brush);
+        dc.FillEllipse(&D2D1_ELLIPSE { point: pt(tx + 11.0, ty + th * 0.5), radiusX: 4.0, radiusY: 4.0 }, brush);
         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
         if let Some(ref sfmt) = self.ui_small_fmt {
-            self.draw_ui_text(dc, brush, sfmt, theme.kind.label(), tx + 21.0, ty, tx + tw - 16.0, ty + th, if t_open { theme.accent } else { theme.text }, DWRITE_TEXT_ALIGNMENT_LEADING);
+            self.draw_ui_text(dc, brush, sfmt, theme.kind.label(), tx + 19.0, ty, tx + tw - 14.0, ty + th, if t_open { theme.accent } else { theme.text }, DWRITE_TEXT_ALIGNMENT_LEADING);
         }
-        draw_icon(dc, brush, rs, IconKind::ChevronDown, tx + tw - 10.0, ty + th * 0.5, 9.5, theme.text_muted, 1.3);
+        draw_icon(dc, brush, rs, IconKind::ChevronDown, tx + tw - 9.0, ty + th * 0.5, 9.0, theme.text_muted, 1.3);
 
         let cap_x0 = width - CAPTION_BTN_W * 3.0 - 6.0;
         self.fill_rect(dc, brush, cap_x0, 0.0, CAPTION_BTN_W * 3.0 + 6.0, TITLEBAR_H - 1.0, theme.chrome_bg_opaque);
@@ -2925,7 +2942,7 @@ impl ScreenPainter {
         rs: Option<&ID2D1StrokeStyle>,
         tab: &TabDoc,
         ui: &UiSnapshot,
-        vault_root: &Path,
+        _vault_root: &Path,
         pane: &PaneRect,
         doc: &RichDocLayout,
         loaded_images: &[Option<(ID2D1Bitmap1, u32, u32)>],
@@ -2947,53 +2964,26 @@ impl ScreenPainter {
         let (caret_line, _) = tab.engine.byte_to_line_col(tab.cursor);
         let word_hi = Self::caret_word_for_highlight(tab, ui);
 
-        // Enterprise Document Metadata Strip at top of sheet
-        let meta_y = pane.y + 14.0 - scroll_y;
-        if meta_y + 24.0 >= pane.y && meta_y <= pane.y + pane.h {
-            let folder = active_folder_label(tab, vault_root);
-            let wc = doc.word_count;
-            let mins = (wc / 200).max(1);
-            let badge_w = (folder.chars().count() as f32 * 6.8 + 22.0).clamp(64.0, 180.0);
-            self.fill_rounded(dc, brush, pane.text_x, meta_y, badge_w, 20.0, 6.0, theme.input_bg);
-            self.stroke_rounded(dc, brush, pane.text_x, meta_y, badge_w, 20.0, 6.0, theme.border_subtle, 1.0);
-            if let Some(ref sfmt) = self.ui_micro_fmt {
-                self.draw_ui_text(
-                    dc,
-                    brush,
-                    sfmt,
-                    &folder,
-                    pane.text_x + 8.0,
-                    meta_y,
-                    pane.text_x + badge_w - 8.0,
-                    meta_y + 20.0,
-                    theme.text_secondary,
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                );
-                let tag_part = ui
-                    .vault
-                    .active_note_meta
-                    .as_ref()
-                    .filter(|m| !m.tags.is_empty())
-                    .map(|m| {
-                        let ts: Vec<String> = m.tags.iter().take(4).map(|t| format!("#{t}")).collect();
-                        format!("  •  {}", ts.join(" "))
-                    })
-                    .unwrap_or_default();
-                let stats = format!("{} words  •  {} min read{}", wc, mins, tag_part);
-                self.draw_ui_text(
-                    dc,
-                    brush,
-                    sfmt,
-                    &stats,
-                    pane.text_x + badge_w + 12.0,
-                    meta_y,
-                    pane.text_x + pane.text_area_w,
-                    meta_y + 20.0,
-                    theme.text_muted,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                );
+        // Show compact #tag pills only when tagged (keep paper canvas calm & clutter-free)
+        if let Some(tags) = ui.vault.active_note_meta.as_ref().map(|m| &m.tags).filter(|t| !t.is_empty()) {
+            let meta_y = pane.y + 6.0 - scroll_y;
+            if meta_y + 18.0 >= pane.y && meta_y <= pane.y + pane.h {
+                if let Some(ref sfmt) = self.ui_micro_fmt {
+                    let ts: Vec<String> = tags.iter().take(5).map(|t| format!("#{t}")).collect();
+                    self.draw_ui_text(
+                        dc,
+                        brush,
+                        sfmt,
+                        &ts.join("  "),
+                        pane.text_x,
+                        meta_y,
+                        pane.text_x + pane.text_area_w,
+                        meta_y + 16.0,
+                        theme.text_muted,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                    );
+                }
             }
-            self.fill_rect(dc, brush, pane.text_x, meta_y + 26.0, pane.text_area_w, 1.0, theme.border_subtle);
         }
 
         let mut selected_img_rect: Option<[f32; 4]> = None;
@@ -4408,6 +4398,12 @@ impl ScreenPainter {
                 }
                 if x >= m.new_tab_x && x <= m.new_tab_x + 26.0 && y >= 6.0 && y <= 30.0 {
                     return HitRegion::NewTab;
+                }
+                if m.tab_overflow {
+                    let rx = m.new_tab_x - NAV_ARROW_W - 2.0;
+                    if x >= rx && x <= rx + NAV_ARROW_W {
+                        return HitRegion::TabScrollRight;
+                    }
                 }
             }
             return HitRegion::DragBar;

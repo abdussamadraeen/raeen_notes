@@ -65,7 +65,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
-    WM_NCMOUSELEAVE, WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN,
+    WM_NCMOUSELEAVE, WM_NCRBUTTONUP, WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN,
     WM_TIMER, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX,
     WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_THICKFRAME,
 };
@@ -657,6 +657,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let (xd, yd) = st.painter.px_to_dip(x, y);
+            if msg == WM_LBUTTONDBLCLK {
+                let hit = st.painter.hit_test_chrome(xd, yd, st.ui.width, st.ui.height, &st.tabs, &st.ui, &st.vault.vault_root);
+                if hit == HitRegion::VertTabsBg {
+                    st.new_tab(false);
+                    return LRESULT(0);
+                }
+            }
             st.on_left_down(xd, yd, shift_down(), alt_down());
             LRESULT(0)
         }
@@ -697,6 +704,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             st.on_right_up(xd, yd);
             LRESULT(0)
         }
+        WM_NCRBUTTONUP => {
+            if wparam.0 as u32 == HTCAPTION {
+                let mut pt = POINT {
+                    x: (lparam.0 & 0xFFFF) as i16 as i32,
+                    y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                };
+                unsafe { let _ = ScreenToClient(hwnd, &mut pt); }
+                let (xd, yd) = st.painter.px_to_dip(pt.x, pt.y);
+                st.on_right_up(xd, yd);
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_MBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
@@ -719,21 +739,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let (xd, yd) = st.painter.px_to_dip(pt.x, pt.y);
             let m = st.painter.last_metrics;
             if yd < 38.0 {
-                if delta > 0.0 && st.ui.tab_scroll_idx > 0 { st.ui.tab_scroll_idx -= 1; }
-                else if delta < 0.0 && st.ui.tab_scroll_idx + 1 < st.tabs.len() { st.ui.tab_scroll_idx += 1; }
-                st.request_redraw();
-            } else if ctrl_down() {
-                if let Some(ref mut pdf) = st.active_tab_mut().pdf {
-                    let step = if delta > 0.0 { 0.15 } else { -0.15 };
-                    pdf.zoom = (pdf.zoom + step).clamp(0.45, 3.0);
-                    st.request_redraw();
-                } else if delta > 0.0 { st.zoom_by(1.0); } else { st.zoom_by(-1.0); }
-            } else if shift_down() {
-                let idx = st.editing_tab_idx();
-                st.tabs[idx].scroll_x = (st.tabs[idx].scroll_x + lines_delta * 24.0).max(0.0);
-                st.request_redraw();
-            } else if yd < 38.0 {
-                // Notepad++ TabBarPlus mouse-wheel ergonomics: Ctrl+Wheel switches tabs, Wheel scrolls overflowing tabs!
                 if ctrl_down() && st.tabs.len() > 1 {
                     if delta < 0.0 {
                         st.ui.active_tab = (st.ui.active_tab + 1) % st.tabs.len();
@@ -753,6 +758,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     }
                     st.request_redraw();
                 }
+            } else if ctrl_down() {
+                if let Some(ref mut pdf) = st.active_tab_mut().pdf {
+                    let step = if delta > 0.0 { 0.15 } else { -0.15 };
+                    pdf.zoom = (pdf.zoom + step).clamp(0.45, 3.0);
+                    st.request_redraw();
+                } else if delta > 0.0 { st.zoom_by(1.0); } else { st.zoom_by(-1.0); }
+            } else if shift_down() {
+                let idx = st.editing_tab_idx();
+                st.tabs[idx].scroll_x = (st.tabs[idx].scroll_x + lines_delta * 24.0).max(0.0);
+                st.request_redraw();
             } else if st.ui.vertical_tabs && xd < m.vtabs_w {
                 let max_vt = (st.tabs.len() as f32 * 34.0 - 200.0).max(0.0);
                 st.ui.vtabs_scroll = (st.ui.vtabs_scroll + lines_delta * 34.0).clamp(0.0, max_vt);
@@ -1339,7 +1354,6 @@ impl WindowState {
             HitRegion::Caption(CaptionBtn::Close) => unsafe {
                 let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             },
-            HitRegion::TabScrollLeft => if self.ui.tab_scroll_idx > 0 { self.ui.tab_scroll_idx -= 1; self.request_redraw(); },
             HitRegion::Tab(i) => {
                 if i < self.tabs.len() {
                     self.ui.active_tab = i;
@@ -1359,8 +1373,10 @@ impl WindowState {
             }
             HitRegion::TabClose(i) => self.close_tab(i),
             HitRegion::NewTab => self.new_tab(false),
+            HitRegion::TabScrollLeft => if self.ui.tab_scroll_idx > 0 { self.ui.tab_scroll_idx -= 1; self.request_redraw(); },
+            HitRegion::TabScrollRight => if self.ui.tab_scroll_idx + 1 < self.tabs.len() { self.ui.tab_scroll_idx += 1; self.request_redraw(); },
             HitRegion::VaultToggleBtn => self.toggle_vault(),
-            HitRegion::VertTabsToggleBtn => self.toggle_vertical_tabs(),
+            HitRegion::VertTabsCollapse | HitRegion::VertTabsToggleBtn => self.toggle_vertical_tabs(),
             HitRegion::Status(StatusAction::LineCol) => self.open_overlay(OverlayKind::GoToLine),
             HitRegion::Status(StatusAction::Eol) => self.toggle_line_ending(),
             HitRegion::Status(StatusAction::Zoom) => self.set_font_size(16.0),
@@ -3330,7 +3346,11 @@ impl WindowState {
     }
 
     fn close_tab(&mut self, idx: usize) {
-        if idx >= self.tabs.len() { return; }
+        let _ = self.close_tab_checked(idx);
+    }
+
+    fn close_tab_checked(&mut self, idx: usize) -> bool {
+        if idx >= self.tabs.len() { return false; }
         if self.tabs[idx].ephemeral {
             self.tabs[idx].wipe_ephemeral();
         } else if self.tabs[idx].is_dirty() {
@@ -3339,9 +3359,9 @@ impl WindowState {
             let res = unsafe { MessageBoxW(Some(self.hwnd), PCWSTR(wmsg.as_ptr()), w!("Raeen Notes"), MB_YESNOCANCEL | MB_ICONQUESTION) };
             if res == IDYES {
                 self.ui.active_tab = idx;
-                if !self.save_active() { return; }
+                if !self.save_active() { return false; }
             } else if res != IDNO {
-                return;
+                return false;
             }
         }
         SafetyLog::clear(&self.paths.recovery_path_for_id(&self.tabs[idx].doc_id));
@@ -3381,7 +3401,7 @@ impl WindowState {
             }
         }
         if self.ui.tab_scroll_idx >= self.tabs.len() { self.ui.tab_scroll_idx = self.tabs.len().saturating_sub(1); }
-        let max_vt = (self.tabs.len() as f32 * 34.0 - 200.0).max(0.0);
+        let max_vt = (self.tabs.len() as f32 * 35.0 - 200.0).max(0.0);
         self.ui.vtabs_scroll = self.ui.vtabs_scroll.clamp(0.0, max_vt);
         self.ui.focused_pane = 0;
         self.painter.invalidate_cache();
@@ -3389,6 +3409,32 @@ impl WindowState {
         self.update_find_matches();
         self.sync_window_title();
         self.request_redraw();
+        true
+    }
+
+    fn close_tabs_right(&mut self, pivot: usize) -> bool {
+        while pivot + 1 < self.tabs.len() {
+            if !self.close_tab_checked(pivot + 1) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn close_tabs_left(&mut self, pivot: usize) {
+        for i in (0..pivot).rev() {
+            if i < self.tabs.len() && !self.close_tab_checked(i) {
+                break;
+            }
+        }
+    }
+
+    fn close_other_tabs(&mut self, keep_idx: usize) {
+        if keep_idx >= self.tabs.len() { return; }
+        if !self.close_tabs_right(keep_idx) { return; }
+        if keep_idx < self.tabs.len() {
+            self.close_tabs_left(keep_idx);
+        }
     }
 
     fn palette_or_outline_count(&self) -> usize {
@@ -5374,17 +5420,46 @@ impl WindowState {
         self.ui.popover = PopoverKind::None;
         let hit = self.painter.hit_test_chrome(x, y, self.ui.width, self.ui.height, &self.tabs, &self.ui, &self.vault.vault_root);
         match hit {
-            HitRegion::DragBar | HitRegion::Tab(_) | HitRegion::TabClose(_) | HitRegion::VaultToggleBtn | HitRegion::VertTabsToggleBtn => {
+            HitRegion::DragBar
+            | HitRegion::Tab(_)
+            | HitRegion::TabClose(_)
+            | HitRegion::VaultToggleBtn
+            | HitRegion::VertTabsToggleBtn
+            | HitRegion::VertTabsCollapse
+            | HitRegion::VertTabsBg
+            | HitRegion::TabScrollLeft
+            | HitRegion::TabScrollRight => {
                 let tab_opt = match hit {
                     HitRegion::Tab(i) | HitRegion::TabClose(i) => Some(i),
                     _ => None,
                 };
                 let mut items = vec![
-                    ContextMenuItem { action_id: "new_tab", label: "New Note Tab", shortcut: "Ctrl+N", danger: false },
+                    ContextMenuItem { action_id: "new_tab", label: "New tab", shortcut: "Ctrl+N", danger: false },
                 ];
-                if tab_opt.is_some() {
-                    items.push(ContextMenuItem { action_id: "close_tab", label: "Close Tab", shortcut: "Ctrl+W", danger: false });
+                if let Some(ti) = tab_opt {
+                    items.push(ContextMenuItem { action_id: "---", label: "", shortcut: "", danger: false });
+                    items.push(ContextMenuItem { action_id: "close_tab", label: "Close tab", shortcut: "Ctrl+W", danger: false });
+                    if self.tabs.len() > 1 {
+                        items.push(ContextMenuItem { action_id: "close_others", label: "Close other tabs", shortcut: "", danger: false });
+                    }
+                    if ti > 0 {
+                        items.push(ContextMenuItem {
+                            action_id: "close_left",
+                            label: if self.ui.vertical_tabs { "Close tabs above" } else { "Close tabs to the left" },
+                            shortcut: "",
+                            danger: false,
+                        });
+                    }
+                    if ti + 1 < self.tabs.len() {
+                        items.push(ContextMenuItem {
+                            action_id: "close_right",
+                            label: if self.ui.vertical_tabs { "Close tabs below" } else { "Close tabs to the right" },
+                            shortcut: "",
+                            danger: false,
+                        });
+                    }
                 }
+                items.push(ContextMenuItem { action_id: "---", label: "", shortcut: "", danger: false });
                 items.push(ContextMenuItem {
                     action_id: "toggle_vtabs",
                     label: if self.ui.vertical_tabs { "Turn off vertical tabs" } else { "Turn on vertical tabs" },
@@ -5397,6 +5472,7 @@ impl WindowState {
                     shortcut: "Ctrl+\\",
                     danger: false,
                 });
+                items.push(ContextMenuItem { action_id: "---", label: "", shortcut: "", danger: false });
                 items.push(ContextMenuItem { action_id: "toggle_source", label: "Toggle Source / Clean", shortcut: "Ctrl+Alt+M", danger: false });
                 items.push(ContextMenuItem { action_id: "cycle_theme", label: "Switch Theme", shortcut: "Ctrl+Shift+T", danger: false });
                 items.push(ContextMenuItem { action_id: "save", label: "Save", shortcut: "Ctrl+S", danger: false });
@@ -5605,6 +5681,9 @@ impl WindowState {
             ContextMenuKind::TitleBar(tab_opt) => match item.action_id {
                 "new_tab" => self.new_tab(false),
                 "close_tab" => self.close_tab(tab_opt.unwrap_or(self.ui.active_tab)),
+                "close_others" => self.close_other_tabs(tab_opt.unwrap_or(self.ui.active_tab)),
+                "close_left" => self.close_tabs_left(tab_opt.unwrap_or(self.ui.active_tab)),
+                "close_right" => { self.close_tabs_right(tab_opt.unwrap_or(self.ui.active_tab)); },
                 "toggle_vtabs" => self.toggle_vertical_tabs(),
                 "toggle_vault" => self.toggle_vault(),
                 "toggle_source" => self.toggle_source_mode(),
