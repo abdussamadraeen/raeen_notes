@@ -41,9 +41,9 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_HIT_TEST_METRICS,
     DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_MEASURING_MODE_NATURAL,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
-    DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
     DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -978,6 +978,8 @@ impl ScreenPainter {
                     .map(|f| {
                         let lh = (sz * lh_mult).round();
                         let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                        let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                        let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
                         let _ = f.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, lh, (lh * 0.78).round());
                         f
                     })
@@ -1702,6 +1704,8 @@ impl ScreenPainter {
                 if let Ok(l) = unsafe { dwrite.CreateTextLayout(&disp_u16, f, max_w.max(36.0), 4000.0) } {
                     unsafe {
                         let _ = l.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                        let _ = l.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                        let _ = l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
                         for &(st, ln, style) in &stripped.spans {
                             if ln == 0 {
                                 continue;
@@ -1813,6 +1817,8 @@ impl ScreenPainter {
                     if let Ok(l) = unsafe { self.dwrite.CreateTextLayout(&u16s, fmt, (pane_text_w - 28.0).max(60.0), 4000.0) } {
                         unsafe {
                             let _ = l.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                            let _ = l.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                            let _ = l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
                         }
                         h = measure_layout_height(&l, h);
                         d_layout = Some(l);
@@ -4345,6 +4351,8 @@ impl ScreenPainter {
         let layout = unsafe { self.dwrite.CreateTextLayout(&utf16, fmt, max_w, self.line_height()).ok()? };
         unsafe {
             let _ = layout.SetWordWrapping(if wrap_w > 0.0 { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP });
+            let _ = layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            let _ = layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
         }
         if do_md && !utf16.is_empty() {
             if let Some(ref gpu) = self.gpu {
@@ -5132,10 +5140,14 @@ impl ScreenPainter {
     ) {
         if right <= left { return; }
         let w = to_wide_str(text);
+        let prev_align = fmt.GetTextAlignment();
+        let prev_palign = fmt.GetParagraphAlignment();
         let _ = fmt.SetTextAlignment(align);
         let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         brush.SetColor(&color);
         dc.DrawText(&w[..w.len().saturating_sub(1)], fmt, &D2D_RECT_F { left, top, right, bottom }, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+        let _ = fmt.SetTextAlignment(prev_align);
+        let _ = fmt.SetParagraphAlignment(prev_palign);
     }
 
     pub(crate) unsafe fn draw_input_caret(
@@ -5339,4 +5351,180 @@ fn pick_installed_font(dwrite: &IDWriteFactory, candidates: &[&str]) -> String {
 
 pub fn to_wide_str(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor_state::VaultUiState;
+    use crate::storage_dir::AppPaths;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassExW, WNDCLASSEXW,
+        WS_OVERLAPPEDWINDOW,
+    };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+
+    unsafe extern "system" fn test_wnd_proc(
+        h: HWND,
+        m: u32,
+        w: windows::Win32::Foundation::WPARAM,
+        l: windows::Win32::Foundation::LPARAM,
+    ) -> windows::Win32::Foundation::LRESULT {
+        unsafe { DefWindowProcW(h, m, w, l) }
+    }
+
+    #[test]
+    fn rich_typing_stays_visible_near_top() {
+        let hinst = unsafe { GetModuleHandleW(None) }.unwrap();
+        let cls = w!("SlateDiagTest");
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(test_wnd_proc),
+            hInstance: hinst.into(),
+            lpszClassName: cls,
+            ..Default::default()
+        };
+        unsafe { RegisterClassExW(&wc); }
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                cls,
+                w!("diag"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                1233,
+                731,
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            )
+        }
+        .unwrap();
+        let mut painter = ScreenPainter::new(hwnd, 120.0, 1536, 864, ThemeKind::Midnight, 24.0).unwrap();
+        let tab = TabDoc::new_empty(AppPaths::new_untitled_id(99), "Untitled".to_owned());
+        let ui = UiSnapshot {
+            width: 1228.8,
+            height: 691.2,
+            has_mica: true,
+            focused: true,
+            caret_visible: true,
+            ime_composition: String::new(),
+            word_wrap: true,
+            line_numbers: true,
+            markdown_tint: true,
+            clean_markdown: true,
+            page_style: "blank".to_owned(),
+            sheet_tint: "default".to_owned(),
+            font_size: 24.0,
+            active_tab: 0,
+            vertical_tabs: false,
+            vtabs_pinned: false,
+            vtabs_hover: false,
+            vtabs_scroll: 0.0,
+            recently_closed: Vec::new(),
+            split_mode: SplitMode::None,
+            split_tab: None,
+            split_ratio: 0.5,
+            focused_pane: 0,
+            tab_scroll_idx: 0,
+            hover_tab: None,
+            hover_tab_close: None,
+            hover_new_tab: false,
+            hover_tab_nav: None,
+            hover_caption: None,
+            hover_scroll: false,
+            dragging_scroll: false,
+            hover_status: None,
+            overlay: OverlayKind::None,
+            popover: PopoverKind::None,
+            hover_region: HitRegion::None,
+            table_pick: (3, 3),
+            hover_tooltip: None,
+            editing_caption_line: None,
+            overlay_input: String::new(),
+            palette_selected: 0,
+            find: Default::default(),
+            toast: None,
+            vault: VaultUiState { open: true, ..Default::default() },
+            popup: Default::default(),
+            selected_media_line: None,
+            image_resize: None,
+            context_menu: Default::default(),
+            pending_bold: false,
+            pending_italic: false,
+            pending_highlight: false,
+            focus_mode: false,
+            selecting: false,
+            hover_sel_btn: None,
+        };
+        let root = std::env::temp_dir();
+        let mut tabs = vec![tab];
+        // Frame 0 draws blank placeholder (mutated md_prose_fmt in the bug).
+        painter.render(1536, 864, &mut tabs, &ui, &root, None);
+        for ch in "Hello".chars() {
+            let mut b = [0u8; 4];
+            let s = ch.encode_utf8(&mut b);
+            let cur = tabs[0].cursor;
+            tabs[0].engine.insert(cur, s);
+            tabs[0].cursor += s.len();
+            tabs[0].anchor = tabs[0].cursor;
+            tabs[0].revision += 1;
+            let _ = painter.caret_pos_in_rich_doc(&tabs[0], tabs[0].cursor, &ui, &root);
+            painter.render(1536, 864, &mut tabs, &ui, &root, None);
+        }
+        // Render one extra frame so both flip buffers hold the latest Hello frame.
+        painter.render(1536, 864, &mut tabs, &ui, &root, None);
+
+        let doc = painter.rich_doc.as_ref().unwrap();
+        let m = painter.last_metrics;
+        let (_cx, cy, _ch) = ScreenPainter::caret_doc_coords(&tabs[0], doc, &m.primary, 5, painter.line_height());
+        assert!(cy < 80.0, "caret drifted vertically (cy={cy})");
+
+        let mut text_lit = 0usize;
+        if let Some(ref gpu) = painter.gpu {
+            if let Some(ref tbmp) = gpu.target_bmp {
+                let cpu_props = D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 120.0,
+                    dpiY: 120.0,
+                    bitmapOptions: windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS_CPU_READ
+                        | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                    ..Default::default()
+                };
+                if let Ok(cpu) = unsafe {
+                    gpu.dc.CreateBitmap(D2D_SIZE_U { width: 1536, height: 864 }, None, 0, &cpu_props)
+                } {
+                    if unsafe { cpu.CopyFromBitmap(None, tbmp, None) }.is_ok() {
+                        if let Ok(mapped) = unsafe { cpu.Map(windows::Win32::Graphics::Direct2D::D2D1_MAP_OPTIONS_READ) } {
+                            let y0 = ((m.primary.y + 18.0) * 1.25) as usize;
+                            let y1 = ((m.primary.y + 68.0) * 1.25) as usize;
+                            let x0 = ((m.primary.text_x - 2.0) * 1.25) as usize;
+                            let x1 = ((m.primary.text_x + 100.0) * 1.25) as usize;
+                            for py in y0..y1 {
+                                let row = unsafe {
+                                    std::slice::from_raw_parts(
+                                        mapped.bits.add(py * mapped.pitch as usize),
+                                        1536 * 4,
+                                    )
+                                };
+                                for px in x0..x1 {
+                                    if row[px * 4 + 2] > 90 || row[px * 4 + 1] > 90 || row[px * 4] > 90 {
+                                        text_lit += 1;
+                                    }
+                                }
+                            }
+                            let _ = unsafe { cpu.Unmap() };
+                        }
+                    }
+                }
+            }
+        }
+        unsafe { let _ = DestroyWindow(hwnd); }
+        assert!(text_lit > 60, "expected visible glyphs & caret pixels near line 0, got {text_lit}");
+    }
 }
