@@ -38,9 +38,10 @@ pub const SLASH_COMMANDS: &[SlashOptionSpec] = &[
 ];
 
 pub const PALETTE_SPECS: &[PaletteCommandSpec] = &[
-    PaletteCommandSpec { id: "vault_new", label: "New Note", shortcut: "Ctrl+N" },
+    PaletteCommandSpec { id: "new_tab", label: "New Tab", shortcut: "Ctrl+N" },
+    PaletteCommandSpec { id: "vault_new", label: "New Vault Note", shortcut: "Ctrl+Alt+N" },
     PaletteCommandSpec { id: "new_folder", label: "New Folder", shortcut: "Ctrl+Shift+F" },
-    PaletteCommandSpec { id: "new_scratch", label: "New Temp Tab (Auto-Saved)", shortcut: "Ctrl+Shift+N" },
+    PaletteCommandSpec { id: "quick_capture", label: "Quick Note", shortcut: "Ctrl+Shift+N" },
     PaletteCommandSpec { id: "toggle_split", label: "Toggle Split View", shortcut: "Ctrl+Alt+S" },
     PaletteCommandSpec { id: "sticky_desktop", label: "Open Desktop Sticky Note", shortcut: "Ctrl+Alt+D" },
     PaletteCommandSpec { id: "vault_toggle", label: "Show / Hide Folders Sidebar", shortcut: "Ctrl+\\" },

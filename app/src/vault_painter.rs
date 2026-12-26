@@ -18,8 +18,8 @@ use crate::vault_store::{local_now_parts, VaultNoteSummary};
 
 pub(crate) const FOLDERS_W: f32 = 160.0;
 pub(crate) const LIST_W: f32 = 216.0;
-/// Reserves room for the 22px Raeen Notes logo + Folders toggle + Vertical Tabs toggle.
-pub(crate) const VAULT_TOGGLE_W: f32 = 96.0;
+/// Reserves room for the 22px Raeen Notes logo + Folders Sidebar toggle.
+pub(crate) const VAULT_TOGGLE_W: f32 = 70.0;
 pub(crate) const VTAB_COLLAPSED_W: f32 = 48.0;
 
 pub(crate) fn vtabs_layout_width(ui: &UiSnapshot, width: f32) -> f32 {
@@ -151,24 +151,6 @@ impl ScreenPainter {
             if ui.vault.open { theme.accent } else { theme.text_secondary },
             1.35,
         );
-
-        let (vx, vy, vw, vh) = (68.0, 6.0, 26.0, 26.0);
-        if ui.vertical_tabs {
-            self.fill_rounded(dc, brush, vx, vy, vw, vh, 6.0, theme.accent_soft);
-        } else if ui.hover_tab_nav == Some(-3) {
-            self.fill_rounded(dc, brush, vx, vy, vw, vh, 6.0, theme.tab_hover_bg);
-        }
-        draw_icon(
-            dc,
-            brush,
-            rs,
-            IconKind::VerticalTabs,
-            vx + vw * 0.5,
-            vy + vh * 0.5,
-            15.0,
-            if ui.vertical_tabs { theme.accent } else { theme.text_secondary },
-            1.35,
-        );
     }
 
     pub(crate) unsafe fn draw_vertical_tabs_strip(
@@ -292,7 +274,7 @@ impl ScreenPainter {
                 }
                 let ico = if tab.pdf.is_some() {
                     IconKind::FilePdf
-                } else if tab.is_scratch || tab.ephemeral {
+                } else if tab.ephemeral {
                     IconKind::Ghost
                 } else {
                     IconKind::FileText
@@ -306,7 +288,7 @@ impl ScreenPainter {
                         22.0,
                         ry + row_h * 0.5,
                         12.5,
-                        if active || tab.is_scratch { theme.accent } else { theme.text_secondary },
+                        if active { theme.accent } else { theme.text_secondary },
                         1.3,
                     );
                     let fmt = if active { ui_bold } else { ui_small };
@@ -343,7 +325,7 @@ impl ScreenPainter {
                         vw * 0.5 + 1.0,
                         ry + row_h * 0.5,
                         14.0,
-                        if active || tab.is_scratch { theme.accent } else { theme.text_secondary },
+                        if active { theme.accent } else { theme.text_secondary },
                         1.35,
                     );
                     if tab.is_dirty() {
@@ -1061,9 +1043,6 @@ impl ScreenPainter {
             if x >= 36.0 && x < 66.0 {
                 return Some(HitRegion::VaultToggleBtn);
             }
-            if x >= 66.0 && x <= 96.0 {
-                return Some(HitRegion::VertTabsToggleBtn);
-            }
             if m.cmd_pill[2] > 0.0
                 && x >= m.cmd_pill[0]
                 && x <= m.cmd_pill[0] + m.cmd_pill[2]
@@ -1071,14 +1050,6 @@ impl ScreenPainter {
                 && y <= m.cmd_pill[1] + m.cmd_pill[3]
             {
                 return Some(HitRegion::TitleCommandPill);
-            }
-            if m.scratch_btn[2] > 0.0
-                && x >= m.scratch_btn[0]
-                && x <= m.scratch_btn[0] + m.scratch_btn[2]
-                && y >= m.scratch_btn[1]
-                && y <= m.scratch_btn[1] + m.scratch_btn[3]
-            {
-                return Some(HitRegion::NewScratchTab);
             }
             if m.sticky_btn[2] > 0.0
                 && x >= m.sticky_btn[0]

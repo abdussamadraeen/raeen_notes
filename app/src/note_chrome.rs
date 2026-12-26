@@ -97,8 +97,8 @@ fn layout_action_buttons(
     let bh = 30.0;
 
     let mut right_btns = Vec::with_capacity(4);
-    let mut rx = x1 - 12.0;
-    let src_w = 68.0;
+    let mut rx = x1 - 10.0;
+    let src_w = 60.0;
     rx -= src_w;
     right_btns.push(ActionBtn {
         rect: [rx, by, src_w, bh],
@@ -106,29 +106,29 @@ fn layout_action_buttons(
         label: "Source",
         icon: Some(IconKind::Code),
     });
-    rx -= 6.0;
+    rx -= 4.0;
 
-    rx -= 28.0;
+    rx -= 26.0;
     right_btns.push(ActionBtn {
-        rect: [rx, by, 28.0, bh],
+        rect: [rx, by, 26.0, bh],
         region: HitRegion::FmtLockBtn,
         label: "",
         icon: Some(IconKind::Lock),
     });
-    rx -= 4.0;
+    rx -= 3.0;
 
-    rx -= 28.0;
+    rx -= 26.0;
     right_btns.push(ActionBtn {
-        rect: [rx, by, 28.0, bh],
+        rect: [rx, by, 26.0, bh],
         region: HitRegion::FmtPinBtn,
         label: "",
         icon: Some(IconKind::Pin),
     });
-    rx -= 6.0;
+    rx -= 4.0;
 
-    let fw = (folder_lbl.chars().count() as f32 * 7.2 + 46.0).clamp(80.0, 146.0);
+    let fw = (folder_lbl.chars().count() as f32 * 6.8 + 40.0).clamp(68.0, 126.0);
     let mut folder_rect = [0.0; 4];
-    if rx - fw > x0 + 180.0 {
+    if rx - fw > x0 + 140.0 {
         rx -= fw;
         folder_rect = [rx, by, fw, bh];
         right_btns.push(ActionBtn {
@@ -139,14 +139,14 @@ fn layout_action_buttons(
         });
     }
 
-    let mut lx = x0 + 14.0;
-    let limit = rx - 10.0;
+    let mut lx = x0 + 12.0;
+    let limit = rx - 6.0;
     let mut text_style_rect = [0.0; 4];
     let mut table_rect = [0.0; 4];
     let mut insert_rect = [0.0; 4];
     let mut style_rect = [0.0; 4];
 
-    let ts_w = 82.0;
+    let ts_w = 74.0;
     if lx + ts_w <= limit {
         text_style_rect = [lx, by, ts_w, bh];
         btns.push(ActionBtn {
@@ -155,19 +155,19 @@ fn layout_action_buttons(
             label: "",
             icon: Some(IconKind::Heading),
         });
-        lx += ts_w + 8.0;
+        lx += ts_w + 5.0;
     }
 
     let fmt_items: [(&str, Option<IconKind>, f32, HitRegion); 9] = [
-        ("", Some(IconKind::Bold), 26.0, HitRegion::FmtBold),
-        ("", Some(IconKind::Italic), 26.0, HitRegion::FmtItalic),
-        ("Hi", None, 24.0, HitRegion::FmtHighlight),
-        ("", Some(IconKind::Bullet), 26.0, HitRegion::FmtBullet),
-        ("", Some(IconKind::NumberedList), 26.0, HitRegion::FmtNumbered),
-        ("", Some(IconKind::Tasks), 26.0, HitRegion::FmtChecklist),
-        ("", Some(IconKind::Quote), 26.0, HitRegion::FmtQuote),
-        ("", Some(IconKind::Table), 26.0, HitRegion::FmtTable),
-        ("", Some(IconKind::Divider), 24.0, HitRegion::FmtDivider),
+        ("", Some(IconKind::Bold), 24.0, HitRegion::FmtBold),
+        ("", Some(IconKind::Italic), 24.0, HitRegion::FmtItalic),
+        ("Hi", None, 23.0, HitRegion::FmtHighlight),
+        ("", Some(IconKind::Bullet), 24.0, HitRegion::FmtBullet),
+        ("", Some(IconKind::NumberedList), 24.0, HitRegion::FmtNumbered),
+        ("", Some(IconKind::Tasks), 24.0, HitRegion::FmtChecklist),
+        ("", Some(IconKind::Quote), 24.0, HitRegion::FmtQuote),
+        ("", Some(IconKind::Table), 24.0, HitRegion::FmtTable),
+        ("", Some(IconKind::Divider), 22.0, HitRegion::FmtDivider),
     ];
     for (lbl, ico, bw, reg) in fmt_items {
         if lx + bw > limit {
@@ -183,13 +183,13 @@ fn layout_action_buttons(
             label: lbl,
             icon: ico,
         });
-        let extra_gap = if matches!(reg, HitRegion::FmtHighlight | HitRegion::FmtDivider) { 9.0 } else { 2.5 };
+        let extra_gap = if matches!(reg, HitRegion::FmtHighlight | HitRegion::FmtDivider) { 6.0 } else { 2.0 };
         lx += bw + extra_gap;
     }
 
-    lx += 8.0;
+    lx += 4.0;
     let ins_lbl = if voice_recording { "Stop Rec" } else { "Insert" };
-    let ins_w = if voice_recording { 96.0 } else { 68.0 };
+    let ins_w = if voice_recording { 88.0 } else { 60.0 };
     if lx + ins_w <= limit {
         insert_rect = [lx, by, ins_w, bh];
         btns.push(ActionBtn {
@@ -200,7 +200,7 @@ fn layout_action_buttons(
         });
         lx += ins_w + 4.0;
     }
-    let sty_w = 56.0;
+    let sty_w = 50.0;
     if lx + sty_w <= limit {
         style_rect = [lx, by, sty_w, bh];
         btns.push(ActionBtn {
@@ -281,14 +281,13 @@ fn current_line_active_flags(tab: &TabDoc) -> LineActiveFlags {
 pub(crate) fn chrome_tooltip(reg: HitRegion) -> Option<&'static str> {
     Some(match reg {
         HitRegion::VaultToggleBtn => "Folders (Ctrl+\\)",
-        HitRegion::VertTabsToggleBtn => "Vertical Tabs (Ctrl+Alt+V)",
+        HitRegion::TitleCommandPill => "Search Commands & Notes (Ctrl+P)",
         HitRegion::VertTabsMenuBtn => "Tab actions & recently closed",
         HitRegion::VertTabsPin => "Pin / Unpin Vertical Tabs",
         HitRegion::TabScrollLeft => "Previous Tabs",
         HitRegion::TabScrollRight => "Next Tabs",
         HitRegion::TitleSplitBtn => "Split View (Ctrl+Alt+S)",
         HitRegion::TitleStickyBtn => "Pop Out Desktop Sticky Note (Ctrl+Alt+D)",
-        HitRegion::NewScratchTab => "New Temp Tab — Auto-Saved (Ctrl+Shift+N)",
         HitRegion::FmtTextStyleBtn => "Text Style (Title / Heading / Body)",
         HitRegion::FmtBold => "Bold (Ctrl+B)",
         HitRegion::FmtItalic => "Italic (Ctrl+I)",
@@ -469,7 +468,7 @@ impl ScreenPainter {
                         bw,
                         bh,
                         6.0,
-                        if active { theme.accent_soft } else { theme.input_bg },
+                        if active { theme.accent_soft } else if is_hovered { theme.surface_hover } else { theme.input_bg },
                     );
                     draw_icon(
                         dc,
@@ -505,7 +504,7 @@ impl ScreenPainter {
                         bw,
                         bh,
                         6.0,
-                        if open { theme.accent_soft } else { theme.input_bg },
+                        if open { theme.accent_soft } else if is_hovered { theme.surface_hover } else { theme.input_bg },
                     );
                     draw_icon(
                         dc,
@@ -657,14 +656,17 @@ impl ScreenPainter {
                 self.stroke_rounded(dc, brush, px, py, pw, ph, 10.0, theme.overlay_border, 1.0);
 
                 let rows = [
-                    (IconKind::FilePdf, "Export as PDF…"),
-                    (IconKind::Copy, "Copy Note as Image"),
-                    (IconKind::Image, "Save Image As…"),
-                    (IconKind::SaveAs, "Save Note As…"),
-                    (IconKind::FileText, "Copy Plain Text"),
+                    (HitRegion::ShareExportPdf, IconKind::FilePdf, "Export as PDF…"),
+                    (HitRegion::ShareCopyImage, IconKind::Copy, "Copy Note as Image"),
+                    (HitRegion::ShareSaveImage, IconKind::Image, "Save Image As…"),
+                    (HitRegion::ShareSaveDoc, IconKind::SaveAs, "Save Note As…"),
+                    (HitRegion::ShareCopyText, IconKind::FileText, "Copy Plain Text"),
                 ];
-                for (i, (ico, lbl)) in rows.iter().enumerate() {
+                for (i, (reg, ico, lbl)) in rows.iter().enumerate() {
                     let ry = py + 6.0 + i as f32 * row_h;
+                    if ui.hover_region == *reg {
+                        self.fill_rounded(dc, brush, px + 6.0, ry + 1.0, pw - 12.0, row_h - 2.0, 7.0, theme.overlay_hover);
+                    }
                     draw_icon(dc, brush, rs, *ico, px + 20.0, ry + row_h * 0.5, 14.0, theme.accent, 1.3);
                     self.draw_ui_text(dc, brush, ui_small, lbl, px + 36.0, ry, px + pw - 12.0, ry + row_h, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
                 }
@@ -684,11 +686,17 @@ impl ScreenPainter {
                 self.draw_ui_text(dc, brush, ui_bold, "Move to Folder", px + 14.0, py + 6.0, px + pw - 12.0, py + 28.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
 
                 let ry0 = py + 30.0;
+                if ui.hover_region == HitRegion::MoveFolderItem(usize::MAX) {
+                    self.fill_rounded(dc, brush, px + 6.0, ry0 + 1.0, pw - 12.0, row_h - 2.0, 6.0, theme.overlay_hover);
+                }
                 draw_icon(dc, brush, rs, IconKind::Notes, px + 20.0, ry0 + row_h * 0.5, 13.0, theme.accent, 1.3);
                 self.draw_ui_text(dc, brush, ui_small, "All Notes (Root)", px + 34.0, ry0, px + pw - 12.0, ry0 + row_h, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
 
                 for (i, f) in ui.vault.folders.iter().take(9).enumerate() {
                     let ry = ry0 + (i + 1) as f32 * row_h;
+                    if ui.hover_region == HitRegion::MoveFolderItem(i) {
+                        self.fill_rounded(dc, brush, px + 6.0, ry + 1.0, pw - 12.0, row_h - 2.0, 6.0, theme.overlay_hover);
+                    }
                     let ind = (f.depth.min(3) as f32) * 10.0;
                     draw_icon(dc, brush, rs, IconKind::Folder, px + 20.0 + ind, ry + row_h * 0.5, 13.0, theme.text_secondary, 1.3);
                     self.draw_ui_text(dc, brush, ui_small, &f.name, px + 34.0 + ind, ry, px + pw - 12.0, ry + row_h, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -713,6 +721,8 @@ impl ScreenPainter {
                     let active = tid == theme.kind;
                     if active {
                         self.fill_rounded(dc, brush, px + 7.0, ry + 1.0, pw - 14.0, row_h - 2.0, 7.0, theme.accent_soft);
+                    } else if ui.hover_region == HitRegion::ThemeOption(i) {
+                        self.fill_rounded(dc, brush, px + 7.0, ry + 1.0, pw - 14.0, row_h - 2.0, 7.0, theme.overlay_hover);
                     }
                     let tok = crate::theme::get_theme(tid);
                     dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -1017,12 +1027,11 @@ impl ScreenPainter {
                             self.fill_rounded(dc, brush, px + 6.0, ry, pw - 12.0, 32.0, 7.0, theme.overlay_hover);
                         }
                         self.fill_rounded(dc, brush, px + 12.0, ry + 4.0, 24.0, 24.0, 6.0, theme.input_bg);
-                        let ico = if entry.is_scratch { IconKind::Ghost } else { IconKind::FileText };
-                        draw_icon(dc, brush, rs, ico, px + 24.0, ry + 16.0, 12.5, if entry.is_scratch { theme.accent } else { theme.text_secondary }, 1.3);
+                        draw_icon(dc, brush, rs, IconKind::FileText, px + 24.0, ry + 16.0, 12.5, theme.text_secondary, 1.3);
                         self.draw_ui_text(dc, brush, ui_small, &entry.title, px + 43.0, ry + 1.0, px + pw - 58.0, ry + 20.0, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
                         let secs = now.saturating_sub(entry.closed_ms) / 1000;
                         let age = if secs < 60 { "Just now".to_owned() } else if secs < 3600 { format!("{}m ago", secs / 60) } else { format!("{}h ago", secs / 3600) };
-                        let sub = if entry.is_scratch { format!("Temp  ·  {age}") } else if entry.path.is_some() { format!("Saved  ·  {age}") } else { format!("Draft  ·  {age}") };
+                        let sub = if entry.path.is_some() { format!("Saved  ·  {age}") } else { format!("Draft  ·  {age}") };
                         self.draw_ui_text(dc, brush, ui_micro, &sub, px + 43.0, ry + 16.0, px + pw - 12.0, ry + 31.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
                     }
                 }

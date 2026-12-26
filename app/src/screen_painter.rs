@@ -177,6 +177,7 @@ pub(crate) enum RichHitResult {
 enum SpanStyle {
     Bold,
     Italic,
+    BoldItalic,
     Strike,
     Highlight,
     Code,
@@ -283,6 +284,34 @@ fn strip_inline_rich(raw: &str, trim_prefix_bytes: usize) -> StrippedRichLine {
     };
 
     while i < raw_bytes.len() {
+        // ***bold italic***
+        if raw_bytes[i..].starts_with(b"***") {
+            if let Some(rel_end) = raw[i + 3..].find("***") {
+                if rel_end == 0 {
+                    skip_ascii(6, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
+                    i += 6;
+                    continue;
+                }
+                skip_ascii(3, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
+                let start_d = disp_u16_idx as u32;
+                let inner = &raw[i + 3..i + 3 + rel_end];
+                for ch in inner.chars() {
+                    push_char(
+                        ch,
+                        &mut raw_u16_idx,
+                        &mut disp_u16_idx,
+                        &mut display,
+                        &mut raw_to_disp_u16,
+                        &mut disp_to_raw_u16,
+                    );
+                }
+                let end_d = disp_u16_idx as u32;
+                spans.push((start_d, end_d - start_d, SpanStyle::BoldItalic));
+                skip_ascii(3, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
+                i += 6 + rel_end;
+                continue;
+            }
+        }
         // **bold**
         if raw_bytes[i..].starts_with(b"**") {
             if let Some(rel_end) = raw[i + 2..].find("**") {
@@ -1109,36 +1138,23 @@ impl ScreenPainter {
             (has_sb, primary.y + 4.0 + scroll_frac * (track_h - thumb_h).max(0.0), thumb_h)
         };
 
-        // Titlebar controls layout: Commands | Temp | Sticky | Split | Share | Theme | _ □ ×
+        // Titlebar controls layout: Command | Sticky | Split | Share | Theme | _ □ ×
         let show_tabs = !ui.vertical_tabs;
         let caption_total_w = CAPTION_BTN_W * 3.0;
-        let theme_btn = [width - caption_total_w - 86.0, 7.0, 80.0, 24.0];
-        let share_btn = [theme_btn[0] - 66.0, 7.0, 62.0, 24.0];
-        let split_btn = if width >= 880.0 {
-            [share_btn[0] - 58.0, 7.0, 54.0, 24.0]
-        } else {
-            [share_btn[0] - 32.0, 7.0, 28.0, 24.0]
-        };
-        let sticky_btn = if width >= 960.0 {
-            [split_btn[0] - 66.0, 7.0, 62.0, 24.0]
-        } else {
-            [split_btn[0] - 32.0, 7.0, 28.0, 24.0]
-        };
-        let scratch_btn = if width >= 820.0 {
-            [sticky_btn[0] - 64.0, 7.0, 60.0, 24.0]
-        } else {
-            [sticky_btn[0] - 32.0, 7.0, 28.0, 24.0]
-        };
-        let cmd_pill = if width >= 1160.0 {
-            [scratch_btn[0] - 118.0, 7.0, 112.0, 24.0]
-        } else if width >= 680.0 {
-            [scratch_btn[0] - 34.0, 7.0, 28.0, 24.0]
+        let theme_btn = [width - caption_total_w - 92.0, 7.0, 86.0, 24.0];
+        let share_btn = [theme_btn[0] - 64.0, 7.0, 58.0, 24.0];
+        let split_btn = [share_btn[0] - 32.0, 7.0, 28.0, 24.0];
+        let sticky_btn = [split_btn[0] - 31.0, 7.0, 28.0, 24.0];
+        let cmd_pill = if width >= 1260.0 {
+            [sticky_btn[0] - 118.0, 7.0, 112.0, 24.0]
+        } else if width >= 540.0 {
+            [sticky_btn[0] - 31.0, 7.0, 28.0, 24.0]
         } else {
             [0.0; 4]
         };
 
         let base_left = 8.0 + VAULT_TOGGLE_W;
-        let controls_right_x = if cmd_pill[2] > 0.0 { cmd_pill[0] - 8.0 } else { scratch_btn[0] - 8.0 };
+        let controls_right_x = if cmd_pill[2] > 0.0 { cmd_pill[0] - 8.0 } else { sticky_btn[0] - 8.0 };
         let raw_avail = (controls_right_x - base_left - NEW_TAB_W - 8.0).max(60.0);
         let min_tab_w = 104.0f32;
         let need_overflow = show_tabs && (tabs.len() as f32 * min_tab_w > raw_avail);
@@ -1220,7 +1236,6 @@ impl ScreenPainter {
             vault_w,
             action_bar_h,
             cmd_pill,
-            scratch_btn,
             sticky_btn,
             split_btn,
             share_btn,
@@ -1391,6 +1406,11 @@ impl ScreenPainter {
                                 }
                                 SpanStyle::Italic => {
                                     let _ = l.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range);
+                                }
+                                SpanStyle::BoldItalic => {
+                                    let _ = l.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range);
+                                    let _ = l.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range);
+                                    let _ = l.SetDrawingEffect(&md_heading_brush, range);
                                 }
                                 SpanStyle::Strike => {
                                     let _ = l.SetStrikethrough(true, range);
@@ -2595,15 +2615,28 @@ impl ScreenPainter {
                     ui.hover_region,
                 );
             } else {
-                let sheet_col = match ui.sheet_tint.as_str() {
-                    "cream" if !theme.kind.is_dark() => hex(0xFFF9E6, 1.0),
-                    "yellow" if !theme.kind.is_dark() => hex(0xFEF7C3, 1.0),
-                    "sky" if !theme.kind.is_dark() => hex(0xEFF6FF, 1.0),
-                    "sage" if !theme.kind.is_dark() => hex(0xECFDF5, 1.0),
-                    "rose" if !theme.kind.is_dark() => hex(0xFFF1F2, 1.0),
-                    "lavender" if !theme.kind.is_dark() => hex(0xF5F3FF, 1.0),
-                    "slate" => hex(0x1E222A, 1.0),
-                    _ => theme.sheet_bg,
+                let sheet_col = if theme.kind.is_dark() {
+                    match ui.sheet_tint.as_str() {
+                        "cream" => hex(0x211D17, 1.0),
+                        "yellow" => hex(0x231F14, 1.0),
+                        "sky" => hex(0x141F2D, 1.0),
+                        "sage" => hex(0x13211B, 1.0),
+                        "rose" => hex(0x25171F, 1.0),
+                        "lavender" => hex(0x1C172B, 1.0),
+                        "slate" => hex(0x1E222C, 1.0),
+                        _ => theme.sheet_bg,
+                    }
+                } else {
+                    match ui.sheet_tint.as_str() {
+                        "cream" => hex(0xFFFDF5, 1.0),
+                        "yellow" => hex(0xFEF9D9, 1.0),
+                        "sky" => hex(0xF0F7FF, 1.0),
+                        "sage" => hex(0xEFFBF5, 1.0),
+                        "rose" => hex(0xFFF2F5, 1.0),
+                        "lavender" => hex(0xF6F3FF, 1.0),
+                        "slate" => hex(0x1E222A, 1.0),
+                        _ => theme.sheet_bg,
+                    }
                 };
                 if let Some(ref doc) = rich_layout_opt {
                     let (ps_x, ps_y, ps_w, ps_h) = if metrics.primary.w > metrics.primary.text_area_w + 68.0 {
@@ -2659,6 +2692,28 @@ impl ScreenPainter {
                         if rich_top_line > 0 && active.is_markdown {
                             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                             self.draw_sticky_heading_bar(dc, brush, &active, &metrics.primary, rich_top_line, ui);
+                        }
+                        if active.is_markdown && active.engine.len_bytes() > 0 && ps_w >= 260.0 {
+                            let sample_len = active.engine.len_bytes().min(128 * 1024);
+                            let sample = active.engine.slice_to_string(0, sample_len);
+                            let words = sample.split_whitespace().count();
+                            if words > 0 {
+                                let mins = (words / 200).max(1);
+                                let info = if words == 1 {
+                                    "1 word".to_owned()
+                                } else {
+                                    format!("{words} words · {mins} min")
+                                };
+                                let pw = (info.chars().count() as f32 * 6.2 + 18.0).clamp(66.0, 156.0);
+                                let px = ps_x + ps_w - pw - 14.0;
+                                let py = (metrics.primary.y + metrics.primary.h - 28.0).max(metrics.primary.y + 40.0);
+                                if let Some(ref ufmt) = self.ui_micro_fmt {
+                                    dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                                    self.fill_rounded(dc, brush, px, py, pw, 20.0, 10.0, D2D1_COLOR_F { a: 0.78, ..theme.surface_bg });
+                                    self.stroke_rounded(dc, brush, px, py, pw, 20.0, 10.0, theme.border_subtle, 0.8);
+                                    self.draw_ui_text(dc, brush, ufmt, &info, px, py, px + pw, py + 20.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_CENTER);
+                                }
+                            }
                         }
                     }
                 } else {
@@ -2886,78 +2941,57 @@ impl ScreenPainter {
             let folder = active_folder_label(active, vault_root);
             let clean_name = active.display_title();
             let crumb = format!("{folder}  ›  {clean_name}");
-            let r_limit = if metrics.cmd_pill[2] > 0.0 { metrics.cmd_pill[0] - 16.0 } else { metrics.scratch_btn[0] - 16.0 };
+            let r_limit = if metrics.cmd_pill[2] > 0.0 { metrics.cmd_pill[0] - 16.0 } else { metrics.sticky_btn[0] - 16.0 };
             if let Some(ref fmt) = self.ui_bold_fmt {
-                self.draw_ui_text(dc, brush, fmt, &crumb, 104.0, 0.0, r_limit.max(120.0), TITLEBAR_H, theme.text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING);
+                self.draw_ui_text(dc, brush, fmt, &crumb, 76.0, 0.0, r_limit.max(96.0), TITLEBAR_H, theme.text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING);
             }
         }
 
-        // Compact right titlebar controls: Commands | Jot (Scratch) | Split | Share | Theme | _ □ ×
+        // Calm borderless-by-default right titlebar controls: Search | Sticky | Split | Share | Theme | _ □ ×
         let [cx_p, cy_p, cw_p, ch_p] = metrics.cmd_pill;
         if cw_p > 0.0 {
             let cmd_hov = ui.hover_region == HitRegion::TitleCommandPill;
-            self.fill_rounded(dc, brush, cx_p, cy_p, cw_p, ch_p, 7.0, if cmd_hov { theme.surface_hover } else { theme.input_bg });
-            self.stroke_rounded(dc, brush, cx_p, cy_p, cw_p, ch_p, 7.0, if cmd_hov { theme.border } else { theme.border_subtle }, 1.0);
             if cw_p <= 44.0 {
-                draw_icon(dc, brush, rs, IconKind::Search, cx_p + cw_p * 0.5, cy_p + ch_p * 0.5, 12.5, theme.text_secondary, 1.35);
+                if cmd_hov {
+                    self.fill_rounded(dc, brush, cx_p, cy_p, cw_p, ch_p, 6.0, theme.tab_hover_bg);
+                }
+                draw_icon(dc, brush, rs, IconKind::Search, cx_p + cw_p * 0.5, cy_p + ch_p * 0.5, 13.0, if cmd_hov { theme.text } else { theme.text_secondary }, 1.35);
             } else {
+                self.fill_rounded(dc, brush, cx_p, cy_p, cw_p, ch_p, 7.0, if cmd_hov { theme.surface_hover } else { theme.input_bg });
+                self.stroke_rounded(dc, brush, cx_p, cy_p, cw_p, ch_p, 7.0, if cmd_hov { theme.border } else { theme.border_subtle }, 1.0);
                 draw_icon(dc, brush, rs, IconKind::Search, cx_p + 12.0, cy_p + ch_p * 0.5, 12.0, theme.text_muted, 1.3);
                 if let Some(ref sfmt) = self.ui_small_fmt {
-                    self.draw_ui_text(dc, brush, sfmt, "Commands", cx_p + 23.0, cy_p, cx_p + cw_p - 40.0, cy_p + ch_p, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
+                    self.draw_ui_text(dc, brush, sfmt, "Search", cx_p + 23.0, cy_p, cx_p + cw_p - 40.0, cy_p + ch_p, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
                     self.draw_ui_text(dc, brush, sfmt, "Ctrl+P", cx_p + cw_p - 42.0, cy_p, cx_p + cw_p - 7.0, cy_p + ch_p, theme.gutter_text, DWRITE_TEXT_ALIGNMENT_TRAILING);
                 }
             }
         }
 
-        let [jx, jy, jw, jh] = metrics.scratch_btn;
-        let j_active = tabs.get(ui.active_tab).map(|t| t.is_scratch).unwrap_or(false);
-        let j_hov = ui.hover_region == HitRegion::NewScratchTab;
-        self.fill_rounded(dc, brush, jx, jy, jw, jh, 7.0, if j_hov { theme.surface_hover } else if j_active { theme.accent_soft } else { theme.surface_bg });
-        self.stroke_rounded(dc, brush, jx, jy, jw, jh, 7.0, if j_hov || j_active { theme.accent } else { theme.border_subtle }, 1.0);
-        if jw <= 36.0 {
-            draw_icon(dc, brush, rs, IconKind::Ghost, jx + jw * 0.5, jy + jh * 0.5, 12.5, theme.accent, 1.35);
-        } else {
-            draw_icon(dc, brush, rs, IconKind::Ghost, jx + 12.0, jy + jh * 0.5, 12.0, theme.accent, 1.35);
-            if let Some(ref sfmt) = self.ui_small_fmt {
-                self.draw_ui_text(dc, brush, sfmt, "Temp", jx + 22.0, jy, jx + jw - 5.0, jy + jh, if j_active { theme.accent } else { theme.text }, DWRITE_TEXT_ALIGNMENT_LEADING);
-            }
-        }
-
         let [stx, sty, stw, sth] = metrics.sticky_btn;
         let st_hov = ui.hover_region == HitRegion::TitleStickyBtn;
-        self.fill_rounded(dc, brush, stx, sty, stw, sth, 7.0, if st_hov { theme.surface_hover } else { theme.surface_bg });
-        self.stroke_rounded(dc, brush, stx, sty, stw, sth, 7.0, if st_hov { theme.border } else { theme.border_subtle }, 1.0);
-        if stw <= 36.0 {
-            draw_icon(dc, brush, rs, IconKind::StickyWindow, stx + stw * 0.5, sty + sth * 0.5, 12.5, theme.warn, 1.35);
-        } else {
-            draw_icon(dc, brush, rs, IconKind::StickyWindow, stx + 12.0, sty + sth * 0.5, 12.0, theme.warn, 1.35);
-            if let Some(ref sfmt) = self.ui_small_fmt {
-                self.draw_ui_text(dc, brush, sfmt, "Sticky", stx + 21.0, sty, stx + stw - 4.0, sty + sth, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
-            }
+        if st_hov {
+            self.fill_rounded(dc, brush, stx, sty, stw, sth, 6.0, theme.tab_hover_bg);
         }
+        draw_icon(dc, brush, rs, IconKind::StickyWindow, stx + stw * 0.5, sty + sth * 0.5, 13.5, theme.warn, 1.35);
 
         let [spx, spy, spw, sph] = metrics.split_btn;
         let sp_on = ui.split_mode != SplitMode::None;
         let sp_hov = ui.hover_region == HitRegion::TitleSplitBtn;
-        self.fill_rounded(dc, brush, spx, spy, spw, sph, 7.0, if sp_on { theme.accent_soft } else if sp_hov { theme.surface_hover } else { theme.surface_bg });
-        self.stroke_rounded(dc, brush, spx, spy, spw, sph, 7.0, if sp_on { theme.accent } else { theme.border_subtle }, 1.0);
-        if spw <= 36.0 {
-            draw_icon(dc, brush, rs, IconKind::Split, spx + spw * 0.5, spy + sph * 0.5, 12.5, if sp_on { theme.accent } else { theme.text_secondary }, 1.35);
-        } else {
-            draw_icon(dc, brush, rs, IconKind::Split, spx + 12.0, spy + sph * 0.5, 12.0, if sp_on { theme.accent } else { theme.text_secondary }, 1.35);
-            if let Some(ref sfmt) = self.ui_small_fmt {
-                self.draw_ui_text(dc, brush, sfmt, "Split", spx + 21.0, spy, spx + spw - 4.0, spy + sph, if sp_on { theme.accent } else { theme.text }, DWRITE_TEXT_ALIGNMENT_LEADING);
-            }
+        if sp_on {
+            self.fill_rounded(dc, brush, spx, spy, spw, sph, 6.0, theme.accent_soft);
+        } else if sp_hov {
+            self.fill_rounded(dc, brush, spx, spy, spw, sph, 6.0, theme.tab_hover_bg);
         }
+        draw_icon(dc, brush, rs, IconKind::Split, spx + spw * 0.5, spy + sph * 0.5, 13.5, if sp_on { theme.accent } else if sp_hov { theme.text } else { theme.text_secondary }, 1.35);
 
         let [sx, sy, sw, sh] = metrics.share_btn;
         let s_open = ui.popover == PopoverKind::ShareMenu;
         let s_hov = ui.hover_region == HitRegion::TitleShareBtn;
         self.fill_rounded(dc, brush, sx, sy, sw, sh, 7.0, if s_open { theme.accent_soft } else if s_hov { theme.surface_hover } else { theme.surface_bg });
         self.stroke_rounded(dc, brush, sx, sy, sw, sh, 7.0, if s_open { theme.accent } else { theme.border_subtle }, 1.0);
-        draw_icon(dc, brush, rs, IconKind::Share, sx + 13.0, sy + sh * 0.5, 12.0, theme.accent, 1.35);
+        draw_icon(dc, brush, rs, IconKind::Share, sx + 12.0, sy + sh * 0.5, 12.0, theme.accent, 1.35);
         if let Some(ref sfmt) = self.ui_small_fmt {
-            self.draw_ui_text(dc, brush, sfmt, "Share", sx + 22.0, sy, sx + sw - 5.0, sy + sh, if s_open { theme.accent } else { theme.text }, DWRITE_TEXT_ALIGNMENT_LEADING);
+            self.draw_ui_text(dc, brush, sfmt, "Share", sx + 21.0, sy, sx + sw - 4.0, sy + sh, if s_open { theme.accent } else { theme.text }, DWRITE_TEXT_ALIGNMENT_LEADING);
         }
 
         let [tx, ty, tw, th] = metrics.theme_btn;
@@ -2966,8 +3000,12 @@ impl ScreenPainter {
         self.fill_rounded(dc, brush, tx, ty, tw, th, 7.0, if t_open { theme.accent_soft } else if t_hov { theme.surface_hover } else { theme.surface_bg });
         self.stroke_rounded(dc, brush, tx, ty, tw, th, 7.0, if t_open { theme.accent } else { theme.border_subtle }, 1.0);
         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        brush.SetColor(&theme.sheet_bg);
+        dc.FillEllipse(&D2D1_ELLIPSE { point: pt(tx + 12.0, ty + th * 0.5), radiusX: 5.5, radiusY: 5.5 }, brush);
+        brush.SetColor(&theme.border);
+        dc.DrawEllipse(&D2D1_ELLIPSE { point: pt(tx + 12.0, ty + th * 0.5), radiusX: 5.5, radiusY: 5.5 }, brush, 1.0, None);
         brush.SetColor(&theme.accent);
-        dc.FillEllipse(&D2D1_ELLIPSE { point: pt(tx + 11.0, ty + th * 0.5), radiusX: 4.0, radiusY: 4.0 }, brush);
+        dc.FillEllipse(&D2D1_ELLIPSE { point: pt(tx + 12.0, ty + th * 0.5), radiusX: 2.6, radiusY: 2.6 }, brush);
         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
         if let Some(ref sfmt) = self.ui_small_fmt {
             self.draw_ui_text(dc, brush, sfmt, theme.kind.label(), tx + 19.0, ty, tx + tw - 14.0, ty + th, if t_open { theme.accent } else { theme.text }, DWRITE_TEXT_ALIGNMENT_LEADING);

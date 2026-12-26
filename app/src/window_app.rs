@@ -1242,7 +1242,6 @@ impl WindowState {
             HitRegion::TabClose(i) => { self.ui.hover_tab = Some(i); self.ui.hover_tab_close = Some(i); IDC_ARROW }
             HitRegion::NewTab => { self.ui.hover_new_tab = true; IDC_ARROW }
             HitRegion::VaultToggleBtn => { self.ui.hover_tab_nav = Some(-2); IDC_ARROW }
-            HitRegion::VertTabsToggleBtn => { self.ui.hover_tab_nav = Some(-3); IDC_ARROW }
             HitRegion::TabScrollLeft => { self.ui.hover_tab_nav = Some(-1); IDC_ARROW }
             HitRegion::Caption(b) => { self.ui.hover_caption = Some(b); IDC_ARROW }
             HitRegion::Scrollbar => { self.ui.hover_scroll = true; IDC_ARROW }
@@ -1333,12 +1332,10 @@ impl WindowState {
                     | HitRegion::NewTab
                     | HitRegion::TabScrollLeft
                     | HitRegion::VaultToggleBtn
-                    | HitRegion::VertTabsToggleBtn
                     | HitRegion::VertTabsMenuBtn
                     | HitRegion::VertTabsPin
                     | HitRegion::TitleSplitBtn
                     | HitRegion::TitleStickyBtn
-                    | HitRegion::NewScratchTab
                     | HitRegion::VaultNavView(_)
                     | HitRegion::VaultFolderRow(_)
                     | HitRegion::VaultCard(_)
@@ -1404,12 +1401,10 @@ impl WindowState {
             }
             HitRegion::TabClose(i) => self.close_tab(i),
             HitRegion::NewTab => self.new_tab(false),
-            HitRegion::NewScratchTab => self.new_scratch_tab(),
             HitRegion::TitleSplitBtn => self.toggle_split(),
             HitRegion::TabScrollLeft => if self.ui.tab_scroll_idx > 0 { self.ui.tab_scroll_idx -= 1; self.request_redraw(); },
             HitRegion::TabScrollRight => if self.ui.tab_scroll_idx + 1 < self.tabs.len() { self.ui.tab_scroll_idx += 1; self.request_redraw(); },
             HitRegion::VaultToggleBtn => self.toggle_vault(),
-            HitRegion::VertTabsToggleBtn => self.toggle_vertical_tabs(),
             HitRegion::VertTabsMenuBtn => {
                 self.ui.vtabs_hover = true;
                 self.ui.popover = if self.ui.popover == PopoverKind::VertTabsMenu {
@@ -1444,7 +1439,7 @@ impl WindowState {
             }
             HitRegion::Status(StatusAction::LineCol) => self.open_overlay(OverlayKind::GoToLine),
             HitRegion::Status(StatusAction::Eol) => self.toggle_line_ending(),
-            HitRegion::Status(StatusAction::Zoom) => self.set_font_size(16.0),
+            HitRegion::Status(StatusAction::Zoom) => self.set_font_size(15.5),
             HitRegion::Status(StatusAction::Wrap) => self.toggle_wrap(),
             HitRegion::Status(StatusAction::CleanMd) => self.toggle_source_mode(),
             HitRegion::Status(StatusAction::Theme) => self.set_theme(self.theme_kind.next()),
@@ -1775,7 +1770,7 @@ impl WindowState {
                 0x46 /* F */ if shift => { self.open_new_folder_modal(); return true; }
                 0x4E /* N */ => {
                     if shift {
-                        self.new_scratch_tab();
+                        self.open_quick_capture_from_hotkey();
                     } else if self.ui.vault.open {
                         self.create_new_vault_note();
                     } else {
@@ -1821,7 +1816,7 @@ impl WindowState {
                 0x4B /* K */ if shift && self.ui.overlay == OverlayKind::None => { self.delete_current_line(); return true; }
                 0xBB /* = */ | 0x6B /* + */ => { self.zoom_by(1.0); return true; }
                 0xBD /* - */ | 0x6D /* - */ => { self.zoom_by(-1.0); return true; }
-                0x30 /* 0 */ | 0x60 /* num0 */ => { self.set_font_size(14.5); return true; }
+                0x30 /* 0 */ | 0x60 /* num0 */ => { self.set_font_size(15.5); return true; }
                 _ => {}
             }
             if vk == VK_TAB && self.tabs.len() > 1 {
@@ -3259,6 +3254,11 @@ impl WindowState {
                     self.request_redraw();
                     return;
                 }
+                if self.ui.vault.task_input_focused {
+                    self.ui.vault.task_input.push_str(&txt.replace(['\r', '\n'], " "));
+                    self.request_redraw();
+                    return;
+                }
                 let eol = self.active_tab().line_ending.as_str();
                 let norm = txt.replace("\r\n", "\n").replace('\r', "\n");
                 let final_txt = if eol == "\n" { norm } else { norm.replace('\n', eol) };
@@ -3618,34 +3618,20 @@ impl WindowState {
     }
 
     fn new_tab(&mut self, ephemeral: bool) {
+        self.clear_pending_styles();
         let tab = if ephemeral {
             TabDoc::new_ephemeral(format!("ghost-{}", slate_core::history_tree::now_ms()), "Private Note".to_owned())
         } else {
+            let untitled_n = self.tabs.iter().filter(|t| t.path.is_none() && !t.ephemeral).count();
+            let title = if untitled_n == 0 {
+                "Untitled".to_owned()
+            } else {
+                format!("Untitled {}", untitled_n + 1)
+            };
             let id = AppPaths::new_untitled_id(self.untitled_seq);
             self.untitled_seq += 1;
-            TabDoc::new_empty(id, "Untitled".to_owned())
+            TabDoc::new_empty(id, title)
         };
-        self.tabs.push(tab);
-        self.ui.active_tab = self.tabs.len() - 1;
-        self.ui.focused_pane = 0;
-        self.ui.selected_media_line = None;
-        self.ensure_tab_visible_in_strip(self.ui.active_tab);
-        self.painter.invalidate_cache();
-        self.reset_caret_blink();
-        self.sync_window_title();
-        self.request_redraw();
-    }
-
-    fn new_scratch_tab(&mut self) {
-        self.clear_pending_styles();
-        let count = self.tabs.iter().filter(|t| t.is_scratch).count();
-        let title = if count == 0 {
-            "Temp".to_owned()
-        } else {
-            format!("Temp {}", count + 1)
-        };
-        let doc_id = format!("temp-{}", slate_core::history_tree::now_ms());
-        let tab = TabDoc::new_scratch(doc_id, title);
         self.tabs.push(tab);
         self.ui.active_tab = self.tabs.len() - 1;
         self.ui.focused_pane = 0;
@@ -3656,7 +3642,6 @@ impl WindowState {
         self.reset_caret_blink();
         self.sync_window_title();
         self.request_redraw();
-        self.show_toast("Temp tab — auto-saves to Notepad");
     }
 
     fn toggle_split(&mut self) {
@@ -3688,13 +3673,13 @@ impl WindowState {
         if tab.ephemeral {
             return;
         }
-        let text = if tab.path.is_none() || tab.is_dirty() || tab.is_scratch {
+        let text = if tab.path.is_none() || tab.is_dirty() {
             let len = tab.engine.len_bytes().min(2 * 1024 * 1024);
             Some(tab.engine.slice_to_string(0, len))
         } else {
             None
         };
-        if tab.path.is_none() && text.as_deref().unwrap_or("").is_empty() && !tab.is_scratch {
+        if tab.path.is_none() && text.as_deref().unwrap_or("").trim().is_empty() {
             return;
         }
         self.ui.recently_closed.insert(
@@ -3703,7 +3688,6 @@ impl WindowState {
                 title: tab.title.clone(),
                 path: tab.path.clone(),
                 text,
-                is_scratch: tab.is_scratch,
                 closed_ms: slate_core::history_tree::now_ms(),
             },
         );
@@ -3733,13 +3717,9 @@ impl WindowState {
                 return;
             }
         }
-        let mut tab = if entry.is_scratch {
-            TabDoc::new_scratch(format!("temp-{}", slate_core::history_tree::now_ms()), entry.title.clone())
-        } else {
-            let id = AppPaths::new_untitled_id(self.untitled_seq);
-            self.untitled_seq += 1;
-            TabDoc::new_empty(id, entry.title.clone())
-        };
+        let id = AppPaths::new_untitled_id(self.untitled_seq);
+        self.untitled_seq += 1;
+        let mut tab = TabDoc::new_empty(id, entry.title.clone());
         if let Some(txt) = entry.text {
             if !txt.is_empty() {
                 tab.engine.insert(0, &txt);
@@ -3765,11 +3745,12 @@ impl WindowState {
 
     fn close_tab_checked(&mut self, idx: usize) -> bool {
         if idx >= self.tabs.len() { return false; }
+        let is_empty_draft = self.tabs[idx].path.is_none()
+            && self.tabs[idx].engine.slice_to_string(0, self.tabs[idx].engine.len_bytes().min(256)).trim().is_empty();
         if self.tabs[idx].ephemeral {
             self.tabs[idx].wipe_ephemeral();
-        } else if self.tabs[idx].is_scratch {
-            let closed = self.tabs[idx].clone();
-            self.record_closed_tab(&closed);
+        } else if is_empty_draft {
+            // Blank untitled tabs close cleanly without prompting.
         } else if self.tabs[idx].is_dirty() {
             let msg = format!("Save changes to {}?", self.tabs[idx].title);
             let wmsg = to_wide_str(&msg);
@@ -3961,7 +3942,6 @@ impl WindowState {
                     has_bom: loaded.has_bom,
                     read_only: false,
                     ephemeral: false,
-                    is_scratch: false,
                     used_mmap: loaded.used_mmap,
                     disk_stamp: loaded.stamp,
                     disk_conflict: false,
@@ -3975,7 +3955,7 @@ impl WindowState {
                 tab.refresh_title();
 
                 // Replace current unmodified vault note/untitled tab in serene 3-pane mode when opening from sidebar!
-                if self.tabs.len() == 1 && !self.tabs[0].ephemeral && !self.tabs[0].is_scratch && !self.tabs[0].is_dirty() && (self.ui.vault.open || self.tabs[0].path.is_none()) {
+                if self.tabs.len() == 1 && !self.tabs[0].ephemeral && !self.tabs[0].is_dirty() && (self.ui.vault.open || self.tabs[0].path.is_none()) {
                     let old_id = self.tabs[0].doc_id.clone();
                     SafetyLog::clear(&self.paths.recovery_path_for_id(&old_id));
                     self.tabs[0] = tab;
@@ -4551,7 +4531,6 @@ impl WindowState {
     fn run_command(&mut self, id: &str) {
         match id {
             "new_tab" => self.new_tab(false),
-            "new_scratch" => self.new_scratch_tab(),
             "toggle_split" => self.toggle_split(),
             "reopen_closed" => self.reopen_closed_tab(0),
             "new_folder" => self.open_new_folder_modal(),
@@ -4597,7 +4576,7 @@ impl WindowState {
             "reload" => if let Some(p) = self.active_tab().path.clone() { self.reload_tab_from_disk(&p); },
             "zoom_in" => self.zoom_by(1.0),
             "zoom_out" => self.zoom_by(-1.0),
-            "zoom_reset" => self.set_font_size(16.0),
+            "zoom_reset" => self.set_font_size(15.5),
             "shortcuts" => self.open_overlay(OverlayKind::Shortcuts),
             "vault_toggle" => self.toggle_vault(),
             "vertical_tabs" => self.toggle_vertical_tabs(),
@@ -4716,8 +4695,8 @@ impl WindowState {
     fn flush_recovery_logs(&mut self) {
         for tab in &mut self.tabs {
             if tab.ephemeral { continue; }
-            let persist = tab.is_dirty() || tab.is_scratch;
-            if persist && tab.log_dirty_pending {
+            let persist = tab.is_dirty() || (tab.path.is_none() && !tab.engine.is_empty());
+            if persist && (tab.log_dirty_pending || tab.recovery_needs_rewrite) {
                 let log_path = self.paths.recovery_path_for_id(&tab.doc_id);
                 let doc_path_s = tab.path.as_ref().map(|p| p.to_string_lossy().into_owned());
                 if SafetyLog::rewrite_snapshot(&log_path, doc_path_s.as_deref(), &tab.engine).is_ok() {
@@ -4738,7 +4717,7 @@ impl WindowState {
             path: t.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
             cursor: t.cursor,
             scroll_line: t.scroll_line,
-            dirty: t.is_dirty() || t.is_scratch,
+            dirty: t.is_dirty() || (t.path.is_none() && !t.engine.is_empty()),
         }).collect();
         let sess = SessionState { active_index: self.ui.active_tab.min(tabs.len().saturating_sub(1)), tabs };
         sess.save(&self.paths.session_file);
@@ -4746,19 +4725,18 @@ impl WindowState {
 
     fn restore_session(&mut self) {
         let sess = SessionState::load(&self.paths.session_file);
-        let mut scratch_seq = 0usize;
+        let mut draft_seq = 0usize;
         for st in sess.tabs {
             let log_path = self.paths.recovery_path_for_id(&st.doc_id);
-            let is_scratch = st.doc_id.starts_with("jot-") || st.doc_id.starts_with("temp-");
             if st.dirty && log_path.exists() {
                 if let Ok(rec) = SafetyLog::replay(&log_path) {
                     let path_opt = st.path.map(PathBuf::from).or_else(|| rec.file_path.map(PathBuf::from));
                     let le = rec.text.detect_line_ending();
                     let mut history = HistoryTree::new(TextEngine::new(), 0);
                     history.record(rec.text.clone(), st.cursor, st.cursor, "Recovered", CoalesceKind::None);
-                    let default_title = if is_scratch {
-                        scratch_seq += 1;
-                        if scratch_seq == 1 { "Temp".to_owned() } else { format!("Temp {scratch_seq}") }
+                    let default_title = if path_opt.is_none() {
+                        draft_seq += 1;
+                        if draft_seq == 1 { "Untitled".to_owned() } else { format!("Untitled {draft_seq}") }
                     } else {
                         "Untitled".to_owned()
                     };
@@ -4783,7 +4761,6 @@ impl WindowState {
                         has_bom: false,
                         read_only: false,
                         ephemeral: false,
-                        is_scratch,
                         used_mmap: false,
                         disk_stamp: path_opt.as_deref().and_then(file_stamp),
                         disk_conflict: false,
@@ -4792,7 +4769,7 @@ impl WindowState {
                         view_source: false,
                         pdf: None,
                         log_dirty_pending: false,
-                        recovery_needs_rewrite: is_scratch,
+                        recovery_needs_rewrite: true,
                     };
                     tab.refresh_title();
                     tab.cursor = tab.cursor.min(tab.engine.len_bytes());
@@ -5230,7 +5207,7 @@ impl WindowState {
                     let body = self.tabs[tab_idx].engine.slice_to_string(0, len);
                     let raw_title = self.tabs[tab_idx].title.clone();
                     let parsed = parse_note_metadata(&body, &raw_title);
-                    let stem = if parsed.title.trim().is_empty() || parsed.title == "Temp" {
+                    let stem = if parsed.title.trim().is_empty() {
                         "Untitled".to_owned()
                     } else {
                         parsed.title
@@ -5241,7 +5218,6 @@ impl WindowState {
                             SafetyLog::clear(&self.paths.recovery_path_for_id(&self.tabs[tab_idx].doc_id));
                             self.tabs[tab_idx].disk_stamp = file_stamp(&new_p);
                             self.tabs[tab_idx].path = Some(new_p);
-                            self.tabs[tab_idx].is_scratch = false;
                             self.tabs[tab_idx].history.mark_saved();
                             self.tabs[tab_idx].refresh_title();
                             let _ = self.refresh_vault(false);
@@ -5958,7 +5934,6 @@ impl WindowState {
             | HitRegion::Tab(_)
             | HitRegion::TabClose(_)
             | HitRegion::VaultToggleBtn
-            | HitRegion::VertTabsToggleBtn
             | HitRegion::VertTabsMenuBtn
             | HitRegion::VertTabsPin
             | HitRegion::VertTabsBg
@@ -5995,7 +5970,7 @@ impl WindowState {
                 } else {
                     vec![
                         ContextMenuItem { action_id: "new_tab", label: "New tab", shortcut: "Ctrl+N", danger: false },
-                        ContextMenuItem { action_id: "new_scratch", label: "New Temp tab (auto-saved)", shortcut: "Ctrl+Shift+N", danger: false },
+                        ContextMenuItem { action_id: "quick_capture", label: "Quick Note", shortcut: "Ctrl+Shift+N", danger: false },
                         ContextMenuItem { action_id: "toggle_split", label: if self.ui.split_mode == SplitMode::None { "Split view" } else { "Close split view" }, shortcut: "Ctrl+Alt+S", danger: false },
                         ContextMenuItem { action_id: "---", label: "", shortcut: "", danger: false },
                         ContextMenuItem {
@@ -6227,7 +6202,7 @@ impl WindowState {
             }
             ContextMenuKind::TitleBar(tab_opt) => match item.action_id {
                 "new_tab" => self.new_tab(false),
-                "new_scratch" => self.new_scratch_tab(),
+                "quick_capture" => self.open_quick_capture_from_hotkey(),
                 "toggle_split" => self.toggle_split(),
                 "close_tab" => self.close_tab(tab_opt.unwrap_or(self.ui.active_tab)),
                 "close_others" => self.close_other_tabs(tab_opt.unwrap_or(self.ui.active_tab)),

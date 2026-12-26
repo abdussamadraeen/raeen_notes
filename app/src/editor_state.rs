@@ -270,7 +270,6 @@ pub struct TabDoc {
     pub has_bom: bool,
     pub read_only: bool,
     pub ephemeral: bool,
-    pub is_scratch: bool,
     pub used_mmap: bool,
     pub disk_stamp: Option<(u64, u64)>,
     pub disk_conflict: bool,
@@ -307,7 +306,6 @@ impl TabDoc {
             has_bom: false,
             read_only: false,
             ephemeral: false,
-            is_scratch: false,
             used_mmap: false,
             disk_stamp: None,
             disk_conflict: false,
@@ -324,13 +322,6 @@ impl TabDoc {
         let mut t = Self::new_empty(doc_id, title);
         t.ephemeral = true;
         t.recovery_needs_rewrite = false;
-        t
-    }
-
-    pub fn new_scratch(doc_id: String, title: String) -> Self {
-        let mut t = Self::new_empty(doc_id, title);
-        t.is_scratch = true;
-        t.recovery_needs_rewrite = true;
         t
     }
 
@@ -422,7 +413,6 @@ pub struct ClosedTabEntry {
     pub title: String,
     pub path: Option<PathBuf>,
     pub text: Option<String>,
-    pub is_scratch: bool,
     pub closed_ms: u64,
 }
 
@@ -504,10 +494,8 @@ pub enum HitRegion {
     DragBar,
     Caption(CaptionBtn),
     VaultToggleBtn,
-    VertTabsToggleBtn,
     TitleCommandPill,
     TitleSplitBtn,
-    NewScratchTab,
     TitleStickyBtn,
     TitleShareBtn,
     TitleThemeBtn,
@@ -668,7 +656,6 @@ pub struct LayoutMetrics {
     pub vault_w: f32,
     pub action_bar_h: f32,
     pub cmd_pill: [f32; 4],
-    pub scratch_btn: [f32; 4],
     pub sticky_btn: [f32; 4],
     pub split_btn: [f32; 4],
     pub share_btn: [f32; 4],
@@ -725,7 +712,6 @@ impl Default for LayoutMetrics {
             vault_w: 0.0,
             action_bar_h: 38.0,
             cmd_pill: [0.0; 4],
-            scratch_btn: [0.0; 4],
             sticky_btn: [0.0; 4],
             split_btn: [0.0; 4],
             share_btn: [0.0; 4],
@@ -798,15 +784,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scratch_tab_is_not_ephemeral_and_preserves_title() {
-        let mut t = TabDoc::new_scratch("temp-123".to_owned(), "Temp".to_owned());
-        assert!(t.is_scratch);
+    fn untitled_tab_preserves_title_and_palette_has_sticky_and_split() {
+        let mut t = TabDoc::new_empty("tab-123".to_owned(), "Untitled".to_owned());
         assert!(!t.ephemeral);
         assert!(t.recovery_needs_rewrite);
-        assert_eq!(t.display_title(), "Temp");
+        assert_eq!(t.display_title(), "Untitled");
         t.refresh_title();
-        assert_eq!(t.display_title(), "Temp");
-        assert!(filter_palette("temp").iter().any(|p| p.id == "new_scratch"));
+        assert_eq!(t.display_title(), "Untitled");
+        assert!(filter_palette("new tab").iter().any(|p| p.id == "new_tab"));
         assert!(filter_palette("split").iter().any(|p| p.id == "toggle_split"));
         assert!(filter_palette("sticky").iter().any(|p| p.id == "sticky_desktop"));
     }
