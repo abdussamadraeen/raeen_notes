@@ -68,6 +68,10 @@ pub(crate) enum IconKind {
     ExternalLink,
     Split,
     Zap,
+    StickyWindow,
+    FountainPen,
+    Pencil,
+    PaintBrush,
 }
 
 /// Crisp anti-aliased Direct2D vector icons snapped to a 16x16 coordinate box
@@ -467,6 +471,33 @@ pub(crate) unsafe fn draw_icon(
             line(6.4, 13.8, 11.6, 7.4);
             line(11.6, 7.4, 7.9, 7.4);
             line(7.9, 7.4, 9.6, 2.2);
+        }
+        IconKind::StickyWindow => {
+            dc.DrawRoundedRectangle(&rrect(2.6, 2.6, 10.8, 10.8, 1.8), brush, stroke_w, round_stroke);
+            line(2.8, 5.8, 13.2, 5.8);
+            line(5.2, 8.6, 10.6, 8.6);
+            line(5.2, 10.8, 8.6, 10.8);
+        }
+        IconKind::FountainPen => {
+            line(8.0, 2.2, 4.5, 8.2);
+            line(4.5, 8.2, 6.2, 12.8);
+            line(6.2, 12.8, 9.8, 12.8);
+            line(9.8, 12.8, 11.5, 8.2);
+            line(11.5, 8.2, 8.0, 2.2);
+            line(8.0, 2.2, 8.0, 7.2);
+            dc.FillEllipse(&circ(8.0, 7.5, 1.0), brush);
+        }
+        IconKind::Pencil => {
+            line(11.8, 2.8, 13.2, 4.2);
+            line(13.2, 4.2, 5.8, 11.6);
+            line(5.8, 11.6, 2.8, 13.2);
+            line(2.8, 13.2, 4.4, 10.2);
+            line(4.4, 10.2, 11.8, 2.8);
+        }
+        IconKind::PaintBrush => {
+            line(12.2, 2.6, 6.8, 8.0);
+            dc.DrawRoundedRectangle(&rrect(2.8, 8.2, 5.2, 5.0, 2.2), brush, stroke_w, round_stroke);
+            line(6.2, 7.4, 8.6, 9.8);
         }
     }
 

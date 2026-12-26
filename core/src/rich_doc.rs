@@ -57,6 +57,9 @@ pub enum RichBlockKind {
     H1,
     H2,
     H3,
+    H4,
+    H5,
+    H6,
     Prose,
     Bullet { indent: usize },
     Numbered { num: usize, indent: usize },
@@ -249,6 +252,11 @@ pub fn strip_inline_rich(raw: &str, trim_prefix_bytes: usize) -> StrippedRichTex
         // **bold**
         if raw_bytes[i..].starts_with(b"**") {
             if let Some(rel_end) = raw[i + 2..].find("**") {
+                if rel_end == 0 {
+                    skip_u16(4, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
+                    i += 4;
+                    continue;
+                }
                 if rel_end > 0 {
                     skip_u16(2, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
                     let start_d = disp_u16_idx as u32;
@@ -270,6 +278,11 @@ pub fn strip_inline_rich(raw: &str, trim_prefix_bytes: usize) -> StrippedRichTex
         // ~~strikethrough~~
         if raw_bytes[i..].starts_with(b"~~") {
             if let Some(rel_end) = raw[i + 2..].find("~~") {
+                if rel_end == 0 {
+                    skip_u16(4, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
+                    i += 4;
+                    continue;
+                }
                 if rel_end > 0 {
                     skip_u16(2, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
                     let start_d = disp_u16_idx as u32;
@@ -291,6 +304,11 @@ pub fn strip_inline_rich(raw: &str, trim_prefix_bytes: usize) -> StrippedRichTex
         // ==highlight==
         if raw_bytes[i..].starts_with(b"==") {
             if let Some(rel_end) = raw[i + 2..].find("==") {
+                if rel_end == 0 {
+                    skip_u16(4, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
+                    i += 4;
+                    continue;
+                }
                 if rel_end > 0 {
                     skip_u16(2, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
                     let start_d = disp_u16_idx as u32;
@@ -714,6 +732,12 @@ pub fn parse_rich_doc(markdown: &str) -> RichDocument {
             (RichBlockKind::H2, leading + 3 + (rest.len() - rest.trim_start().len()))
         } else if let Some(rest) = after.strip_prefix("### ") {
             (RichBlockKind::H3, leading + 4 + (rest.len() - rest.trim_start().len()))
+        } else if let Some(rest) = after.strip_prefix("#### ") {
+            (RichBlockKind::H4, leading + 5 + (rest.len() - rest.trim_start().len()))
+        } else if let Some(rest) = after.strip_prefix("##### ") {
+            (RichBlockKind::H5, leading + 6 + (rest.len() - rest.trim_start().len()))
+        } else if let Some(rest) = after.strip_prefix("###### ") {
+            (RichBlockKind::H6, leading + 7 + (rest.len() - rest.trim_start().len()))
         } else if after.starts_with("- [ ] ") || after.starts_with("* [ ] ") {
             (RichBlockKind::Task { done: false, indent }, leading + 6)
         } else if after.starts_with("- [x] ")
@@ -897,14 +921,14 @@ pub fn inline_close_advance(line: &str, col_b: usize) -> usize {
     cur - start
 }
 
-/// Generates a clean Markdown table with `cols × rows` (`rows` includes the header row).
+/// Generates a clean empty Markdown table with `cols × rows` (`rows` includes the header row).
 pub fn build_markdown_table(cols: usize, rows: usize) -> String {
     let c = cols.clamp(1, 12);
     let r = rows.clamp(1, 20);
     let mut out = String::new();
     out.push('|');
-    for i in 1..=c {
-        out.push_str(&format!(" Col {i} |"));
+    for _ in 0..c {
+        out.push_str("     |");
     }
     out.push('\n');
     out.push('|');
@@ -920,6 +944,65 @@ pub fn build_markdown_table(cols: usize, rows: usize) -> String {
         out.push('\n');
     }
     out
+}
+
+fn classify_list_line(line: &str) -> Option<(usize, usize, Option<usize>, &str)> {
+    let ws_bytes = line.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+    let indent_w: usize = line[..ws_bytes]
+        .bytes()
+        .map(|b| if b == b'\t' { 2 } else { 1 })
+        .sum();
+    let after = &line[ws_bytes..];
+    if after.starts_with("- ") || after.starts_with("* ") {
+        return Some((ws_bytes, indent_w, None, ""));
+    }
+    if let Some((num, rest)) = parse_numbered_prefix(after) {
+        return Some((ws_bytes, indent_w, Some(num), rest));
+    }
+    None
+}
+
+/// Renumbers contiguous Markdown numbered list blocks around `seed_line`,
+/// maintaining independent hierarchical numbering across nested indentation depths.
+pub fn renumber_numbered_list_lines(lines: &[String], seed_line: usize) -> Vec<(usize, String)> {
+    if seed_line >= lines.len() || classify_list_line(&lines[seed_line]).is_none() {
+        return Vec::new();
+    }
+    let mut start = seed_line;
+    while start > 0 && classify_list_line(&lines[start - 1]).is_some() {
+        start -= 1;
+    }
+    let mut end = seed_line + 1;
+    while end < lines.len() && classify_list_line(&lines[end]).is_some() {
+        end += 1;
+    }
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut updates = Vec::new();
+    for (idx, line) in lines.iter().enumerate().take(end).skip(start) {
+        if let Some((ws_bytes, indent_w, num_opt, rest)) = classify_list_line(line) {
+            while stack.last().map(|&(d, _)| d > indent_w).unwrap_or(false) {
+                stack.pop();
+            }
+            if let Some(old_num) = num_opt {
+                let next_num = if let Some(top) = stack.last_mut() {
+                    if top.0 == indent_w {
+                        top.1 += 1;
+                        top.1
+                    } else {
+                        stack.push((indent_w, 1));
+                        1
+                    }
+                } else {
+                    stack.push((indent_w, 1));
+                    1
+                };
+                if next_num != old_num {
+                    updates.push((idx, format!("{}{}. {rest}", &line[..ws_bytes], next_num)));
+                }
+            }
+        }
+    }
+    updates
 }
 
 fn parse_table_cells(line: &str) -> Vec<String> {
@@ -992,8 +1075,6 @@ pub fn table_modify_row_col(
             for (ri, r) in rows.iter_mut().enumerate() {
                 let val = if ri == 1 && is_table_separator(&all_lines[start + 1]) {
                     "---".to_owned()
-                } else if ri == 0 {
-                    format!("Col {}", col_count + 1)
                 } else {
                     String::new()
                 };
@@ -1053,6 +1134,15 @@ pub fn rich_doc_to_json(doc: &RichDocument) -> String {
                 }
                 RichBlockKind::H3 => {
                     o.insert("kind".to_owned(), Json::Str("h3".to_owned()));
+                }
+                RichBlockKind::H4 => {
+                    o.insert("kind".to_owned(), Json::Str("h4".to_owned()));
+                }
+                RichBlockKind::H5 => {
+                    o.insert("kind".to_owned(), Json::Str("h5".to_owned()));
+                }
+                RichBlockKind::H6 => {
+                    o.insert("kind".to_owned(), Json::Str("h6".to_owned()));
                 }
                 RichBlockKind::Prose => {
                     o.insert("kind".to_owned(), Json::Str("prose".to_owned()));

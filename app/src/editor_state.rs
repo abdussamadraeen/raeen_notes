@@ -38,6 +38,7 @@ pub enum PopoverKind {
     TablePicker,
     InsertMenu,
     NoteStyle,
+    TextStyleMenu,
     VertTabsMenu,
 }
 
@@ -220,8 +221,9 @@ pub const PALETTE_COMMANDS: &[PaletteItem] = &[
     PaletteItem { id: "save", label: "Save", shortcut: "Ctrl+S" },
     PaletteItem { id: "save_as", label: "Save As…", shortcut: "Ctrl+Shift+S" },
     PaletteItem { id: "new_tab", label: "New Standalone Tab", shortcut: "" },
-    PaletteItem { id: "new_scratch", label: "New Jot Tab (Auto-Saved Scratch)", shortcut: "Ctrl+Shift+N" },
+    PaletteItem { id: "new_scratch", label: "New Temp Tab (Auto-Saved)", shortcut: "Ctrl+Shift+N" },
     PaletteItem { id: "toggle_split", label: "Toggle Split View", shortcut: "Ctrl+Alt+S" },
+    PaletteItem { id: "sticky_desktop", label: "Pop Out Desktop Sticky Note", shortcut: "Ctrl+Alt+D" },
     PaletteItem { id: "vertical_tabs", label: "Toggle Vertical Tabs", shortcut: "Ctrl+Alt+V" },
     PaletteItem { id: "reopen_closed", label: "Reopen Recently Closed Tab", shortcut: "" },
     PaletteItem { id: "switch_tab", label: "Switch Open Tabs", shortcut: "Ctrl+Shift+A" },
@@ -473,6 +475,9 @@ pub struct UiSnapshot {
     pub selected_media_line: Option<usize>,
     pub image_resize: Option<ImageDragState>,
     pub context_menu: ContextMenuState,
+    pub pending_bold: bool,
+    pub pending_italic: bool,
+    pub pending_highlight: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -503,6 +508,7 @@ pub enum HitRegion {
     TitleCommandPill,
     TitleSplitBtn,
     NewScratchTab,
+    TitleStickyBtn,
     TitleShareBtn,
     TitleThemeBtn,
     TabScrollLeft,
@@ -560,8 +566,8 @@ pub enum HitRegion {
     VaultTaskToggle(usize),
     VaultTaskOpen(usize),
     // Clean Formatting & Action Toolbar
-    FmtH1,
-    FmtH2,
+    FmtTextStyleBtn,
+    TextStyleOption(u8),
     FmtBold,
     FmtItalic,
     FmtHighlight,
@@ -663,9 +669,11 @@ pub struct LayoutMetrics {
     pub action_bar_h: f32,
     pub cmd_pill: [f32; 4],
     pub scratch_btn: [f32; 4],
+    pub sticky_btn: [f32; 4],
     pub split_btn: [f32; 4],
     pub share_btn: [f32; 4],
     pub theme_btn: [f32; 4],
+    pub text_style_btn: [f32; 4],
     pub folder_btn: [f32; 4],
     pub table_btn: [f32; 4],
     pub insert_btn: [f32; 4],
@@ -718,9 +726,11 @@ impl Default for LayoutMetrics {
             action_bar_h: 38.0,
             cmd_pill: [0.0; 4],
             scratch_btn: [0.0; 4],
+            sticky_btn: [0.0; 4],
             split_btn: [0.0; 4],
             share_btn: [0.0; 4],
             theme_btn: [0.0; 4],
+            text_style_btn: [0.0; 4],
             folder_btn: [0.0; 4],
             table_btn: [0.0; 4],
             insert_btn: [0.0; 4],
@@ -789,14 +799,15 @@ mod tests {
 
     #[test]
     fn scratch_tab_is_not_ephemeral_and_preserves_title() {
-        let mut t = TabDoc::new_scratch("jot-123".to_owned(), "Jot".to_owned());
+        let mut t = TabDoc::new_scratch("temp-123".to_owned(), "Temp".to_owned());
         assert!(t.is_scratch);
         assert!(!t.ephemeral);
         assert!(t.recovery_needs_rewrite);
-        assert_eq!(t.display_title(), "Jot");
+        assert_eq!(t.display_title(), "Temp");
         t.refresh_title();
-        assert_eq!(t.display_title(), "Jot");
-        assert!(filter_palette("jot").iter().any(|p| p.id == "new_scratch"));
+        assert_eq!(t.display_title(), "Temp");
+        assert!(filter_palette("temp").iter().any(|p| p.id == "new_scratch"));
         assert!(filter_palette("split").iter().any(|p| p.id == "toggle_split"));
+        assert!(filter_palette("sticky").iter().any(|p| p.id == "sticky_desktop"));
     }
 }

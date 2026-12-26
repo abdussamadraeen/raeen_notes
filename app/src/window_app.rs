@@ -87,6 +87,7 @@ use crate::media_store::{
 use crate::note_chrome::{filter_slash_options, filter_wikilinks};
 use crate::pdf_export::export_note_to_pdf;
 use crate::screen_painter::{rich_link_at_line_byte, BlockKind, RichHitResult, ScreenPainter};
+use crate::sticky_win::{default_sticky_note_path, StickyWinManager, WM_APP_STICKY_SAVED};
 use crate::storage_dir::{AppPaths, AppSettings, SessionState, SessionTab};
 use crate::theme::ThemeKind;
 use crate::vault_store::{local_now_parts, VaultStore};
@@ -135,6 +136,7 @@ struct WindowState {
     theme_kind: ThemeKind,
     vault: VaultStore,
     voice: VoiceMemo,
+    sticky_wins: StickyWinManager,
 }
 
 pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
@@ -276,6 +278,9 @@ pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
         selected_media_line: None,
         image_resize: None,
         context_menu: ContextMenuState::default(),
+        pending_bold: false,
+        pending_italic: false,
+        pending_highlight: false,
     };
 
     let vault_root = paths.resolve_vault_dir(&settings);
@@ -308,6 +313,7 @@ pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
         theme_kind,
         vault,
         voice: VoiceMemo::new(),
+        sticky_wins: StickyWinManager::new(),
     });
 
     let had_cli_files = !initial_files.is_empty();
@@ -530,7 +536,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         st.ui.vault.voice_secs = st.voice.elapsed_secs();
                         st.request_redraw();
                     }
-                    if st.ui.focused && st.ui.overlay == OverlayKind::None {
+                    if st.ui.focused {
                         st.ui.caret_visible = !st.ui.caret_visible;
                         st.request_redraw();
                     }
@@ -557,6 +563,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_APP_IPC => { st.drain_ipc(); LRESULT(0) }
         WM_APP_INDEX_CHUNK => { st.drain_index_chunks(); LRESULT(0) }
+        WM_APP_STICKY_SAVED => { st.on_sticky_saved(); LRESULT(0) }
         WM_DROPFILES => {
             let hdrop = HDROP(wparam.0 as *mut _);
             let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
@@ -840,6 +847,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let _ = KillTimer(Some(hwnd), TIMER_WAL);
                 let _ = ReleaseCapture();
             }
+            st.sticky_wins.close_all();
             st.persist_all_before_exit();
             unsafe { let _ = DestroyWindow(hwnd); }
             LRESULT(0)
@@ -1293,6 +1301,7 @@ impl WindowState {
                     | HitRegion::VertTabsSearch
                     | HitRegion::ReopenClosedTab(_)
                     | HitRegion::FmtFolderBtn
+                    | HitRegion::FmtTextStyleBtn
                     | HitRegion::FmtTable
                     | HitRegion::FmtInsertBtn
                     | HitRegion::FmtNoteStyle
@@ -1300,6 +1309,7 @@ impl WindowState {
                     | HitRegion::InsertOption(_)
                     | HitRegion::StyleTemplate(_)
                     | HitRegion::StyleTint(_)
+                    | HitRegion::TextStyleOption(_)
                     | HitRegion::ShareExportPdf
                     | HitRegion::ShareCopyImage
                     | HitRegion::ShareSaveImage
@@ -1327,6 +1337,7 @@ impl WindowState {
                     | HitRegion::VertTabsMenuBtn
                     | HitRegion::VertTabsPin
                     | HitRegion::TitleSplitBtn
+                    | HitRegion::TitleStickyBtn
                     | HitRegion::NewScratchTab
                     | HitRegion::VaultNavView(_)
                     | HitRegion::VaultFolderRow(_)
@@ -1375,6 +1386,7 @@ impl WindowState {
             },
             HitRegion::Tab(i) => {
                 if i < self.tabs.len() {
+                    self.clear_pending_styles();
                     self.ui.active_tab = i;
                     self.ui.focused_pane = 0;
                     self.ui.selected_media_line = None;
@@ -1493,6 +1505,7 @@ impl WindowState {
                 self.request_redraw();
             }
             HitRegion::EditorPane(pane) | HitRegion::Gutter(pane) => {
+                self.clear_pending_styles();
                 self.ui.focused_pane = pane;
                 self.ui.vault.search_focused = false;
                 self.ui.vault.task_input_focused = false;
@@ -1712,6 +1725,7 @@ impl WindowState {
             match vk.0 {
                 0x4C /* L */ => { self.run_command("line_nums"); return true; }
                 0x4D /* M */ => { self.run_command("clean_md"); return true; }
+                0x44 /* D */ => { self.open_desktop_sticky_for_active(); return true; }
                 0x4E /* N */ => { self.run_command("vault_new"); return true; }
                 0x53 /* S */ => { self.toggle_split(); return true; }
                 0x56 /* V */ => { self.toggle_vertical_tabs(); return true; }
@@ -2007,10 +2021,52 @@ impl WindowState {
         }
     }
 
+    fn clear_pending_styles(&mut self) {
+        self.ui.pending_bold = false;
+        self.ui.pending_italic = false;
+        self.ui.pending_highlight = false;
+    }
+
     fn insert_user_text(&mut self, text: &str) {
         if text.is_empty() || self.active_tab().read_only { return; }
         self.ui.selected_media_line = None;
+        let has_pending = self.ui.pending_bold || self.ui.pending_italic || self.ui.pending_highlight;
         let is_word_char = text.chars().all(|c| !c.is_whitespace());
+        if has_pending && self.is_rich_active() && self.active_tab().extra_carets.is_empty() && !self.active_tab().has_selection() {
+            let pb = self.ui.pending_bold;
+            let pi = self.ui.pending_italic;
+            let ph = self.ui.pending_highlight;
+            self.clear_pending_styles();
+            if is_word_char {
+                let mut pre = String::new();
+                let mut suf = String::new();
+                if ph { pre.push_str("=="); suf.insert_str(0, "=="); }
+                if pb { pre.push_str("**"); suf.insert_str(0, "**"); }
+                if pi { pre.push('*'); suf.insert(0, '*'); }
+                let wrapped = format!("{pre}{text}{suf}");
+                let caret_back = suf.len();
+                {
+                    let tab = self.active_tab_mut();
+                    let old_lines = tab.engine.line_count();
+                    let (edit_line, _) = tab.engine.byte_to_line_col(tab.cursor);
+                    let after = tab.engine.insert(tab.cursor, &wrapped) + wrapped.len();
+                    tab.cursor = after - caret_back;
+                    tab.anchor = tab.cursor;
+                    let new_lines = tab.engine.line_count();
+                    tab.display.adjust_for_line_delta(edit_line, new_lines as isize - old_lines as isize);
+                    tab.preferred_x = None;
+                    tab.revision += 1;
+                    tab.history.record(tab.engine.clone(), tab.cursor, tab.anchor, "Type", CoalesceKind::TypingWord);
+                }
+                self.ensure_caret_visible();
+                self.reset_caret_blink();
+                self.arm_wal_timer();
+                self.update_inline_popup();
+                self.sync_window_title();
+                self.request_redraw();
+                return;
+            }
+        }
         let coalesce = if self.active_tab().extra_carets.is_empty() && text.len() <= 4 && is_word_char {
             CoalesceKind::TypingWord
         } else {
@@ -2109,6 +2165,12 @@ impl WindowState {
             let after = &lt[trim_len..];
             let prefix_len = if after.starts_with("- [ ] ") || after.starts_with("- [x] ") || after.starts_with("- [X] ") {
                 Some(trim_len + 6)
+            } else if after.starts_with("###### ") {
+                Some(trim_len + 7)
+            } else if after.starts_with("##### ") {
+                Some(trim_len + 6)
+            } else if after.starts_with("#### ") {
+                Some(trim_len + 5)
             } else if after.starts_with("### ") {
                 Some(trim_len + 4)
             } else if after.starts_with("## ") {
@@ -2258,8 +2320,9 @@ impl WindowState {
         }
         enum EnterPlan {
             ExitList(usize),
+            OutdentList(usize, usize),
             DoubleBreak { indent_inner: String, indent_close: String },
-            Continue(String),
+            Continue(String, Option<usize>),
         }
         let (eol, plan) = {
             let tab = self.active_tab();
@@ -2271,36 +2334,59 @@ impl WindowState {
             let in_code = !tab.is_markdown || is_line_in_fence(&tab.engine, line);
 
             if !in_code && (after == "- [ ] " || after == "- [ ]" || after == "- [x] " || after == "- " || after == "* " || after == "> ") {
-                (eol, EnterPlan::ExitList(line))
+                if !trimmed_ws.is_empty() {
+                    let drop_b = if trimmed_ws.starts_with('\t') { 1 } else { trimmed_ws.len().min(2) };
+                    (eol, EnterPlan::OutdentList(line, drop_b))
+                } else {
+                    (eol, EnterPlan::ExitList(line))
+                }
             } else if !in_code && tab.is_markdown && parse_numbered_prefix(after).is_some() {
                 let (num, rest) = parse_numbered_prefix(after).unwrap();
                 if rest.trim().is_empty() {
-                    (eol, EnterPlan::ExitList(line))
+                    if !trimmed_ws.is_empty() {
+                        let drop_b = if trimmed_ws.starts_with('\t') { 1 } else { trimmed_ws.len().min(2) };
+                        (eol, EnterPlan::OutdentList(line, drop_b))
+                    } else {
+                        (eol, EnterPlan::ExitList(line))
+                    }
                 } else {
-                    (eol, EnterPlan::Continue(format!("{trimmed_ws}{}. ", num + 1)))
+                    (eol, EnterPlan::Continue(format!("{trimmed_ws}{}. ", num + 1), Some(line + 1)))
                 }
             } else if !in_code && tab.is_markdown && (after.starts_with("- [ ] ") || after.starts_with("- [x] ") || after.starts_with("- [X] ")) {
-                (eol, EnterPlan::Continue(format!("{trimmed_ws}- [ ] ")))
+                (eol, EnterPlan::Continue(format!("{trimmed_ws}- [ ] "), None))
             } else if !in_code && tab.is_markdown && after.starts_with("- ") {
-                (eol, EnterPlan::Continue(format!("{trimmed_ws}- ")))
+                (eol, EnterPlan::Continue(format!("{trimmed_ws}- "), None))
             } else if !in_code && tab.is_markdown && after.starts_with("* ") {
-                (eol, EnterPlan::Continue(format!("{trimmed_ws}* ")))
+                (eol, EnterPlan::Continue(format!("{trimmed_ws}* "), None))
             } else if !in_code && tab.is_markdown && after.starts_with("> ") {
-                (eol, EnterPlan::Continue(format!("{trimmed_ws}> ")))
+                (eol, EnterPlan::Continue(format!("{trimmed_ws}> "), None))
             } else if in_code && !tab.has_selection() && col_b <= lt.len() && lt.is_char_boundary(col_b) {
                 let unit = auto_detect_indent_unit(&tab.engine);
                 let (before_ws, after_ws) = smart_code_newline_plan(&lt[..col_b], &lt[col_b..], unit);
                 if let Some(close_ws) = after_ws {
                     (eol, EnterPlan::DoubleBreak { indent_inner: before_ws, indent_close: close_ws })
                 } else {
-                    (eol, EnterPlan::Continue(before_ws))
+                    (eol, EnterPlan::Continue(before_ws, None))
                 }
             } else {
-                (eol, EnterPlan::Continue(trimmed_ws))
+                (eol, EnterPlan::Continue(trimmed_ws, None))
             }
         };
 
         match plan {
+            EnterPlan::OutdentList(line, drop_b) => {
+                let tab = self.active_tab_mut();
+                let ls = tab.engine.line_start_byte(line);
+                tab.engine.delete_range(ls, ls + drop_b);
+                tab.cursor = tab.engine.line_end_byte(line, false);
+                tab.anchor = tab.cursor;
+                tab.revision += 1;
+                tab.history.record(tab.engine.clone(), tab.cursor, tab.cursor, "Outdent List", CoalesceKind::None);
+                self.renumber_lists_at(line);
+                self.ensure_caret_visible();
+                self.arm_wal_timer();
+                self.request_redraw();
+            }
             EnterPlan::ExitList(line) => {
                 let tab = self.active_tab_mut();
                 let ls = tab.engine.line_start_byte(line);
@@ -2332,7 +2418,12 @@ impl WindowState {
                 self.sync_window_title();
                 self.request_redraw();
             }
-            EnterPlan::Continue(cont) => self.insert_user_text(&format!("{eol}{cont}")),
+            EnterPlan::Continue(cont, renum_line) => {
+                self.insert_user_text(&format!("{eol}{cont}"));
+                if let Some(rl) = renum_line {
+                    self.renumber_lists_at(rl);
+                }
+            }
         }
     }
 
@@ -2393,7 +2484,7 @@ impl WindowState {
                 let ls = self.active_tab().engine.line_start_byte(line);
                 let tab = self.active_tab_mut();
                 if shift {
-                    let lead = lt.bytes().take_while(|&b| b == b' ').count().min(2);
+                    let lead = if lt.starts_with('\t') { 1 } else { lt.bytes().take_while(|&b| b == b' ').count().min(2) };
                     if lead > 0 {
                         tab.engine.delete_range(ls, ls + lead);
                         tab.cursor = tab.cursor.saturating_sub(lead).max(ls);
@@ -2406,6 +2497,7 @@ impl WindowState {
                 }
                 tab.revision += 1;
                 tab.history.record(tab.engine.clone(), tab.cursor, tab.anchor, "Indent List", CoalesceKind::None);
+                self.renumber_lists_at(line);
                 self.arm_wal_timer();
                 self.request_redraw();
                 return;
@@ -2498,6 +2590,7 @@ impl WindowState {
     }
 
     fn move_horizontal(&mut self, right: bool, word: bool, shift: bool) {
+        self.clear_pending_styles();
         if !word && self.is_rich_active() && self.active_tab().extra_carets.is_empty() {
             let tab_copy = self.active_tab().clone();
             if !shift && tab_copy.cursor != tab_copy.anchor {
@@ -3256,14 +3349,124 @@ impl WindowState {
                     tab.cursor = end - mlen;
                 }
             }
+            tab.revision += 1;
+            tab.history.record(tab.engine.clone(), tab.cursor, tab.anchor, "Format", CoalesceKind::None);
+            self.ensure_caret_visible();
+            self.reset_caret_blink();
+            self.arm_wal_timer();
         } else {
-            let pos = tab.cursor;
-            tab.engine.insert(pos, &format!("{marker}{marker}"));
-            tab.cursor = pos + mlen;
-            tab.anchor = tab.cursor;
+            // Caret at whitespace/empty line: step past closing marker if right before it, else toggle pending state (never emit `****`).
+            let (line_idx, col_b) = tab.engine.byte_to_line_col(tab.cursor);
+            let line = tab.engine.line_text(line_idx);
+            if col_b + mlen <= line.len() && line.get(col_b..col_b + mlen) == Some(marker) {
+                tab.cursor += mlen;
+                tab.anchor = tab.cursor;
+            } else {
+                match marker {
+                    "**" => self.ui.pending_bold = !self.ui.pending_bold,
+                    "*" => self.ui.pending_italic = !self.ui.pending_italic,
+                    "==" => self.ui.pending_highlight = !self.ui.pending_highlight,
+                    _ => {}
+                }
+            }
+            self.reset_caret_blink();
+        }
+        self.request_redraw();
+    }
+
+    fn renumber_lists_at(&mut self, anchor_line: usize) {
+        let total = self.active_tab().engine.line_count();
+        if anchor_line >= total { return; }
+        let is_listish = |t: &str| {
+            let tr = t.trim_start();
+            parse_numbered_prefix(tr).is_some()
+                || tr.starts_with("- ")
+                || tr.starts_with("* ")
+                || tr.starts_with("- [ ")
+                || tr.starts_with("- [x")
+                || tr.starts_with("- [X")
+        };
+        let min_l = anchor_line.saturating_sub(250);
+        let max_l = (anchor_line + 250).min(total - 1);
+        let mut s = anchor_line;
+        while s > min_l && is_listish(&self.active_tab().engine.line_text(s - 1)) {
+            s -= 1;
+        }
+        let mut e = anchor_line;
+        while e < max_l && is_listish(&self.active_tab().engine.line_text(e + 1)) {
+            e += 1;
+        }
+        let orig: Vec<String> = (s..=e).map(|i| self.active_tab().engine.line_text(i)).collect();
+        let updates = slate_core::renumber_numbered_list_lines(&orig, anchor_line - s);
+        if !updates.is_empty() {
+            let tab = self.active_tab_mut();
+            let (cur_l, cur_c) = tab.engine.byte_to_line_col(tab.cursor);
+            for (local_i, rep) in updates.into_iter().rev() {
+                let abs_l = s + local_i;
+                let bs = tab.engine.line_start_byte(abs_l);
+                let be = tab.engine.line_end_byte(abs_l, false);
+                let _ = tab.engine.replace(bs, be, &rep);
+            }
+            if cur_l >= s && cur_l <= e {
+                let nls = tab.engine.line_start_byte(cur_l);
+                let nlt_len = tab.engine.line_text(cur_l).len();
+                let np = nls + cur_c.min(nlt_len);
+                tab.cursor = np;
+                tab.anchor = np;
+            }
+            tab.revision += 1;
+        }
+    }
+
+    fn set_line_heading_prefix(&mut self, prefix: &str) {
+        let tab = self.active_tab_mut();
+        if tab.read_only { return; }
+        let (sl, el) = if let Some((s, e)) = tab.selection_range() {
+            let (sl, _) = tab.engine.byte_to_line_col(s);
+            let (mut el, ec) = tab.engine.byte_to_line_col(e);
+            if ec == 0 && el > sl { el -= 1; }
+            (sl, el)
+        } else {
+            let (l, _) = tab.engine.byte_to_line_col(tab.cursor);
+            (l, l)
+        };
+        for l in (sl..=el).rev() {
+            let ls = tab.engine.line_start_byte(l);
+            let le = tab.engine.line_end_byte(l, false);
+            let line_s = tab.engine.line_text(l);
+            let lead_len = line_s.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+            let after = &line_s[lead_len..];
+            let body = after
+                .strip_prefix("###### ")
+                .or_else(|| after.strip_prefix("##### "))
+                .or_else(|| after.strip_prefix("#### "))
+                .or_else(|| after.strip_prefix("### "))
+                .or_else(|| after.strip_prefix("## "))
+                .or_else(|| after.strip_prefix("# "))
+                .or_else(|| after.strip_prefix("- [ ] "))
+                .or_else(|| after.strip_prefix("- [x] "))
+                .or_else(|| after.strip_prefix("- [X] "))
+                .or_else(|| after.strip_prefix("- "))
+                .or_else(|| after.strip_prefix("* "))
+                .or_else(|| after.strip_prefix("> "))
+                .or_else(|| parse_numbered_prefix(after).map(|(_, rest)| rest))
+                .unwrap_or(after);
+            let cur_col = tab.cursor.saturating_sub(ls);
+            let removed = line_s.len() - body.len();
+            let new_line = format!("{prefix}{body}");
+            let end = tab.engine.replace(ls, le, &new_line);
+            if sl == el {
+                let np = (ls + prefix.len() + cur_col.saturating_sub(removed)).min(end);
+                tab.cursor = np;
+                tab.anchor = np;
+            }
+        }
+        if sl != el {
+            tab.anchor = tab.engine.line_start_byte(sl);
+            tab.cursor = tab.engine.line_end_byte(el, false);
         }
         tab.revision += 1;
-        tab.history.record(tab.engine.clone(), tab.cursor, tab.anchor, "Format", CoalesceKind::None);
+        tab.history.record(tab.engine.clone(), tab.cursor, tab.anchor, "Text Style", CoalesceKind::None);
         self.ensure_caret_visible();
         self.reset_caret_blink();
         self.arm_wal_timer();
@@ -3271,13 +3474,28 @@ impl WindowState {
     }
 
     fn toggle_line_prefix(&mut self, prefix: &str) {
-        let tab = self.active_tab_mut();
-        if tab.read_only { return; }
+        let is_numbered = prefix == "1. ";
+        let (start_line, end_line) = {
+            let tab = self.active_tab();
+            if tab.read_only { return; }
+            if let Some((s, e)) = tab.selection_range() {
+                let (sl, _) = tab.engine.byte_to_line_col(s);
+                let (mut el, ec) = tab.engine.byte_to_line_col(e);
+                if ec == 0 && el > sl { el -= 1; }
+                (sl, el)
+            } else {
+                let (l, _) = tab.engine.byte_to_line_col(tab.cursor);
+                (l, l)
+            }
+        };
         let strip_any_prefix = |line_s: &str| -> (usize, String) {
             let lead_len = line_s.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
             let after = &line_s[lead_len..];
             let stripped = after
-                .strip_prefix("### ")
+                .strip_prefix("###### ")
+                .or_else(|| after.strip_prefix("##### "))
+                .or_else(|| after.strip_prefix("#### "))
+                .or_else(|| after.strip_prefix("### "))
                 .or_else(|| after.strip_prefix("## "))
                 .or_else(|| after.strip_prefix("# "))
                 .or_else(|| after.strip_prefix("- [ ] "))
@@ -3294,66 +3512,83 @@ impl WindowState {
             (removed, stripped.to_owned())
         };
 
-        let (start_line, end_line) = if let Some((s, e)) = tab.selection_range() {
-            let (sl, _) = tab.engine.byte_to_line_col(s);
-            let (mut el, ec) = tab.engine.byte_to_line_col(e);
-            if ec == 0 && el > sl { el -= 1; }
-            (sl, el)
-        } else {
-            let (l, _) = tab.engine.byte_to_line_col(tab.cursor);
-            (l, l)
-        };
-
-        if start_line == end_line {
-            let l = start_line;
-            let ls = tab.engine.line_start_byte(l);
-            let le = tab.engine.line_end_byte(l, false);
-            let cur_col = tab.cursor.saturating_sub(ls);
-            let line_s = tab.engine.line_text(l);
-            let lead_len = line_s.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
-            let after = &line_s[lead_len..];
-            let (new_line, new_col) = if let Some(rest) = after.strip_prefix(prefix) {
-                let removed = lead_len + prefix.len();
-                (rest.to_owned(), cur_col.saturating_sub(removed))
-            } else {
-                let (removed, body) = strip_any_prefix(&line_s);
-                let nl = format!("{prefix}{body}");
-                let rel = cur_col.saturating_sub(removed);
-                (nl, prefix.len() + rel)
-            };
-            let end = tab.engine.replace(ls, le, &new_line);
-            tab.cursor = (ls + new_col).min(end);
-            tab.anchor = tab.cursor;
-        } else {
-            let mut all_have = true;
-            for l in start_line..=end_line {
-                let txt = tab.engine.line_text(l);
-                if !txt.trim_start().starts_with(prefix) {
-                    all_have = false;
-                    break;
-                }
-            }
-            for l in (start_line..=end_line).rev() {
+        {
+            let tab = self.active_tab_mut();
+            if start_line == end_line {
+                let l = start_line;
                 let ls = tab.engine.line_start_byte(l);
                 let le = tab.engine.line_end_byte(l, false);
+                let cur_col = tab.cursor.saturating_sub(ls);
                 let line_s = tab.engine.line_text(l);
                 let lead_len = line_s.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+                let lead = &line_s[..lead_len];
                 let after = &line_s[lead_len..];
-                let new_line = if all_have {
-                    after.strip_prefix(prefix).unwrap_or(after).to_owned()
+                let already_match = if is_numbered {
+                    parse_numbered_prefix(after).map(|(_, rest)| (line_s.len() - rest.len(), format!("{lead}{rest}")))
                 } else {
-                    let (_, body) = strip_any_prefix(&line_s);
-                    format!("{prefix}{body}")
+                    after.strip_prefix(prefix).map(|rest| (prefix.len(), format!("{lead}{rest}")))
                 };
-                let _ = tab.engine.replace(ls, le, &new_line);
+                let (new_line, new_col) = if let Some((plen, rest_line)) = already_match {
+                    (rest_line, cur_col.saturating_sub(plen))
+                } else if is_numbered {
+                    let (removed, body) = strip_any_prefix(&line_s);
+                    let nl = format!("{lead}1. {body}");
+                    let rel = cur_col.saturating_sub(removed);
+                    (nl, lead.len() + 3 + rel)
+                } else {
+                    let (removed, body) = strip_any_prefix(&line_s);
+                    let nl = format!("{prefix}{body}");
+                    let rel = cur_col.saturating_sub(removed);
+                    (nl, prefix.len() + rel)
+                };
+                let end = tab.engine.replace(ls, le, &new_line);
+                tab.cursor = (ls + new_col).min(end);
+                tab.anchor = tab.cursor;
+            } else {
+                let mut all_have = true;
+                for l in start_line..=end_line {
+                    let txt = tab.engine.line_text(l);
+                    let tr = txt.trim_start();
+                    let matches = if is_numbered { parse_numbered_prefix(tr).is_some() } else { tr.starts_with(prefix) };
+                    if !matches {
+                        all_have = false;
+                        break;
+                    }
+                }
+                for l in (start_line..=end_line).rev() {
+                    let ls = tab.engine.line_start_byte(l);
+                    let le = tab.engine.line_end_byte(l, false);
+                    let line_s = tab.engine.line_text(l);
+                    let lead_len = line_s.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+                    let lead = &line_s[..lead_len];
+                    let after = &line_s[lead_len..];
+                    let new_line = if all_have {
+                        if is_numbered {
+                            parse_numbered_prefix(after).map(|(_, r)| format!("{lead}{r}")).unwrap_or(line_s.clone())
+                        } else {
+                            format!("{lead}{}", after.strip_prefix(prefix).unwrap_or(after))
+                        }
+                    } else if is_numbered {
+                        let (_, body) = strip_any_prefix(&line_s);
+                        let n = (l - start_line) + 1;
+                        format!("{lead}{n}. {body}")
+                    } else {
+                        let (_, body) = strip_any_prefix(&line_s);
+                        format!("{prefix}{body}")
+                    };
+                    let _ = tab.engine.replace(ls, le, &new_line);
+                }
+                let ns = tab.engine.line_start_byte(start_line);
+                let ne = tab.engine.line_end_byte(end_line, false);
+                tab.anchor = ns;
+                tab.cursor = ne;
             }
-            let ns = tab.engine.line_start_byte(start_line);
-            let ne = tab.engine.line_end_byte(end_line, false);
-            tab.anchor = ns;
-            tab.cursor = ne;
+            tab.revision += 1;
+            tab.history.record(tab.engine.clone(), tab.cursor, tab.anchor, "Block Format", CoalesceKind::None);
         }
-        tab.revision += 1;
-        tab.history.record(tab.engine.clone(), tab.cursor, tab.anchor, "Block Format", CoalesceKind::None);
+        if is_numbered {
+            self.renumber_lists_at(start_line);
+        }
         self.ensure_caret_visible();
         self.reset_caret_blink();
         self.arm_wal_timer();
@@ -3402,13 +3637,14 @@ impl WindowState {
     }
 
     fn new_scratch_tab(&mut self) {
+        self.clear_pending_styles();
         let count = self.tabs.iter().filter(|t| t.is_scratch).count();
         let title = if count == 0 {
-            "Jot".to_owned()
+            "Temp".to_owned()
         } else {
-            format!("Jot {}", count + 1)
+            format!("Temp {}", count + 1)
         };
-        let doc_id = format!("jot-{}", slate_core::history_tree::now_ms());
+        let doc_id = format!("temp-{}", slate_core::history_tree::now_ms());
         let tab = TabDoc::new_scratch(doc_id, title);
         self.tabs.push(tab);
         self.ui.active_tab = self.tabs.len() - 1;
@@ -3420,7 +3656,7 @@ impl WindowState {
         self.reset_caret_blink();
         self.sync_window_title();
         self.request_redraw();
-        self.show_toast("Jot tab — auto-saves to Notepad");
+        self.show_toast("Temp tab — auto-saves to Notepad");
     }
 
     fn toggle_split(&mut self) {
@@ -3498,7 +3734,7 @@ impl WindowState {
             }
         }
         let mut tab = if entry.is_scratch {
-            TabDoc::new_scratch(format!("jot-{}", slate_core::history_tree::now_ms()), entry.title.clone())
+            TabDoc::new_scratch(format!("temp-{}", slate_core::history_tree::now_ms()), entry.title.clone())
         } else {
             let id = AppPaths::new_untitled_id(self.untitled_seq);
             self.untitled_seq += 1;
@@ -4369,6 +4605,7 @@ impl WindowState {
             "quick_capture" => self.open_quick_capture_from_hotkey(),
             "vault_tasks" => { self.ui.vault.open = true; self.ui.vault.view = VaultView::Tasks; let _ = self.refresh_vault(true); self.request_redraw(); }
             "insert_table" => self.insert_table_template(),
+            "sticky_desktop" => self.open_desktop_sticky_for_active(),
             "sticky_note" => {
                 let eol = self.active_tab().line_ending.as_str().to_owned();
                 self.insert_user_text(&format!("{eol}> [!STICKY] Note here…{eol}"));
@@ -4377,17 +4614,25 @@ impl WindowState {
             "page_style" => {
                 let next = match self.ui.page_style.as_str() {
                     "blank" => "ruled",
-                    "ruled" => "grid",
+                    "ruled" => "wide",
+                    "wide" => "grid",
                     "grid" => "dots",
+                    "dots" => "cornell",
+                    "cornell" => "todo",
+                    "todo" => "music",
                     _ => "blank",
                 };
                 self.ui.page_style = next.to_owned();
                 self.settings.page_style = next.to_owned();
                 let label = match next {
-                    "ruled" => "Note style: Ruled",
-                    "grid" => "Note style: Grid",
-                    "dots" => "Note style: Dot Grid",
-                    _ => "Note style: Blank",
+                    "ruled" => "Page template: Ruled",
+                    "wide" => "Page template: Wide Ruled",
+                    "grid" => "Page template: Grid",
+                    "dots" => "Page template: Dot Grid",
+                    "cornell" => "Page template: Cornell Notes",
+                    "todo" => "Page template: To-Do List",
+                    "music" => "Page template: Music Staff",
+                    _ => "Page template: Blank",
                 };
                 self.request_redraw();
                 self.show_toast(label);
@@ -4504,7 +4749,7 @@ impl WindowState {
         let mut scratch_seq = 0usize;
         for st in sess.tabs {
             let log_path = self.paths.recovery_path_for_id(&st.doc_id);
-            let is_scratch = st.doc_id.starts_with("jot-");
+            let is_scratch = st.doc_id.starts_with("jot-") || st.doc_id.starts_with("temp-");
             if st.dirty && log_path.exists() {
                 if let Ok(rec) = SafetyLog::replay(&log_path) {
                     let path_opt = st.path.map(PathBuf::from).or_else(|| rec.file_path.map(PathBuf::from));
@@ -4513,7 +4758,7 @@ impl WindowState {
                     history.record(rec.text.clone(), st.cursor, st.cursor, "Recovered", CoalesceKind::None);
                     let default_title = if is_scratch {
                         scratch_seq += 1;
-                        if scratch_seq == 1 { "Jot".to_owned() } else { format!("Jot {scratch_seq}") }
+                        if scratch_seq == 1 { "Temp".to_owned() } else { format!("Temp {scratch_seq}") }
                     } else {
                         "Untitled".to_owned()
                     };
@@ -4933,6 +5178,7 @@ impl WindowState {
     fn handle_ui_action(&mut self, hit: HitRegion, click_x: f32, click_y: f32) {
         match hit {
             HitRegion::TitleCommandPill => self.open_overlay(OverlayKind::Palette),
+            HitRegion::TitleStickyBtn => self.open_desktop_sticky_for_active(),
             HitRegion::TitleThemeBtn => {
                 self.ui.popover = if self.ui.popover == PopoverKind::ThemeMenu { PopoverKind::None } else { PopoverKind::ThemeMenu };
                 self.request_redraw();
@@ -4948,25 +5194,61 @@ impl WindowState {
                 self.request_redraw();
             }
             HitRegion::FmtFolderBtn => {
-                self.ui.popover = if self.ui.popover == PopoverKind::MoveFolder { PopoverKind::None } else { PopoverKind::MoveFolder };
+                if self.ui.popover == PopoverKind::MoveFolder {
+                    self.ui.popover = PopoverKind::None;
+                } else {
+                    let _ = self.vault.sync_vault(true);
+                    self.ui.vault.folders = self.vault.list_folders();
+                    self.ui.popover = PopoverKind::MoveFolder;
+                }
                 self.request_redraw();
             }
             HitRegion::MoveFolderItem(idx) => {
                 self.ui.popover = PopoverKind::None;
-                let folder_rel = if idx == usize::MAX {
-                    String::new()
+                let (folder_rel, folder_label) = if idx == usize::MAX {
+                    (String::new(), "Root".to_owned())
+                } else if let Some(f) = self.ui.vault.folders.get(idx) {
+                    (f.rel_path.clone(), f.name.clone())
                 } else {
-                    self.ui.vault.folders.get(idx).map(|f| f.rel_path.clone()).unwrap_or_default()
+                    return;
                 };
                 let tab_idx = self.editing_tab_idx();
                 if let Some(old_p) = self.tabs[tab_idx].path.clone() {
                     if self.tabs[tab_idx].is_dirty() { self.save_tab_to_path(tab_idx, &old_p); }
-                    if let Ok(new_p) = self.vault.move_note_to_folder(&old_p, &folder_rel) {
-                        self.tabs[tab_idx].path = Some(new_p);
-                        self.tabs[tab_idx].refresh_title();
-                        let _ = self.refresh_vault(false);
-                        self.sync_window_title();
-                        self.show_toast("Moved note");
+                    match self.vault.move_note_to_folder(&old_p, &folder_rel) {
+                        Ok(new_p) => {
+                            self.tabs[tab_idx].path = Some(new_p);
+                            self.tabs[tab_idx].refresh_title();
+                            let _ = self.refresh_vault(false);
+                            self.sync_window_title();
+                            self.show_toast(format!("Moved to {folder_label}"));
+                        }
+                        Err(e) => self.show_toast(e),
+                    }
+                } else {
+                    let len = self.tabs[tab_idx].engine.len_bytes();
+                    let body = self.tabs[tab_idx].engine.slice_to_string(0, len);
+                    let raw_title = self.tabs[tab_idx].title.clone();
+                    let parsed = parse_note_metadata(&body, &raw_title);
+                    let stem = if parsed.title.trim().is_empty() || parsed.title == "Temp" {
+                        "Untitled".to_owned()
+                    } else {
+                        parsed.title
+                    };
+                    let folder_opt = if folder_rel.is_empty() { None } else { Some(folder_rel.as_str()) };
+                    match self.vault.create_note_in_folder(folder_opt, &stem, &body, None, CardColor::None, &[]) {
+                        Ok(new_p) => {
+                            SafetyLog::clear(&self.paths.recovery_path_for_id(&self.tabs[tab_idx].doc_id));
+                            self.tabs[tab_idx].disk_stamp = file_stamp(&new_p);
+                            self.tabs[tab_idx].path = Some(new_p);
+                            self.tabs[tab_idx].is_scratch = false;
+                            self.tabs[tab_idx].history.mark_saved();
+                            self.tabs[tab_idx].refresh_title();
+                            let _ = self.refresh_vault(false);
+                            self.sync_window_title();
+                            self.show_toast(format!("Moved to {folder_label}"));
+                        }
+                        Err(e) => self.show_toast(e),
                     }
                 }
                 self.request_redraw();
@@ -5019,8 +5301,23 @@ impl WindowState {
                 }
             }
             // Formatting toolbar buttons
-            HitRegion::FmtH1 => self.toggle_line_prefix("# "),
-            HitRegion::FmtH2 => self.toggle_line_prefix("## "),
+            HitRegion::FmtTextStyleBtn => {
+                self.ui.popover = if self.ui.popover == PopoverKind::TextStyleMenu { PopoverKind::None } else { PopoverKind::TextStyleMenu };
+                self.request_redraw();
+            }
+            HitRegion::TextStyleOption(slot) => {
+                self.ui.popover = PopoverKind::None;
+                let prefix = match slot {
+                    0 => "# ",
+                    1 => "###### ",
+                    2 => "## ",
+                    3 => "### ",
+                    4 => "#### ",
+                    5 => "##### ",
+                    _ => "",
+                };
+                self.set_line_heading_prefix(prefix);
+            }
             HitRegion::FmtBold => self.toggle_inline_wrap("**"),
             HitRegion::FmtItalic => self.toggle_inline_wrap("*"),
             HitRegion::FmtHighlight => self.toggle_inline_wrap("=="),
@@ -5049,12 +5346,16 @@ impl WindowState {
                 self.insert_user_text(&format!("{eol}---{eol}"));
             }
             HitRegion::FmtInsertBtn => {
-                self.ui.popover = if self.ui.popover == PopoverKind::InsertMenu {
-                    PopoverKind::None
+                if self.voice.recording {
+                    self.toggle_voice_memo();
                 } else {
-                    PopoverKind::InsertMenu
-                };
-                self.request_redraw();
+                    self.ui.popover = if self.ui.popover == PopoverKind::InsertMenu {
+                        PopoverKind::None
+                    } else {
+                        PopoverKind::InsertMenu
+                    };
+                    self.request_redraw();
+                }
             }
             HitRegion::InsertOption(idx) => {
                 self.ui.popover = PopoverKind::None;
@@ -5080,13 +5381,31 @@ impl WindowState {
                 self.request_redraw();
             }
             HitRegion::StyleTemplate(idx) => {
-                let ps = match idx { 1 => "ruled", 2 => "grid", 3 => "dots", _ => "blank" };
+                let ps = match idx {
+                    1 => "ruled",
+                    2 => "wide",
+                    3 => "grid",
+                    4 => "dots",
+                    5 => "cornell",
+                    6 => "todo",
+                    7 => "music",
+                    _ => "blank",
+                };
                 self.ui.page_style = ps.to_owned();
                 self.settings.page_style = ps.to_owned();
                 self.request_redraw();
             }
             HitRegion::StyleTint(idx) => {
-                let st = match idx { 1 => "cream", 2 => "sky", 3 => "sage", 4 => "rose", 5 => "slate", _ => "default" };
+                let st = match idx {
+                    1 => "cream",
+                    2 => "yellow",
+                    3 => "sky",
+                    4 => "sage",
+                    5 => "rose",
+                    6 => "lavender",
+                    7 => "slate",
+                    _ => "default",
+                };
                 self.ui.sheet_tint = st.to_owned();
                 self.settings.sheet_tint = st.to_owned();
                 self.request_redraw();
@@ -5237,11 +5556,18 @@ impl WindowState {
                 self.request_redraw();
             }
             HitRegion::VaultInkTool(t) => {
-                self.ui.vault.ink.tool = match t { 1 => InkTool::Highlighter, 2 => InkTool::Eraser, _ => InkTool::Pen };
+                self.ui.vault.ink.tool = match t {
+                    1 => InkTool::Fountain,
+                    2 => InkTool::Pencil,
+                    3 => InkTool::Brush,
+                    4 => InkTool::Highlighter,
+                    5 => InkTool::Eraser,
+                    _ => InkTool::Pen,
+                };
                 self.request_redraw();
             }
             HitRegion::VaultInkSize(s) => {
-                self.ui.vault.ink.stroke_size = s.min(2);
+                self.ui.vault.ink.stroke_size = s.min(4);
                 self.request_redraw();
             }
             HitRegion::VaultInkShapeToggle => {
@@ -5258,8 +5584,12 @@ impl WindowState {
             HitRegion::VaultInkPaper => {
                 self.ui.vault.ink.paper = match self.ui.vault.ink.paper {
                     PaperStyle::DotGrid => PaperStyle::Ruled,
-                    PaperStyle::Ruled => PaperStyle::Grid,
-                    PaperStyle::Grid => PaperStyle::Blank,
+                    PaperStyle::Ruled => PaperStyle::WideRuled,
+                    PaperStyle::WideRuled => PaperStyle::Grid,
+                    PaperStyle::Grid => PaperStyle::Cornell,
+                    PaperStyle::Cornell => PaperStyle::Todo,
+                    PaperStyle::Todo => PaperStyle::Music,
+                    PaperStyle::Music => PaperStyle::Blank,
                     PaperStyle::Blank => PaperStyle::DotGrid,
                 };
                 self.request_redraw();
@@ -5484,7 +5814,7 @@ impl WindowState {
                     "task" => Some("- [ ] ".to_owned()),
                     "bullet" => Some("- ".to_owned()),
                     "numbered" | "num" => Some("1. ".to_owned()),
-                    "table" => Some("| Column 1 | Column 2 | Column 3 |\n| --- | --- | --- |\n| Item | Details | Status |\n".to_owned()),
+                    "table" => Some(slate_core::commands::TABLE_TEMPLATE_3X3.to_owned()),
                     "quote" => Some("> ".to_owned()),
                     "highlight" => Some("==highlight==".to_owned()),
                     "code" => Some("```\n\n```".to_owned()),
@@ -5494,7 +5824,7 @@ impl WindowState {
                         let (y, m, d, _, _) = local_now_parts();
                         Some(format!("# Meeting Notes — {y:04}-{m:02}-{d:02}\n\n## Attendees\n- \n\n## Agenda\n1. \n\n## Action Items\n- [ ] \n"))
                     }
-                    "brief" | "tpl_brief" => Some("# Project Brief\n\n> [!NOTE] Executive Summary\n\n## Milestones\n| Milestone | Owner | Target |\n| --- | --- | --- |\n| Phase 1 |  |  |\n\n## Next Steps\n- [ ] \n".to_owned()),
+                    "brief" | "tpl_brief" => Some("# Project Brief\n\n> [!NOTE] Executive Summary\n\n## Milestones\n|  |  |  |\n| --- | --- | --- |\n|  |  |  |\n\n## Next Steps\n- [ ] \n".to_owned()),
                     "today" => {
                         let (y, m, d, _, _) = local_now_parts();
                         Some(format!("{y:04}-{m:02}-{d:02}"))
@@ -5665,7 +5995,7 @@ impl WindowState {
                 } else {
                     vec![
                         ContextMenuItem { action_id: "new_tab", label: "New tab", shortcut: "Ctrl+N", danger: false },
-                        ContextMenuItem { action_id: "new_scratch", label: "New Jot tab (auto-saved)", shortcut: "Ctrl+Shift+N", danger: false },
+                        ContextMenuItem { action_id: "new_scratch", label: "New Temp tab (auto-saved)", shortcut: "Ctrl+Shift+N", danger: false },
                         ContextMenuItem { action_id: "toggle_split", label: if self.ui.split_mode == SplitMode::None { "Split view" } else { "Close split view" }, shortcut: "Ctrl+Alt+S", danger: false },
                         ContextMenuItem { action_id: "---", label: "", shortcut: "", danger: false },
                         ContextMenuItem {
@@ -5703,6 +6033,7 @@ impl WindowState {
                     kind: ContextMenuKind::NoteCard(idx),
                     items: vec![
                         ContextMenuItem { action_id: "open", label: "Open Note", shortcut: "", danger: false },
+                        ContextMenuItem { action_id: "sticky_desktop", label: "Stick to Desktop", shortcut: "Ctrl+Alt+D", danger: false },
                         ContextMenuItem { action_id: "pin", label: if n.pinned { "Unpin Note" } else { "Pin Note" }, shortcut: "", danger: false },
                         ContextMenuItem { action_id: "export_pdf", label: "Export as PDF…", shortcut: "", danger: false },
                         ContextMenuItem { action_id: "trash", label: if n.trashed { "Restore Note" } else { "Move to Trash" }, shortcut: "", danger: !n.trashed },
@@ -5825,6 +6156,12 @@ impl WindowState {
         match kind {
             ContextMenuKind::NoteCard(card_i) => match item.action_id {
                 "open" => self.handle_ui_action(HitRegion::VaultCard(card_i), 0.0, 0.0),
+                "sticky_desktop" => {
+                    if let Some(n) = self.ui.vault.notes.get(card_i).cloned() {
+                        let body = std::fs::read_to_string(&n.abs_path).unwrap_or_default();
+                        self.open_desktop_sticky_for_note(Some(n.abs_path), n.title, body);
+                    }
+                }
                 "pin" => self.handle_ui_action(HitRegion::VaultCardPin(card_i), 0.0, 0.0),
                 "export_pdf" => {
                     if let Some(n) = self.ui.vault.notes.get(card_i).cloned() {
@@ -6127,8 +6464,9 @@ impl WindowState {
 
     fn insert_table_template(&mut self) {
         let eol = self.active_tab().line_ending.as_str().to_owned();
-        let tbl = format!("{eol}| Column 1 | Column 2 | Column 3 |{eol}| --- | --- | --- |{eol}| Item | Details | Status |{eol}");
-        self.insert_user_text(&tbl);
+        let raw_tbl = slate_core::commands::TABLE_TEMPLATE_3X3;
+        let tbl = if eol == "\n" { raw_tbl.to_owned() } else { raw_tbl.replace('\n', &eol) };
+        self.insert_user_text(&format!("{eol}{tbl}"));
     }
 
     fn insert_meeting_template(&mut self) {
@@ -6140,8 +6478,56 @@ impl WindowState {
 
     fn insert_brief_template(&mut self) {
         let eol = self.active_tab().line_ending.as_str().to_owned();
-        let tpl = format!("# Project Brief{eol}{eol}> [!NOTE] Executive Summary{eol}{eol}## Milestones{eol}| Milestone | Owner | Target |{eol}| --- | --- | --- |{eol}| Phase 1 |  |  |{eol}{eol}## Next Steps{eol}- [ ] {eol}");
+        let tpl = format!("# Project Brief{eol}{eol}> [!NOTE] Executive Summary{eol}{eol}## Milestones{eol}|  |  |  |{eol}| --- | --- | --- |{eol}|  |  |  |{eol}{eol}## Next Steps{eol}- [ ] {eol}");
         self.insert_user_text(&tpl);
+    }
+
+    fn open_desktop_sticky_for_active(&mut self) {
+        let tab_idx = self.editing_tab_idx();
+        let (path_opt, title, body) = {
+            let t = &self.tabs[tab_idx];
+            (t.path.clone(), t.title.clone(), t.engine.slice_to_string(0, t.engine.len_bytes().min(128 * 1024)))
+        };
+        if let Some(ref p) = path_opt {
+            if self.tabs[tab_idx].is_dirty() {
+                self.save_tab_to_path(tab_idx, p);
+            }
+        }
+        self.open_desktop_sticky_for_note(path_opt, title, body);
+    }
+
+    fn open_desktop_sticky_for_note(&mut self, abs_path: Option<PathBuf>, title: String, initial_body: String) {
+        let file_path = abs_path.unwrap_or_else(|| {
+            let p = default_sticky_note_path(&self.vault.vault_root);
+            let _ = std::fs::write(&p, initial_body.as_bytes());
+            p
+        });
+        let display_title = title.trim_end_matches(".md").trim_end_matches(".txt").to_owned();
+        match self.sticky_wins.open_note(self.hwnd, file_path, display_title, initial_body) {
+            Ok(_) => {
+                let _ = self.refresh_vault(false);
+                self.show_toast("Pinned desktop Sticky Note");
+            }
+            Err(e) => self.show_toast(e),
+        }
+    }
+
+    fn on_sticky_saved(&mut self) {
+        let mut changed_paths = Vec::new();
+        for tab in &self.tabs {
+            if !tab.is_dirty() {
+                if let Some(ref p) = tab.path {
+                    if file_stamp(p) != tab.disk_stamp {
+                        changed_paths.push(p.clone());
+                    }
+                }
+            }
+        }
+        for p in changed_paths {
+            self.reload_tab_from_disk(&p);
+        }
+        let _ = self.refresh_vault(false);
+        self.request_redraw();
     }
 
     fn toggle_voice_memo(&mut self) {

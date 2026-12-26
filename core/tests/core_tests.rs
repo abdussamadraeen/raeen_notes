@@ -518,7 +518,9 @@ fn shared_themes_commands_ink_rich_doc_and_vault_fs() {
     // Commands & templates registry
     let reg = slate_core::commands_registry_json();
     assert!(reg.contains("\"table\"") && reg.contains("\"meeting\"") && reg.contains("\"export_pdf\""));
-    assert!(slate_core::slash_expansion("table", "2026-12-24").unwrap().contains("| Column 1 |"));
+    let tbl = slate_core::slash_expansion("table", "2026-12-24").unwrap();
+    assert!(tbl.contains("|     |     |     |") && !tbl.contains("Column 1"));
+    assert!(!slate_core::build_markdown_table(3, 3).contains("Col 1"));
 
     // Ink format roundtrip
     let strokes = vec![slate_core::InkStroke {
@@ -545,6 +547,20 @@ fn shared_themes_commands_ink_rich_doc_and_vault_fs() {
     assert_eq!((s, e, rep.as_str()), (6, 15, "world"));
     assert_eq!(slate_core::smart_enter_continuation("2. second"), Some("3. ".to_owned()));
     assert_eq!(slate_core::smart_enter_continuation("3. "), None);
+
+    // Hierarchical renumbering & H4-H6 / Notepad styles & empty star scrubbing
+    let lines: Vec<String> = vec![
+        "1. First".into(),
+        "  4. Nested A".into(),
+        "  9. Nested B".into(),
+        "5. Second".into(),
+    ];
+    let patches = slate_core::renumber_numbered_list_lines(&lines, 0);
+    assert_eq!(patches, vec![(1, "  1. Nested A".to_owned()), (2, "  2. Nested B".to_owned()), (3, "2. Second".to_owned())]);
+    assert_eq!(slate_core::clean_markdown_text("Hello ****world", false), "Hello world");
+    let hdoc = slate_core::parse_rich_doc("#### Section\n##### Subsection\n###### Subtitle\n");
+    let hjson = slate_core::rich_doc_to_json(&hdoc);
+    assert!(hjson.contains("\"h4\"") && hjson.contains("\"h5\"") && hjson.contains("\"h6\""));
 
     // Pure std::fs vault operations
     let tmp_vault = std::env::temp_dir().join(format!("slate_vault_fs_test_{}", std::process::id()));

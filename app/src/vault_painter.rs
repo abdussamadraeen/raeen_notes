@@ -292,9 +292,7 @@ impl ScreenPainter {
                 }
                 let ico = if tab.pdf.is_some() {
                     IconKind::FilePdf
-                } else if tab.is_scratch {
-                    IconKind::Zap
-                } else if tab.ephemeral {
+                } else if tab.is_scratch || tab.ephemeral {
                     IconKind::Ghost
                 } else {
                     IconKind::FileText
@@ -599,6 +597,9 @@ impl ScreenPainter {
             if ui.vault.search_query.is_empty() { theme.text_muted } else { theme.text },
             DWRITE_TEXT_ALIGNMENT_LEADING,
         );
+        if ui.vault.search_focused {
+            self.draw_input_caret(dc, brush, ui_small, &ui.vault.search_query, sx + 28.0, sy, sy + sh, sx + sw - 22.0, ui.caret_visible, theme.accent);
+        }
         if !ui.vault.search_query.is_empty() {
             draw_icon(dc, brush, rs, IconKind::Close, sx + sw - 14.0, sy + sh * 0.5, 11.0, theme.text_muted, 1.4);
         }
@@ -849,6 +850,9 @@ impl ScreenPainter {
         draw_icon(dc, brush, rs, IconKind::Search, rx + 14.0, hy + 17.0, 12.5, theme.text_muted, 1.35);
         let sq = if ui.vault.search_query.is_empty() { "Search" } else { &ui.vault.search_query };
         self.draw_ui_text(dc, brush, ui_small, sq, rx + 28.0, hy + 2.0, rx + sw - 12.0, hy + 32.0, if ui.vault.search_query.is_empty() { theme.text_muted } else { theme.text }, DWRITE_TEXT_ALIGNMENT_LEADING);
+        if ui.vault.search_focused {
+            self.draw_input_caret(dc, brush, ui_small, &ui.vault.search_query, rx + 28.0, hy + 2.0, hy + 32.0, rx + sw - 12.0, ui.caret_visible, theme.accent);
+        }
 
         let vbx = rx - 66.0;
         if vbx > hx + 180.0 {
@@ -1002,6 +1006,9 @@ impl ScreenPainter {
             draw_icon(dc, brush, rs, IconKind::Plus, cx + 20.0, iy + 20.0, 14.0, theme.accent, 1.6);
             let tin = if ui.vault.task_input.is_empty() { "New task…" } else { &ui.vault.task_input };
             self.draw_ui_text(dc, brush, ui_card, tin, cx + 38.0, iy, cx + col_w - 16.0, iy + 40.0, if ui.vault.task_input.is_empty() { theme.text_muted } else { theme.text }, DWRITE_TEXT_ALIGNMENT_LEADING);
+            if ui.vault.task_input_focused {
+                self.draw_input_caret(dc, brush, ui_card, &ui.vault.task_input, cx + 38.0, iy, iy + 40.0, cx + col_w - 16.0, ui.caret_visible, theme.accent);
+            }
 
             let list_top = top + 126.0;
             let mut ry = list_top - ui.vault.workspace_scroll;
@@ -1072,6 +1079,14 @@ impl ScreenPainter {
                 && y <= m.scratch_btn[1] + m.scratch_btn[3]
             {
                 return Some(HitRegion::NewScratchTab);
+            }
+            if m.sticky_btn[2] > 0.0
+                && x >= m.sticky_btn[0]
+                && x <= m.sticky_btn[0] + m.sticky_btn[2]
+                && y >= m.sticky_btn[1]
+                && y <= m.sticky_btn[1] + m.sticky_btn[3]
+            {
+                return Some(HitRegion::TitleStickyBtn);
             }
             if m.split_btn[2] > 0.0
                 && x >= m.split_btn[0]

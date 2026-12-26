@@ -99,6 +99,9 @@ pub(crate) enum BlockKind {
     H1,
     H2,
     H3,
+    H4,
+    H5,
+    H6,
     Prose,
     Bullet,
     Numbered { num: usize },
@@ -283,6 +286,11 @@ fn strip_inline_rich(raw: &str, trim_prefix_bytes: usize) -> StrippedRichLine {
         // **bold**
         if raw_bytes[i..].starts_with(b"**") {
             if let Some(rel_end) = raw[i + 2..].find("**") {
+                if rel_end == 0 {
+                    skip_ascii(4, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
+                    i += 4;
+                    continue;
+                }
                 if rel_end > 0 {
                     skip_ascii(2, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
                     let start_d = disp_u16_idx as u32;
@@ -335,6 +343,11 @@ fn strip_inline_rich(raw: &str, trim_prefix_bytes: usize) -> StrippedRichLine {
         // ~~strikethrough~~
         if raw_bytes[i..].starts_with(b"~~") {
             if let Some(rel_end) = raw[i + 2..].find("~~") {
+                if rel_end == 0 {
+                    skip_ascii(4, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
+                    i += 4;
+                    continue;
+                }
                 if rel_end > 0 {
                     skip_ascii(2, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
                     let start_d = disp_u16_idx as u32;
@@ -352,6 +365,11 @@ fn strip_inline_rich(raw: &str, trim_prefix_bytes: usize) -> StrippedRichLine {
         // ==highlight==
         if raw_bytes[i..].starts_with(b"==") {
             if let Some(rel_end) = raw[i + 2..].find("==") {
+                if rel_end == 0 {
+                    skip_ascii(4, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
+                    i += 4;
+                    continue;
+                }
                 if rel_end > 0 {
                     skip_ascii(2, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
                     let start_d = disp_u16_idx as u32;
@@ -555,6 +573,9 @@ pub struct ScreenPainter {
     md_h1_fmt: Option<IDWriteTextFormat>,
     md_h2_fmt: Option<IDWriteTextFormat>,
     md_h3_fmt: Option<IDWriteTextFormat>,
+    md_h4_fmt: Option<IDWriteTextFormat>,
+    md_h5_fmt: Option<IDWriteTextFormat>,
+    md_h6_fmt: Option<IDWriteTextFormat>,
     layout_cache: HashMap<LayoutKey, (IDWriteTextLayout, Vec<u16>, bool)>,
     pub(crate) rich_doc: Option<RichDocLayout>,
     pub(crate) sticky_hits: Vec<([f32; 4], usize)>,
@@ -613,6 +634,9 @@ impl ScreenPainter {
             md_h1_fmt: None,
             md_h2_fmt: None,
             md_h3_fmt: None,
+            md_h4_fmt: None,
+            md_h5_fmt: None,
+            md_h6_fmt: None,
             layout_cache: HashMap::new(),
             rich_doc: None,
             sticky_hits: Vec::new(),
@@ -892,9 +916,12 @@ impl ScreenPainter {
             }
         };
         self.md_prose_fmt = make_md((self.font_size * 1.03).max(12.0), DWRITE_FONT_WEIGHT_NORMAL, 1.56);
-        self.md_h1_fmt = make_md((self.font_size * 1.76).max(19.0), DWRITE_FONT_WEIGHT_BOLD, 1.25);
-        self.md_h2_fmt = make_md((self.font_size * 1.34).max(15.0), DWRITE_FONT_WEIGHT_SEMI_BOLD, 1.32);
-        self.md_h3_fmt = make_md((self.font_size * 1.14).max(13.0), DWRITE_FONT_WEIGHT_SEMI_BOLD, 1.40);
+        self.md_h1_fmt = make_md((self.font_size * 1.88).max(20.0), DWRITE_FONT_WEIGHT_BOLD, 1.24);
+        self.md_h2_fmt = make_md((self.font_size * 1.48).max(16.0), DWRITE_FONT_WEIGHT_BOLD, 1.30);
+        self.md_h3_fmt = make_md((self.font_size * 1.26).max(14.0), DWRITE_FONT_WEIGHT_SEMI_BOLD, 1.36);
+        self.md_h4_fmt = make_md((self.font_size * 1.13).max(13.0), DWRITE_FONT_WEIGHT_SEMI_BOLD, 1.42);
+        self.md_h5_fmt = make_md((self.font_size * 1.04).max(12.0), DWRITE_FONT_WEIGHT_SEMI_BOLD, 1.48);
+        self.md_h6_fmt = make_md((self.font_size * 1.28).max(14.0), DWRITE_FONT_WEIGHT_NORMAL, 1.38);
     }
 
     pub fn line_height(&self) -> f32 {
@@ -1082,25 +1109,30 @@ impl ScreenPainter {
             (has_sb, primary.y + 4.0 + scroll_frac * (track_h - thumb_h).max(0.0), thumb_h)
         };
 
-        // Titlebar controls layout: Search/Commands | Jot (Scratch) | Split | Share | Theme | _ □ ×
+        // Titlebar controls layout: Commands | Temp | Sticky | Split | Share | Theme | _ □ ×
         let show_tabs = !ui.vertical_tabs;
         let caption_total_w = CAPTION_BTN_W * 3.0;
         let theme_btn = [width - caption_total_w - 86.0, 7.0, 80.0, 24.0];
         let share_btn = [theme_btn[0] - 66.0, 7.0, 62.0, 24.0];
-        let split_btn = if width >= 820.0 {
+        let split_btn = if width >= 880.0 {
             [share_btn[0] - 58.0, 7.0, 54.0, 24.0]
         } else {
             [share_btn[0] - 32.0, 7.0, 28.0, 24.0]
         };
-        let scratch_btn = if width >= 880.0 {
-            [split_btn[0] - 56.0, 7.0, 52.0, 24.0]
+        let sticky_btn = if width >= 960.0 {
+            [split_btn[0] - 66.0, 7.0, 62.0, 24.0]
         } else {
             [split_btn[0] - 32.0, 7.0, 28.0, 24.0]
         };
-        let cmd_pill = if width >= 1120.0 {
-            [scratch_btn[0] - 122.0, 7.0, 114.0, 24.0]
+        let scratch_btn = if width >= 820.0 {
+            [sticky_btn[0] - 64.0, 7.0, 60.0, 24.0]
+        } else {
+            [sticky_btn[0] - 32.0, 7.0, 28.0, 24.0]
+        };
+        let cmd_pill = if width >= 1160.0 {
+            [scratch_btn[0] - 118.0, 7.0, 112.0, 24.0]
         } else if width >= 680.0 {
-            [scratch_btn[0] - 36.0, 7.0, 28.0, 24.0]
+            [scratch_btn[0] - 34.0, 7.0, 28.0, 24.0]
         } else {
             [0.0; 4]
         };
@@ -1153,7 +1185,7 @@ impl ScreenPainter {
 
         // Compute exact action-bar button anchors (fixes misaligned dropdown popovers!)
         let folder_lbl = crate::note_chrome::active_folder_label(active, vault_root);
-        let (folder_btn, table_btn, insert_btn, style_btn) = crate::note_chrome::layout_action_bar_anchors(
+        let (text_style_btn, folder_btn, table_btn, insert_btn, style_btn) = crate::note_chrome::layout_action_bar_anchors(
             vault_w,
             primary.x + primary.w,
             editor_top,
@@ -1189,9 +1221,11 @@ impl ScreenPainter {
             action_bar_h,
             cmd_pill,
             scratch_btn,
+            sticky_btn,
             split_btn,
             share_btn,
             theme_btn,
+            text_style_btn,
             folder_btn,
             table_btn,
             insert_btn,
@@ -1732,11 +1766,17 @@ impl ScreenPainter {
 
             let (kind, trim_bytes, text_x_rel, marker_x_rel, min_h, gap_after) =
                 if let Some(rest) = after.strip_prefix("# ") {
-                    (BlockKind::H1, leading + 2 + (rest.len() - rest.trim_start().len()), 0.0, 0.0, (self.font_size * 2.20).round(), 6.0)
+                    (BlockKind::H1, leading + 2 + (rest.len() - rest.trim_start().len()), 0.0, 0.0, (self.font_size * 2.25).round(), 6.0)
                 } else if let Some(rest) = after.strip_prefix("## ") {
-                    (BlockKind::H2, leading + 3 + (rest.len() - rest.trim_start().len()), 0.0, 0.0, (self.font_size * 1.78).round(), 4.0)
+                    (BlockKind::H2, leading + 3 + (rest.len() - rest.trim_start().len()), 0.0, 0.0, (self.font_size * 1.82).round(), 4.0)
                 } else if let Some(rest) = after.strip_prefix("### ") {
-                    (BlockKind::H3, leading + 4 + (rest.len() - rest.trim_start().len()), 0.0, 0.0, (self.font_size * 1.58).round(), 3.0)
+                    (BlockKind::H3, leading + 4 + (rest.len() - rest.trim_start().len()), 0.0, 0.0, (self.font_size * 1.62).round(), 3.0)
+                } else if let Some(rest) = after.strip_prefix("#### ") {
+                    (BlockKind::H4, leading + 5 + (rest.len() - rest.trim_start().len()), 0.0, 0.0, (self.font_size * 1.56).round(), 3.0)
+                } else if let Some(rest) = after.strip_prefix("##### ") {
+                    (BlockKind::H5, leading + 6 + (rest.len() - rest.trim_start().len()), 0.0, 0.0, (self.font_size * 1.50).round(), 2.0)
+                } else if let Some(rest) = after.strip_prefix("###### ") {
+                    (BlockKind::H6, leading + 7 + (rest.len() - rest.trim_start().len()), 0.0, 0.0, (self.font_size * 1.62).round(), 4.0)
                 } else if after.starts_with("- [ ] ") || after.starts_with("* [ ] ") {
                     (BlockKind::Task { done: false }, leading + 6, extra_indent + 26.0, extra_indent, (self.font_size * 1.62).round(), 3.0)
                 } else if after.starts_with("- [x] ")
@@ -1776,6 +1816,9 @@ impl ScreenPainter {
                 BlockKind::H1 => self.md_h1_fmt.as_ref().or(self.md_prose_fmt.as_ref()),
                 BlockKind::H2 => self.md_h2_fmt.as_ref().or(self.md_prose_fmt.as_ref()),
                 BlockKind::H3 => self.md_h3_fmt.as_ref().or(self.md_prose_fmt.as_ref()),
+                BlockKind::H4 => self.md_h4_fmt.as_ref().or(self.md_prose_fmt.as_ref()),
+                BlockKind::H5 => self.md_h5_fmt.as_ref().or(self.md_prose_fmt.as_ref()),
+                BlockKind::H6 => self.md_h6_fmt.as_ref().or(self.md_prose_fmt.as_ref()),
                 _ => self.md_prose_fmt.as_ref().or(self.mono_fmt.as_ref()),
             };
             let right_pad = if matches!(kind, BlockKind::Quote { .. }) { 16.0 } else { 0.0 };
@@ -2554,15 +2597,16 @@ impl ScreenPainter {
             } else {
                 let sheet_col = match ui.sheet_tint.as_str() {
                     "cream" if !theme.kind.is_dark() => hex(0xFFF9E6, 1.0),
+                    "yellow" if !theme.kind.is_dark() => hex(0xFEF7C3, 1.0),
                     "sky" if !theme.kind.is_dark() => hex(0xEFF6FF, 1.0),
                     "sage" if !theme.kind.is_dark() => hex(0xECFDF5, 1.0),
                     "rose" if !theme.kind.is_dark() => hex(0xFFF1F2, 1.0),
+                    "lavender" if !theme.kind.is_dark() => hex(0xF5F3FF, 1.0),
                     "slate" => hex(0x1E222A, 1.0),
                     _ => theme.sheet_bg,
                 };
                 if let Some(ref doc) = rich_layout_opt {
-                    // Elevated enterprise writing sheet when wide enough
-                    if metrics.primary.w > metrics.primary.text_area_w + 68.0 {
+                    let (ps_x, ps_y, ps_w, ps_h) = if metrics.primary.w > metrics.primary.text_area_w + 68.0 {
                         let sx = metrics.primary.text_x - 36.0;
                         let sw = metrics.primary.text_area_w + 72.0;
                         let sy = metrics.primary.y + 8.0;
@@ -2570,44 +2614,12 @@ impl ScreenPainter {
                         self.fill_rounded(dc, brush, sx + 1.0, sy + 2.0, sw, sh, 12.0, theme.shadow);
                         self.fill_rounded(dc, brush, sx, sy, sw, sh, 12.0, sheet_col);
                         self.stroke_rounded(dc, brush, sx, sy, sw, sh, 12.0, theme.border_subtle, 1.0);
-                        // Samsung Notes page templates (Ruled / Grid / Dot Grid)
-                        match ui.page_style.as_str() {
-                            "ruled" => {
-                                let mut ry = sy + 40.0;
-                                while ry < sy + sh - 12.0 {
-                                    self.fill_rect(dc, brush, sx + 22.0, ry, sw - 44.0, 1.0, theme.dot_grid);
-                                    ry += 28.0;
-                                }
-                            }
-                            "grid" => {
-                                let mut ry = sy + 20.0;
-                                while ry < sy + sh - 8.0 {
-                                    self.fill_rect(dc, brush, sx + 12.0, ry, sw - 24.0, 1.0, theme.dot_grid);
-                                    ry += 26.0;
-                                }
-                                let mut rx = sx + 24.0;
-                                while rx < sx + sw - 12.0 {
-                                    self.fill_rect(dc, brush, rx, sy + 12.0, 1.0, sh - 24.0, theme.dot_grid);
-                                    rx += 26.0;
-                                }
-                            }
-                            "dots" => {
-                                brush.SetColor(&theme.dot_grid);
-                                let mut ry = sy + 24.0;
-                                while ry < sy + sh - 10.0 {
-                                    let mut rx = sx + 24.0;
-                                    while rx < sx + sw - 12.0 {
-                                        dc.FillRectangle(&D2D_RECT_F { left: rx, top: ry, right: rx + 1.8, bottom: ry + 1.8 }, brush);
-                                        rx += 24.0;
-                                    }
-                                    ry += 24.0;
-                                }
-                            }
-                            _ => {}
-                        }
+                        (sx, sy, sw, sh)
                     } else {
                         self.fill_rect(dc, brush, metrics.primary.x, metrics.primary.y, metrics.primary.w, metrics.primary.h, sheet_col);
-                    }
+                        (metrics.primary.x, metrics.primary.y, metrics.primary.w, metrics.primary.h)
+                    };
+                    self.draw_page_template(dc, brush, &ui.page_style, ps_x, ps_y, ps_w, ps_h);
                     if metrics.action_bar_h > 1.0 && !doc.encrypted {
                         dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                         self.draw_action_bar(dc, brush, rs, &active, ui, vault_root, &metrics);
@@ -2903,11 +2915,24 @@ impl ScreenPainter {
         self.fill_rounded(dc, brush, jx, jy, jw, jh, 7.0, if j_hov { theme.surface_hover } else if j_active { theme.accent_soft } else { theme.surface_bg });
         self.stroke_rounded(dc, brush, jx, jy, jw, jh, 7.0, if j_hov || j_active { theme.accent } else { theme.border_subtle }, 1.0);
         if jw <= 36.0 {
-            draw_icon(dc, brush, rs, IconKind::Zap, jx + jw * 0.5, jy + jh * 0.5, 12.5, theme.accent, 1.35);
+            draw_icon(dc, brush, rs, IconKind::Ghost, jx + jw * 0.5, jy + jh * 0.5, 12.5, theme.accent, 1.35);
         } else {
-            draw_icon(dc, brush, rs, IconKind::Zap, jx + 12.0, jy + jh * 0.5, 12.0, theme.accent, 1.35);
+            draw_icon(dc, brush, rs, IconKind::Ghost, jx + 12.0, jy + jh * 0.5, 12.0, theme.accent, 1.35);
             if let Some(ref sfmt) = self.ui_small_fmt {
-                self.draw_ui_text(dc, brush, sfmt, "Jot", jx + 21.0, jy, jx + jw - 5.0, jy + jh, if j_active { theme.accent } else { theme.text }, DWRITE_TEXT_ALIGNMENT_LEADING);
+                self.draw_ui_text(dc, brush, sfmt, "Temp", jx + 22.0, jy, jx + jw - 5.0, jy + jh, if j_active { theme.accent } else { theme.text }, DWRITE_TEXT_ALIGNMENT_LEADING);
+            }
+        }
+
+        let [stx, sty, stw, sth] = metrics.sticky_btn;
+        let st_hov = ui.hover_region == HitRegion::TitleStickyBtn;
+        self.fill_rounded(dc, brush, stx, sty, stw, sth, 7.0, if st_hov { theme.surface_hover } else { theme.surface_bg });
+        self.stroke_rounded(dc, brush, stx, sty, stw, sth, 7.0, if st_hov { theme.border } else { theme.border_subtle }, 1.0);
+        if stw <= 36.0 {
+            draw_icon(dc, brush, rs, IconKind::StickyWindow, stx + stw * 0.5, sty + sth * 0.5, 12.5, theme.warn, 1.35);
+        } else {
+            draw_icon(dc, brush, rs, IconKind::StickyWindow, stx + 12.0, sty + sth * 0.5, 12.0, theme.warn, 1.35);
+            if let Some(ref sfmt) = self.ui_small_fmt {
+                self.draw_ui_text(dc, brush, sfmt, "Sticky", stx + 21.0, sty, stx + stw - 4.0, sty + sth, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
             }
         }
 
@@ -3283,13 +3308,14 @@ impl ScreenPainter {
                         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
                     } else if let BlockKind::Numbered { num } = blk.kind {
                         if let Some(ref sfmt) = self.ui_bold_fmt {
-                            let label = format!("{num}.");
+                            let n_level = (blk.marker_x_rel / 14.0).round() as usize;
+                            let label = format_nested_number(num, n_level);
                             self.draw_ui_text(
                                 dc,
                                 brush,
                                 sfmt,
                                 &label,
-                                pane.text_x + blk.marker_x_rel - 2.0,
+                                pane.text_x + blk.marker_x_rel - 4.0,
                                 y,
                                 pane.text_x + blk.text_x_rel - 6.0,
                                 y + (self.font_size * 1.60).round(),
@@ -3367,8 +3393,10 @@ impl ScreenPainter {
                             }
                         }
 
-                        brush.SetColor(&if matches!(blk.kind, BlockKind::H1 | BlockKind::H2 | BlockKind::H3) {
+                        brush.SetColor(&if matches!(blk.kind, BlockKind::H1 | BlockKind::H2 | BlockKind::H3 | BlockKind::H4 | BlockKind::H5) {
                             theme.md_heading
+                        } else if matches!(blk.kind, BlockKind::H6) {
+                            theme.text_secondary
                         } else if matches!(blk.kind, BlockKind::Quote { callout: 3 }) {
                             hex(0x2B2412, 1.0)
                         } else {
@@ -3953,6 +3981,9 @@ impl ScreenPainter {
         );
         let q_disp = if ui.find.query.is_empty() { "Find" } else { &ui.find.query };
         self.draw_ui_text(dc, brush, fmt, q_disp, q_x + 8.0, q_y, q_x + q_w - 50.0, q_y + 28.0, if ui.find.query.is_empty() { theme.text_muted } else { theme.text }, DWRITE_TEXT_ALIGNMENT_LEADING);
+        if !ui.find.focus_replace {
+            self.draw_input_caret(dc, brush, fmt, &ui.find.query, q_x + 8.0, q_y, q_y + 28.0, q_x + q_w - 52.0, ui.caret_visible, theme.accent);
+        }
 
         let count_s = if ui.find.error.is_some() { "err".to_owned() } else if ui.find.query.is_empty() { String::new() } else if ui.find.matches.is_empty() { "0".to_owned() } else { format!("{}/{}", ui.find.active_match.map(|i| i + 1).unwrap_or(0), ui.find.matches.len()) };
         if !count_s.is_empty() {
@@ -3982,6 +4013,9 @@ impl ScreenPainter {
             self.stroke_rounded(dc, brush, q_x, r_y, q_w, 28.0, 5.0, if ui.find.focus_replace { theme.accent } else { theme.border }, 1.0);
             let r_disp = if ui.find.replace.is_empty() { "Replace" } else { &ui.find.replace };
             self.draw_ui_text(dc, brush, fmt, r_disp, q_x + 8.0, r_y, q_x + q_w - 6.0, r_y + 28.0, if ui.find.replace.is_empty() { theme.text_muted } else { theme.text }, DWRITE_TEXT_ALIGNMENT_LEADING);
+            if ui.find.focus_replace {
+                self.draw_input_caret(dc, brush, fmt, &ui.find.replace, q_x + 8.0, r_y, r_y + 28.0, q_x + q_w - 8.0, ui.caret_visible, theme.accent);
+            }
             let ab_x = q_x + q_w + 6.0;
             let ab_hov = ui.hover_region == HitRegion::FindPreserveCase;
             if ui.find.preserve_case || ab_hov {
@@ -4010,6 +4044,7 @@ impl ScreenPainter {
         if let Some(ref fmt) = self.ui_fmt {
             let txt = if ui.overlay_input.is_empty() { "Line number" } else { &ui.overlay_input };
             self.draw_ui_text(dc, brush, fmt, txt, x + 16.0, y + 8.0, x + w - 16.0, y + 36.0, if ui.overlay_input.is_empty() { theme.text_muted } else { theme.text }, DWRITE_TEXT_ALIGNMENT_LEADING);
+            self.draw_input_caret(dc, brush, fmt, &ui.overlay_input, x + 16.0, y + 8.0, y + 36.0, x + w - 16.0, ui.caret_visible, theme.accent);
         }
     }
 
@@ -4135,6 +4170,7 @@ impl ScreenPainter {
             };
             let txt = if ui.overlay_input.is_empty() { ph } else { &ui.overlay_input };
             self.draw_ui_text(dc, brush, fmt, txt, x + 20.0, y + 10.0, x + w - 20.0, y + 40.0, if ui.overlay_input.is_empty() { theme.text_muted } else { theme.text }, DWRITE_TEXT_ALIGNMENT_LEADING);
+            self.draw_input_caret(dc, brush, fmt, &ui.overlay_input, x + 20.0, y + 10.0, y + 40.0, x + w - 20.0, ui.caret_visible, theme.accent);
         }
 
         if let (Some(fmt), Some(sfmt)) = (&self.ui_fmt, &self.ui_small_fmt) {
@@ -4585,6 +4621,149 @@ impl ScreenPainter {
         let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         brush.SetColor(&color);
         dc.DrawText(&w[..w.len().saturating_sub(1)], fmt, &D2D_RECT_F { left, top, right, bottom }, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+    }
+
+    pub(crate) unsafe fn draw_input_caret(
+        &self,
+        dc: &ID2D1DeviceContext,
+        brush: &ID2D1SolidColorBrush,
+        fmt: &IDWriteTextFormat,
+        text: &str,
+        left: f32,
+        top: f32,
+        bottom: f32,
+        max_right: f32,
+        caret_visible: bool,
+        color: D2D1_COLOR_F,
+    ) {
+        if !caret_visible || max_right <= left + 4.0 {
+            return;
+        }
+        let mut offset_x = 0.0f32;
+        if !text.is_empty() {
+            let w = to_wide_str(text);
+            let len = w.len().saturating_sub(1);
+            if let Ok(layout) = self.dwrite.CreateTextLayout(&w[..len], fmt, 4000.0, (bottom - top).max(16.0)) {
+                let mut tm = DWRITE_TEXT_METRICS::default();
+                if layout.GetMetrics(&mut tm).is_ok() {
+                    offset_x = tm.widthIncludingTrailingWhitespace;
+                }
+            }
+        }
+        let cx = (left + offset_x).min(max_right - 2.0);
+        let ch = ((bottom - top) * 0.56).clamp(12.0, 22.0);
+        let cy = top + ((bottom - top) - ch) * 0.5;
+        self.fill_rect(dc, brush, cx, cy, 1.6, ch, color);
+    }
+
+    pub(crate) unsafe fn draw_page_template(
+        &self,
+        dc: &ID2D1DeviceContext,
+        brush: &ID2D1SolidColorBrush,
+        style: &str,
+        sx: f32,
+        sy: f32,
+        sw: f32,
+        sh: f32,
+    ) {
+        let theme = self.theme;
+        match style {
+            "ruled" => {
+                let mut ry = sy + 40.0;
+                while ry < sy + sh - 12.0 {
+                    self.fill_rect(dc, brush, sx + 22.0, ry, sw - 44.0, 1.0, theme.dot_grid);
+                    ry += 28.0;
+                }
+            }
+            "wide" => {
+                self.fill_rect(dc, brush, sx + 56.0, sy + 14.0, 1.2, (sh - 28.0).max(0.0), hex(0xEF4444, 0.25));
+                let mut ry = sy + 44.0;
+                while ry < sy + sh - 12.0 {
+                    self.fill_rect(dc, brush, sx + 22.0, ry, sw - 44.0, 1.0, theme.dot_grid);
+                    ry += 36.0;
+                }
+            }
+            "grid" => {
+                let mut ry = sy + 20.0;
+                while ry < sy + sh - 8.0 {
+                    self.fill_rect(dc, brush, sx + 12.0, ry, sw - 24.0, 1.0, theme.dot_grid);
+                    ry += 24.0;
+                }
+                let mut rx = sx + 24.0;
+                while rx < sx + sw - 12.0 {
+                    self.fill_rect(dc, brush, rx, sy + 12.0, 1.0, sh - 24.0, theme.dot_grid);
+                    rx += 24.0;
+                }
+            }
+            "dots" => {
+                brush.SetColor(&theme.dot_grid);
+                let mut ry = sy + 24.0;
+                while ry < sy + sh - 10.0 {
+                    let mut rx = sx + 24.0;
+                    while rx < sx + sw - 12.0 {
+                        dc.FillRectangle(&D2D_RECT_F { left: rx, top: ry, right: rx + 1.8, bottom: ry + 1.8 }, brush);
+                        rx += 24.0;
+                    }
+                    ry += 24.0;
+                }
+            }
+            "cornell" => {
+                self.fill_rect(dc, brush, sx + 20.0, sy + 72.0, sw - 40.0, 1.5, theme.border);
+                self.fill_rect(dc, brush, sx + 132.0, sy + 72.0, 1.5, (sh - 160.0).max(20.0), theme.border);
+                let mut ry = sy + 100.0;
+                while ry < sy + sh - 92.0 {
+                    self.fill_rect(dc, brush, sx + 22.0, ry, sw - 44.0, 1.0, theme.dot_grid);
+                    ry += 28.0;
+                }
+                if sh > 140.0 {
+                    self.fill_rect(dc, brush, sx + 20.0, sy + sh - 84.0, sw - 40.0, 1.5, theme.border);
+                }
+            }
+            "todo" => {
+                let mut ry = sy + 42.0;
+                while ry < sy + sh - 12.0 {
+                    self.stroke_rounded(dc, brush, sx + 24.0, ry - 15.0, 11.0, 11.0, 2.5, theme.dot_grid, 1.0);
+                    self.fill_rect(dc, brush, sx + 42.0, ry, sw - 64.0, 1.0, theme.dot_grid);
+                    ry += 30.0;
+                }
+            }
+            "music" => {
+                let mut staff_y = sy + 38.0;
+                while staff_y + 24.0 < sy + sh - 14.0 {
+                    for line in 0..5 {
+                        self.fill_rect(dc, brush, sx + 22.0, staff_y + line as f32 * 5.0, sw - 44.0, 1.0, theme.dot_grid);
+                    }
+                    staff_y += 42.0;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn format_nested_number(num: usize, level: usize) -> String {
+    match level % 3 {
+        1 => {
+            let idx = (num.saturating_sub(1)) % 26;
+            format!("{}.", (b'a' + idx as u8) as char)
+        }
+        2 => {
+            let rom = match num {
+                1 => "i",
+                2 => "ii",
+                3 => "iii",
+                4 => "iv",
+                5 => "v",
+                6 => "vi",
+                7 => "vii",
+                8 => "viii",
+                9 => "ix",
+                10 => "x",
+                _ => return format!("{num}."),
+            };
+            format!("{rom}.")
+        }
+        _ => format!("{num}."),
     }
 }
 

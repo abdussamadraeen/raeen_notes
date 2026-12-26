@@ -40,6 +40,9 @@ pub const SLASH_COMMANDS: &[SlashOptionSpec] = &[
 pub const PALETTE_SPECS: &[PaletteCommandSpec] = &[
     PaletteCommandSpec { id: "vault_new", label: "New Note", shortcut: "Ctrl+N" },
     PaletteCommandSpec { id: "new_folder", label: "New Folder", shortcut: "Ctrl+Shift+F" },
+    PaletteCommandSpec { id: "new_scratch", label: "New Temp Tab (Auto-Saved)", shortcut: "Ctrl+Shift+N" },
+    PaletteCommandSpec { id: "toggle_split", label: "Toggle Split View", shortcut: "Ctrl+Alt+S" },
+    PaletteCommandSpec { id: "sticky_desktop", label: "Open Desktop Sticky Note", shortcut: "Ctrl+Alt+D" },
     PaletteCommandSpec { id: "vault_toggle", label: "Show / Hide Folders Sidebar", shortcut: "Ctrl+\\" },
     PaletteCommandSpec { id: "vertical_tabs", label: "Toggle Vertical Tabs", shortcut: "Ctrl+Alt+V" },
     PaletteCommandSpec { id: "quick_capture", label: "Quick Note", shortcut: "Ctrl+Alt+Space" },
@@ -83,7 +86,7 @@ pub const PALETTE_SPECS: &[PaletteCommandSpec] = &[
 ];
 
 pub const TABLE_TEMPLATE_3X3: &str =
-    "| Column 1 | Column 2 | Column 3 |\n| --- | --- | --- |\n| Item | Details | Status |\n";
+    "|     |     |     |\n| --- | --- | --- |\n|     |     |     |\n";
 
 pub fn meeting_template(date_iso: &str) -> String {
     format!(
@@ -92,7 +95,7 @@ pub fn meeting_template(date_iso: &str) -> String {
 }
 
 pub fn project_brief_template() -> String {
-    "# Project Brief\n\n> [!NOTE] Executive Summary\n\n## Milestones\n| Milestone | Owner | Target |\n| --- | --- | --- |\n| Phase 1 |  |  |\n\n## Next Steps\n- [ ] \n".to_owned()
+    "# Project Brief\n\n> [!NOTE] Executive Summary\n\n## Milestones\n| Milestone | Owner | Target |\n| --- | --- | --- |\n|     |     |     |\n\n## Next Steps\n- [ ] \n".to_owned()
 }
 
 pub fn slash_expansion(id: &str, date_iso: &str) -> Option<String> {

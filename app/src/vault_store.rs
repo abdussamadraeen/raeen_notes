@@ -1036,7 +1036,10 @@ impl VaultStore {
             return Ok(note_path.to_path_buf());
         }
         let dst = unique_dest_path(dest_dir.join(fname), "");
-        fs::rename(note_path, &dst).map_err(|e| format!("move note failed: {e}"))?;
+        if let Err(e) = fs::rename(note_path, &dst) {
+            fs::copy(note_path, &dst).map_err(|ce| format!("move note failed: {e} / {ce}"))?;
+            let _ = fs::remove_file(note_path);
+        }
         let _ = self.sync_vault(false);
         Ok(dst)
     }

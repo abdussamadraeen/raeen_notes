@@ -6,6 +6,9 @@ use crate::json_mini::Json;
 pub enum InkTool {
     #[default]
     Pen,
+    Fountain,
+    Pencil,
+    Brush,
     Highlighter,
     Eraser,
 }
@@ -15,7 +18,11 @@ pub enum PaperStyle {
     #[default]
     DotGrid,
     Ruled,
+    WideRuled,
     Grid,
+    Cornell,
+    Todo,
+    Music,
     Blank,
 }
 
@@ -29,12 +36,16 @@ pub struct InkStroke {
 
 pub const INK_PALETTE_RGB: &[u32] = &[
     0x1F2937, // Charcoal ink
-    0xEDF0F7, // Crisp chalk white
+    0xF8FAFC, // Crisp chalk white
+    0x1E3A8A, // Deep navy
     0x2563EB, // Cobalt blue
+    0x0EA5E9, // Sky blue
     0x0D9488, // Teal
     0x16A34A, // Emerald
+    0x84CC16, // Lime leaf
     0xF59E0B, // Amber gold
     0xFACC15, // Highlighter yellow
+    0xF97316, // Warm orange
     0xDC2626, // Crimson
     0xEC4899, // Coral rose
     0x7C3AED, // Violet

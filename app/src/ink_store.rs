@@ -14,7 +14,7 @@ pub struct InkCanvasState {
     pub active_stroke: Option<InkStroke>,
     pub tool: InkTool,
     pub color_rgb: u32,
-    /// 0 = Fine, 1 = Medium, 2 = Thick.
+    /// 0 = XS, 1 = S, 2 = M, 3 = L, 4 = XL.
     pub stroke_size: u8,
     /// Xournal++ / Samsung Notes–style automatic line/circle/rect snapping on pen release.
     pub auto_shape: bool,
@@ -47,12 +47,24 @@ impl InkCanvasState {
         }
         let (width, alpha) = match self.tool {
             InkTool::Pen => (
-                match self.stroke_size { 0 => 1.6, 2 => 5.0, _ => 2.8 },
+                match self.stroke_size { 0 => 1.2, 1 => 2.2, 2 => 3.4, 3 => 5.0, _ => 7.2 },
                 1.0,
             ),
+            InkTool::Fountain => (
+                match self.stroke_size { 0 => 2.0, 1 => 3.6, 2 => 5.4, 3 => 7.6, _ => 10.2 },
+                0.96,
+            ),
+            InkTool::Pencil => (
+                match self.stroke_size { 0 => 1.1, 1 => 1.8, 2 => 2.8, 3 => 4.2, _ => 6.0 },
+                0.56,
+            ),
+            InkTool::Brush => (
+                match self.stroke_size { 0 => 4.5, 1 => 8.0, 2 => 13.0, 3 => 20.0, _ => 28.0 },
+                0.68,
+            ),
             InkTool::Highlighter => (
-                match self.stroke_size { 0 => 10.0, 2 => 22.0, _ => 15.0 },
-                0.30,
+                match self.stroke_size { 0 => 8.0, 1 => 12.0, 2 => 16.0, 3 => 22.0, _ => 30.0 },
+                0.28,
             ),
             InkTool::Eraser => (2.0, 1.0),
         };
@@ -88,7 +100,10 @@ impl InkCanvasState {
         self.drawing = false;
         if let Some(mut s) = self.active_stroke.take() {
             if !s.points.is_empty() {
-                if self.tool == InkTool::Pen && self.auto_shape && s.points.len() >= 5 {
+                if matches!(self.tool, InkTool::Pen | InkTool::Fountain)
+                    && self.auto_shape
+                    && s.points.len() >= 5
+                {
                     if let Some(snapped) = slate_core::recognize_and_snap_shape(&s.points) {
                         s.points = snapped;
                     }
