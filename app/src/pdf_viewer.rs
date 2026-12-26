@@ -25,11 +25,15 @@ pub enum PdfTool {
 }
 
 pub const PDF_INK_PALETTE: &[u32] = &[
-    0x1F2937, // charcoal
+    0x18181B, // charcoal
+    0x64748B, // slate
     0x2563EB, // royal blue
-    0xDC2626, // crimson
+    0x0EA5E9, // sky
     0x16A34A, // emerald
-    0xF59E0B, // amber highlight
+    0xFACC15, // sun highlight
+    0xF59E0B, // amber
+    0xDC2626, // crimson
+    0xEC4899, // magenta
     0x9333EA, // violet
 ];
 

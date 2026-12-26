@@ -35,21 +35,67 @@ pub struct InkStroke {
 }
 
 pub const INK_PALETTE_RGB: &[u32] = &[
-    0x1F2937, // Charcoal ink
-    0xF8FAFC, // Crisp chalk white
+    0x18181B, // Jet charcoal
+    0x64748B, // Cool slate gray
+    0xF8FAFC, // Chalk white
     0x1E3A8A, // Deep navy
     0x2563EB, // Cobalt blue
     0x0EA5E9, // Sky blue
+    0x06B6D4, // Cyan
     0x0D9488, // Teal
     0x16A34A, // Emerald
     0x84CC16, // Lime leaf
+    0xFACC15, // Sun yellow
     0xF59E0B, // Amber gold
-    0xFACC15, // Highlighter yellow
     0xF97316, // Warm orange
-    0xDC2626, // Crimson
-    0xEC4899, // Coral rose
+    0xFB7185, // Coral pink
+    0xDC2626, // Crimson red
+    0xEC4899, // Magenta rose
     0x7C3AED, // Violet
+    0x581C87, // Deep plum
 ];
+
+/// Converts HSV (`h_deg` in `[0, 360)`, `s, v` in `[0, 1]`) into 24-bit `0xRRGGBB`.
+pub fn hsv_to_rgb(h_deg: f32, s: f32, v: f32) -> u32 {
+    let h = h_deg.rem_euclid(360.0) / 60.0;
+    let sat = s.clamp(0.0, 1.0);
+    let val = v.clamp(0.0, 1.0);
+    let c = val * sat;
+    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+    let m = val - c;
+    let (r1, g1, b1) = match h as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let r = ((r1 + m) * 255.0).round().clamp(0.0, 255.0) as u32;
+    let g = ((g1 + m) * 255.0).round().clamp(0.0, 255.0) as u32;
+    let b = ((b1 + m) * 255.0).round().clamp(0.0, 255.0) as u32;
+    (r << 16) | (g << 8) | b
+}
+
+/// Samples a unified continuous grayscale + full-hue Material color spectrum bar (`frac_x, frac_y` in `0..=1`).
+/// Left 12% picks pure white -> charcoal -> black; remaining 88% spans the full 360° rainbow from pastel to vivid to rich deep shade.
+pub fn spectrum_bar_pick(frac_x: f32, frac_y: f32) -> u32 {
+    let fx = frac_x.clamp(0.0, 1.0);
+    let fy = frac_y.clamp(0.0, 1.0);
+    if fx < 0.12 {
+        let lum = (1.0 - fy).clamp(0.04, 1.0);
+        return hsv_to_rgb(0.0, 0.0, lum);
+    }
+    let hue = ((fx - 0.12) / 0.88).clamp(0.0, 0.999) * 360.0;
+    let (sat, val) = if fy < 0.5 {
+        let t = fy * 2.0;
+        (0.22 + 0.78 * t, 1.0)
+    } else {
+        let t = (fy - 0.5) * 2.0;
+        (1.0, (1.0 - 0.65 * t).max(0.28))
+    };
+    hsv_to_rgb(hue, sat, val)
+}
 
 /// Catmull-Rom to cubic Bézier segments (ported from `pdfcraft/crates/annot/src/appearance.rs::smooth_segments`).
 /// Returns `(c1, c2, end)` triples starting after `pts[0]`.

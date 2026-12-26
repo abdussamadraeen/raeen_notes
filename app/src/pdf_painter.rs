@@ -13,6 +13,7 @@ use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT_CENTER;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
 use crate::editor_state::{HitRegion, PaneRect};
+use crate::icons::{draw_icon, IconKind};
 use crate::pdf_viewer::{render_pdf_page_pbgra, PdfAnnot, PdfTabState, PdfTool, PDF_INK_PALETTE};
 use crate::screen_painter::{pt, ScreenPainter};
 use crate::theme::hex;
@@ -63,33 +64,39 @@ pub struct PdfToolbarBtn {
     pub h: f32,
     pub region: HitRegion,
     pub label: &'static str,
+    pub icon: Option<IconKind>,
+    pub dot_radius: Option<f32>,
+    pub custom_spectrum: bool,
     pub swatch_rgb: Option<u32>,
     pub active: bool,
     pub accent: bool,
 }
 
 pub fn pdf_toolbar_buttons(pdf: &PdfTabState, pane: &PaneRect) -> Vec<PdfToolbarBtn> {
-    let mut btns = Vec::with_capacity(24);
+    let mut btns = Vec::with_capacity(28);
     let by = pane.y + 7.0;
     let bh = 30.0;
     let mut x = pane.x + 12.0;
 
-    let tools: [(u8, &str, PdfTool); 5] = [
-        (0, "Pan", PdfTool::Hand),
-        (1, "Pen", PdfTool::Pen),
-        (2, "Hi", PdfTool::Highlight),
-        (3, "Box", PdfTool::Rect),
-        (4, "Er", PdfTool::Eraser),
+    let tools: [(u8, IconKind, PdfTool); 5] = [
+        (0, IconKind::Hand, PdfTool::Hand),
+        (1, IconKind::FountainPen, PdfTool::Pen),
+        (2, IconKind::Highlighter, PdfTool::Highlight),
+        (3, IconKind::Square, PdfTool::Rect),
+        (4, IconKind::Eraser, PdfTool::Eraser),
     ];
-    for (id, label, t) in tools {
-        let w = if label.len() > 2 { 40.0 } else { 32.0 };
+    for (id, ico, t) in tools {
+        let w = 30.0;
         btns.push(PdfToolbarBtn {
             x,
             y: by,
             w,
             h: bh,
             region: HitRegion::PdfTool(id),
-            label,
+            label: "",
+            icon: Some(ico),
+            dot_radius: None,
+            custom_spectrum: false,
             swatch_rgb: None,
             active: pdf.tool == t,
             accent: false,
@@ -97,31 +104,19 @@ pub fn pdf_toolbar_buttons(pdf: &PdfTabState, pane: &PaneRect) -> Vec<PdfToolbar
         x += w + 3.0;
     }
 
-    x += 8.0;
-    for (ci, &rgb) in PDF_INK_PALETTE.iter().enumerate() {
-        btns.push(PdfToolbarBtn {
-            x,
-            y: by + 4.0,
-            w: 22.0,
-            h: 22.0,
-            region: HitRegion::PdfColor(ci),
-            label: "",
-            swatch_rgb: Some(rgb),
-            active: pdf.color_rgb == rgb,
-            accent: false,
-        });
-        x += 24.0;
-    }
-
-    x += 8.0;
-    for (sid, label) in [(0u8, "S"), (1, "M"), (2, "L")] {
+    x += 6.0;
+    // Proportional visual brush thickness dots (replaces cryptic S / M / L letters)
+    for (sid, rad) in [(0u8, 2.3f32), (1, 4.1), (2, 6.0)] {
         btns.push(PdfToolbarBtn {
             x,
             y: by,
             w: 24.0,
             h: bh,
             region: HitRegion::PdfSize(sid),
-            label,
+            label: "",
+            icon: None,
+            dot_radius: Some(rad),
+            custom_spectrum: false,
             swatch_rgb: None,
             active: pdf.stroke_size == sid,
             accent: false,
@@ -130,6 +125,42 @@ pub fn pdf_toolbar_buttons(pdf: &PdfTabState, pane: &PaneRect) -> Vec<PdfToolbar
     }
 
     x += 6.0;
+    let max_swatches = if pane.w < 840.0 { 6 } else { PDF_INK_PALETTE.len() };
+    for (ci, &rgb) in PDF_INK_PALETTE.iter().take(max_swatches).enumerate() {
+        btns.push(PdfToolbarBtn {
+            x,
+            y: by + 4.0,
+            w: 21.0,
+            h: 22.0,
+            region: HitRegion::PdfColor(ci),
+            label: "",
+            icon: None,
+            dot_radius: None,
+            custom_spectrum: false,
+            swatch_rgb: Some(rgb),
+            active: pdf.color_rgb == rgb,
+            accent: false,
+        });
+        x += 22.0;
+    }
+
+    // Unlimited full-spectrum custom color wheel trigger
+    btns.push(PdfToolbarBtn {
+        x: x + 2.0,
+        y: by + 4.0,
+        w: 22.0,
+        h: 22.0,
+        region: HitRegion::PdfCustomColor,
+        label: "",
+        icon: None,
+        dot_radius: None,
+        custom_spectrum: true,
+        swatch_rgb: Some(pdf.color_rgb),
+        active: !PDF_INK_PALETTE.contains(&pdf.color_rgb),
+        accent: false,
+    });
+    x += 30.0;
+
     btns.push(PdfToolbarBtn {
         x,
         y: by,
@@ -137,38 +168,45 @@ pub fn pdf_toolbar_buttons(pdf: &PdfTabState, pane: &PaneRect) -> Vec<PdfToolbar
         h: bh,
         region: HitRegion::PdfShapeToggle,
         label: "Snap",
+        icon: None,
+        dot_radius: None,
+        custom_spectrum: false,
         swatch_rgb: None,
         active: pdf.auto_shape,
         accent: false,
     });
     x += 46.0;
-    for (w, label, reg) in [
-        (40.0, "Undo", HitRegion::PdfUndo),
-        (40.0, "Redo", HitRegion::PdfRedo),
-        (40.0, "Clear", HitRegion::PdfClearPage),
+
+    for (ico, reg) in [
+        (IconKind::Undo, HitRegion::PdfUndo),
+        (IconKind::Redo, HitRegion::PdfRedo),
+        (IconKind::Trash, HitRegion::PdfClearPage),
     ] {
         btns.push(PdfToolbarBtn {
             x,
             y: by,
-            w,
+            w: 28.0,
             h: bh,
             region: reg,
-            label,
+            label: "",
+            icon: Some(ico),
+            dot_radius: None,
+            custom_spectrum: false,
             swatch_rgb: None,
             active: false,
             accent: false,
         });
-        x += w + 3.0;
+        x += 31.0;
     }
 
-    // Right-aligned navigation, page/zoom status pill (PdfCraft view_rail pattern), OCR & Save PDF
+    // Right-aligned navigation, page/zoom status pill, OCR & Save PDF
     let mut rx = pane.x + pane.w - 10.0;
-    for (w, label, reg, is_accent) in [
-        (70.0, "Save PDF", HitRegion::PdfSaveAnnotated, true),
-        (42.0, "OCR", HitRegion::PdfOcrPage, false),
-        (24.0, "+", HitRegion::PdfZoomIn, false),
-        (24.0, "-", HitRegion::PdfZoomOut, false),
-        (24.0, ">", HitRegion::PdfNextPage, false),
+    for (w, label, ico, reg, is_accent) in [
+        (68.0, "Save", Some(IconKind::SaveAs), HitRegion::PdfSaveAnnotated, true),
+        (40.0, "OCR", None, HitRegion::PdfOcrPage, false),
+        (24.0, "+", None, HitRegion::PdfZoomIn, false),
+        (24.0, "-", None, HitRegion::PdfZoomOut, false),
+        (24.0, "", Some(IconKind::ChevronRight), HitRegion::PdfNextPage, false),
     ] {
         rx -= w;
         if rx > x + 6.0 {
@@ -179,6 +217,9 @@ pub fn pdf_toolbar_buttons(pdf: &PdfTabState, pane: &PaneRect) -> Vec<PdfToolbar
                 h: bh,
                 region: reg,
                 label,
+                icon: ico,
+                dot_radius: None,
+                custom_spectrum: false,
                 swatch_rgb: None,
                 active: false,
                 accent: is_accent,
@@ -186,7 +227,6 @@ pub fn pdf_toolbar_buttons(pdf: &PdfTabState, pane: &PaneRect) -> Vec<PdfToolbar
         }
         rx -= 3.0;
     }
-    // Compact non-overlapping Page X/Y · Zoom% readout between `<` and `>`
     let pill_w = 88.0;
     if rx - pill_w - 28.0 > x + 4.0 {
         rx -= pill_w + 3.0;
@@ -197,7 +237,10 @@ pub fn pdf_toolbar_buttons(pdf: &PdfTabState, pane: &PaneRect) -> Vec<PdfToolbar
             w: 24.0,
             h: bh,
             region: HitRegion::PdfPrevPage,
-            label: "<",
+            label: "",
+            icon: Some(IconKind::ChevronLeft),
+            dot_radius: None,
+            custom_spectrum: false,
             swatch_rgb: None,
             active: false,
             accent: false,
@@ -412,16 +455,33 @@ impl ScreenPainter {
             if b.region == HitRegion::PdfNextPage { next_btn_x = Some(b.x); }
             if b.region == HitRegion::PdfPrevPage { prev_btn_x1 = Some(b.x + b.w); }
             let is_hov = hover_region == b.region;
-            if let Some(rgb) = b.swatch_rgb {
+            if b.custom_spectrum {
+                dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                let cx = b.x + b.w * 0.5;
+                let cy = b.y + b.h * 0.5;
+                for seg in 0..6u32 {
+                    let ang = (seg as f32) * std::f32::consts::TAU / 6.0;
+                    let rgb = slate_core::hsv_to_rgb((seg as f32) * 60.0, 0.9, 0.98);
+                    let px = cx + ang.cos() * 5.8;
+                    let py = cy + ang.sin() * 5.8;
+                    brush.SetColor(&hex(rgb, 0.95));
+                    dc.FillEllipse(&D2D1_ELLIPSE { point: pt(px, py), radiusX: 3.1, radiusY: 3.1 }, brush);
+                }
+                brush.SetColor(&hex(pdf.color_rgb, 1.0));
+                dc.FillEllipse(&D2D1_ELLIPSE { point: pt(cx, cy), radiusX: 4.5, radiusY: 4.5 }, brush);
+                brush.SetColor(&if b.active || is_hov { theme.text } else { theme.overlay_border });
+                dc.DrawEllipse(&D2D1_ELLIPSE { point: pt(cx, cy), radiusX: 9.2, radiusY: 9.2 }, brush, if b.active { 1.6 } else { 1.0 }, None);
+                dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+            } else if let Some(rgb) = b.swatch_rgb {
                 dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 let cx = b.x + b.w * 0.5;
                 let cy = b.y + b.h * 0.5;
                 if b.active || is_hov {
                     brush.SetColor(&if b.active { theme.text } else { theme.text_muted });
-                    dc.DrawEllipse(&D2D1_ELLIPSE { point: pt(cx, cy), radiusX: 9.5, radiusY: 9.5 }, brush, 1.5, None);
+                    dc.DrawEllipse(&D2D1_ELLIPSE { point: pt(cx, cy), radiusX: 9.0, radiusY: 9.0 }, brush, 1.5, None);
                 }
                 brush.SetColor(&hex(rgb, 1.0));
-                dc.FillEllipse(&D2D1_ELLIPSE { point: pt(cx, cy), radiusX: 6.8, radiusY: 6.8 }, brush);
+                dc.FillEllipse(&D2D1_ELLIPSE { point: pt(cx, cy), radiusX: 6.4, radiusY: 6.4 }, brush);
                 dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
             } else {
                 let bg = if b.accent {
@@ -446,7 +506,22 @@ impl ScreenPainter {
                 if b.active && !b.accent {
                     self.stroke_rounded(dc, brush, b.x, b.y, b.w, b.h, 7.0, theme.accent, 1.2);
                 }
-                if let Some(ref sfmt) = self.ui_micro_fmt {
+                if let Some(rad) = b.dot_radius {
+                    dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    let dot_col = if b.active { hex(pdf.color_rgb, 1.0) } else { fg };
+                    brush.SetColor(&dot_col);
+                    dc.FillEllipse(&D2D1_ELLIPSE { point: pt(b.x + b.w * 0.5, b.y + b.h * 0.5), radiusX: rad, radiusY: rad }, brush);
+                    dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                } else if let Some(ico) = b.icon {
+                    if b.label.is_empty() {
+                        draw_icon(dc, brush, rs, ico, b.x + b.w * 0.5, b.y + b.h * 0.5, 13.5, fg, 1.4);
+                    } else {
+                        draw_icon(dc, brush, rs, ico, b.x + 15.0, b.y + b.h * 0.5, 12.0, fg, 1.4);
+                        if let Some(ref sfmt) = self.ui_micro_fmt {
+                            self.draw_ui_text(dc, brush, sfmt, b.label, b.x + 22.0, b.y, b.x + b.w - 4.0, b.y + b.h, fg, DWRITE_TEXT_ALIGNMENT_CENTER);
+                        }
+                    }
+                } else if let Some(ref sfmt) = self.ui_micro_fmt {
                     self.draw_ui_text(dc, brush, sfmt, b.label, b.x, b.y, b.x + b.w, b.y + b.h, fg, DWRITE_TEXT_ALIGNMENT_CENTER);
                 }
             }

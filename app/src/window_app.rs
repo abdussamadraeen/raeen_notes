@@ -120,6 +120,9 @@ struct WindowState {
     dragging_sel: bool,
     dragging_splitter: bool,
     dragging_scroll_offset: f32,
+    dragging_ink_spectrum: bool,
+    dragging_pdf_spectrum: bool,
+    dragging_pdf_pan: Option<(f32, f64)>,
     tracking_mouse: bool,
     last_click_time: Instant,
     click_count: u8,
@@ -302,6 +305,9 @@ pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
         dragging_sel: false,
         dragging_splitter: false,
         dragging_scroll_offset: 0.0,
+        dragging_ink_spectrum: false,
+        dragging_pdf_spectrum: false,
+        dragging_pdf_pan: None,
         tracking_mouse: false,
         last_click_time: Instant::now(),
         click_count: 0,
@@ -708,6 +714,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 unsafe { let _ = ReleaseCapture(); }
                 st.request_redraw();
             }
+            if st.dragging_ink_spectrum || st.dragging_pdf_spectrum || st.dragging_pdf_pan.is_some() {
+                st.dragging_ink_spectrum = false;
+                st.dragging_pdf_spectrum = false;
+                st.dragging_pdf_pan = None;
+                unsafe { let _ = ReleaseCapture(); }
+                st.request_redraw();
+            }
             if st.dragging_sel || st.ui.dragging_scroll || st.dragging_splitter {
                 st.dragging_sel = false;
                 st.ui.selecting = false;
@@ -825,17 +838,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 };
                 let new_tgt = (cur_scroll + (lines_delta as f64) * 38.0).clamp(0.0, max_h);
                 st.tabs[idx].target_scroll_px = new_tgt;
-                if let Some(ref mut pdf) = st.tabs[idx].pdf {
-                    let pdf_pane = m.pdf_pane(st.ui.width);
-                    let (pls, _) = crate::pdf_painter::pdf_page_placements(pdf, &pdf_pane);
-                    let mid = new_tgt as f32 + pdf_pane.h * 0.35;
-                    for pl in pls {
-                        if pl.y_doc <= mid && pl.y_doc + pl.h >= mid {
-                            pdf.current_page = pl.page_idx;
-                            break;
-                        }
-                    }
-                }
+                st.sync_pdf_current_page();
                 st.ensure_anim_timer();
                 st.request_redraw();
             } else {
@@ -1148,8 +1151,35 @@ impl WindowState {
 
     fn on_mouse_move(&mut self, x: f32, y: f32) {
         if self.ui.vault.ink.drawing && self.ui.overlay == OverlayKind::SketchModal {
-            let (_, _, _, _, cx, cy, _, _) = ScreenPainter::sketch_modal_bounds(self.ui.width, self.ui.height);
-            self.ui.vault.ink.push_point(x - cx, y - cy);
+            let (_, _, _, _, cx, cy, cw, ch) = ScreenPainter::sketch_modal_bounds(self.ui.width, self.ui.height);
+            self.ui.vault.ink.push_point((x - cx).clamp(0.0, cw), (y - cy).clamp(0.0, ch));
+            self.request_redraw();
+            return;
+        }
+        if self.dragging_ink_spectrum && self.ui.overlay == OverlayKind::SketchModal {
+            self.pick_sketch_spectrum(x, y);
+            return;
+        }
+        if self.dragging_pdf_spectrum && self.ui.popover == PopoverKind::PdfColorPicker {
+            self.pick_pdf_spectrum(x, y);
+            return;
+        }
+        if let Some((start_y, base_scroll)) = self.dragging_pdf_pan {
+            let m = self.painter.last_metrics;
+            let pdf_pane = m.pdf_pane(self.ui.width);
+            let idx = self.editing_tab_idx();
+            let max_h = self.tabs[idx]
+                .pdf
+                .as_ref()
+                .map(|pdf| {
+                    let (_, total_pdf_h) = crate::pdf_painter::pdf_page_placements(pdf, &pdf_pane);
+                    (total_pdf_h - (pdf_pane.h - crate::pdf_painter::PDF_TOOLBAR_H).max(1.0)).max(0.0) as f64
+                })
+                .unwrap_or(0.0);
+            let new_scroll = (base_scroll + (start_y - y) as f64).clamp(0.0, max_h);
+            self.tabs[idx].scroll_px = new_scroll;
+            self.tabs[idx].target_scroll_px = new_scroll;
+            self.sync_pdf_current_page();
             self.request_redraw();
             return;
         }
@@ -1197,22 +1227,7 @@ impl WindowState {
             return;
         }
         if self.ui.dragging_scroll {
-            let m = self.painter.last_metrics;
-            let track = (m.primary.h - 8.0 - m.scroll_thumb_h).max(1.0);
-            let frac = ((y - m.primary.y - 4.0 - self.dragging_scroll_offset) / track).clamp(0.0, 1.0);
-            if self.is_rich_active() {
-                let total_h = self.painter.rich_doc.as_ref().map(|d| d.total_h).unwrap_or(m.primary.h);
-                let max_px = (total_h - m.primary.h).max(0.0) as f64;
-                let tab = self.active_tab_mut();
-                tab.scroll_px = frac as f64 * max_px;
-                tab.target_scroll_px = tab.scroll_px;
-            } else {
-                let tab = self.active_tab_mut();
-                let max_v = tab.display.total_visual_rows(&tab.engine).saturating_sub(1) as f64;
-                tab.scroll_line = frac as f64 * max_v;
-                tab.target_scroll_line = tab.scroll_line;
-            }
-            self.request_redraw();
+            self.apply_scrollbar_drag_y(y);
             return;
         }
         if self.dragging_sel {
@@ -1341,6 +1356,12 @@ impl WindowState {
                 }
                 return;
             }
+            HitRegion::EditorPane(0) if self.active_tab().pdf.is_some() => {
+                match self.active_tab().pdf.as_ref().map(|p| p.tool).unwrap_or_default() {
+                    crate::pdf_viewer::PdfTool::Hand => IDC_HAND,
+                    _ => IDC_ARROW,
+                }
+            }
             HitRegion::EditorPane(_) | HitRegion::FindQueryInput | HitRegion::FindReplaceInput => IDC_IBEAM,
             _ => IDC_ARROW,
         };
@@ -1393,6 +1414,9 @@ impl WindowState {
                     | HitRegion::ShareCopyText
                     | HitRegion::MoveFolderItem(_)
                     | HitRegion::ThemeOption(_)
+                    | HitRegion::PdfCustomColor
+                    | HitRegion::PdfPickerSwatch(_)
+                    | HitRegion::PdfSpectrumPick
                     | HitRegion::OverlayBody
             )
         {
@@ -1417,6 +1441,17 @@ impl WindowState {
                     | HitRegion::VaultFolderRow(_)
                     | HitRegion::VaultCard(_)
                     | HitRegion::VaultNewNote
+                    | HitRegion::Scrollbar
+                    | HitRegion::PdfCustomColor
+                    | HitRegion::PdfPickerSwatch(_)
+                    | HitRegion::PdfSpectrumPick
+                    | HitRegion::ShareExportPdf
+                    | HitRegion::ShareCopyImage
+                    | HitRegion::ShareSaveImage
+                    | HitRegion::ShareSaveDoc
+                    | HitRegion::ShareCopyText
+                    | HitRegion::ThemeOption(_)
+                    | HitRegion::OverlayBody
             )
             && self.active_tab().pdf.is_some()
         {
@@ -1429,12 +1464,16 @@ impl WindowState {
                     .as_ref()
                     .and_then(|p| crate::pdf_painter::hit_test_pdf_toolbar(x, y, p, &pdf_pane))
                 {
-                    self.handle_pdf_action(pdf_hit);
+                    self.handle_pdf_action(pdf_hit, x, y);
                     return;
                 }
                 let scroll = self.active_tab().scroll_px as f32;
                 let tool = self.active_tab().pdf.as_ref().map(|p| p.tool).unwrap_or_default();
-                if tool != crate::pdf_viewer::PdfTool::Hand {
+                if tool == crate::pdf_viewer::PdfTool::Hand {
+                    self.dragging_pdf_pan = Some((y, self.active_tab().scroll_px));
+                    unsafe { SetCapture(self.hwnd); }
+                    return;
+                } else {
                     let hwnd = self.hwnd;
                     if let Some(ref mut pdf) = self.active_tab_mut().pdf {
                         if let Some((pg, x_pt, y_pt)) =
@@ -1558,20 +1597,7 @@ impl WindowState {
                     self.dragging_scroll_offset = y - m.scroll_thumb_y;
                 } else {
                     self.dragging_scroll_offset = m.scroll_thumb_h * 0.5;
-                    let track = (m.primary.h - 8.0 - m.scroll_thumb_h).max(1.0);
-                    let frac = ((y - m.primary.y - 4.0 - self.dragging_scroll_offset) / track).clamp(0.0, 1.0);
-                    if self.is_rich_active() {
-                        let total_h = self.painter.rich_doc.as_ref().map(|d| d.total_h).unwrap_or(m.primary.h);
-                        let max_px = (total_h - m.primary.h).max(0.0) as f64;
-                        let tab = self.active_tab_mut();
-                        tab.scroll_px = frac as f64 * max_px;
-                        tab.target_scroll_px = tab.scroll_px;
-                    } else {
-                        let tab = self.active_tab_mut();
-                        let max_v = tab.display.total_visual_rows(&tab.engine).saturating_sub(1) as f64;
-                        tab.scroll_line = frac as f64 * max_v;
-                        tab.target_scroll_line = tab.scroll_line;
-                    }
+                    self.apply_scrollbar_drag_y(y);
                 }
                 unsafe { SetCapture(self.hwnd); }
                 self.request_redraw();
@@ -4295,10 +4321,119 @@ impl WindowState {
         }
     }
 
-    fn handle_pdf_action(&mut self, hit: HitRegion) {
+    fn apply_scrollbar_drag_y(&mut self, y: f32) {
+        let m = self.painter.last_metrics;
+        if self.active_tab().pdf.is_some() {
+            let pdf_pane = m.pdf_pane(self.ui.width);
+            let view_top = m.editor_top + crate::pdf_painter::PDF_TOOLBAR_H;
+            let view_h = (m.editor_h - crate::pdf_painter::PDF_TOOLBAR_H).max(1.0);
+            let track = (view_h - 8.0 - m.scroll_thumb_h).max(1.0);
+            let frac = ((y - view_top - 4.0 - self.dragging_scroll_offset) / track).clamp(0.0, 1.0);
+            let max_px = self.active_tab().pdf.as_ref().map(|pdf| {
+                let (_, total_pdf_h) = crate::pdf_painter::pdf_page_placements(pdf, &pdf_pane);
+                (total_pdf_h - view_h).max(0.0) as f64
+            }).unwrap_or(0.0);
+            {
+                let tab = self.active_tab_mut();
+                tab.scroll_px = frac as f64 * max_px;
+                tab.target_scroll_px = tab.scroll_px;
+            }
+            self.sync_pdf_current_page();
+        } else if self.is_rich_active() {
+            let track = (m.primary.h - 8.0 - m.scroll_thumb_h).max(1.0);
+            let frac = ((y - m.primary.y - 4.0 - self.dragging_scroll_offset) / track).clamp(0.0, 1.0);
+            let total_h = self.painter.rich_doc.as_ref().map(|d| d.total_h).unwrap_or(m.primary.h);
+            let max_px = (total_h - m.primary.h).max(0.0) as f64;
+            let tab = self.active_tab_mut();
+            tab.scroll_px = frac as f64 * max_px;
+            tab.target_scroll_px = tab.scroll_px;
+        } else {
+            let track = (m.primary.h - 8.0 - m.scroll_thumb_h).max(1.0);
+            let frac = ((y - m.primary.y - 4.0 - self.dragging_scroll_offset) / track).clamp(0.0, 1.0);
+            let tab = self.active_tab_mut();
+            let max_v = tab.display.total_visual_rows(&tab.engine).saturating_sub(1) as f64;
+            tab.scroll_line = frac as f64 * max_v;
+            tab.target_scroll_line = tab.scroll_line;
+        }
+        self.request_redraw();
+    }
+
+    fn sync_pdf_current_page(&mut self) {
+        let m = self.painter.last_metrics;
+        let pdf_pane = m.pdf_pane(self.ui.width);
+        let idx = self.editing_tab_idx();
+        let scroll = self.tabs[idx].target_scroll_px as f32;
+        if let Some(ref mut pdf) = self.tabs[idx].pdf {
+            let (pls, _) = crate::pdf_painter::pdf_page_placements(pdf, &pdf_pane);
+            let mid = scroll + (pdf_pane.h - crate::pdf_painter::PDF_TOOLBAR_H).max(1.0) * 0.35;
+            for pl in pls {
+                if pl.y_doc <= mid && pl.y_doc + pl.h >= mid {
+                    pdf.current_page = pl.page_idx;
+                    break;
+                }
+            }
+        }
+    }
+
+    fn pick_sketch_spectrum(&mut self, x: f32, y: f32) {
+        let (mx, my, mw, mh, _, _, _, _) = ScreenPainter::sketch_modal_bounds(self.ui.width, self.ui.height);
+        let (_, _, _, sr, _) = ScreenPainter::sketch_dock_geometry(mx, mw, my, mh);
+        let fx = ((x - sr[0]) / sr[2].max(1.0)).clamp(0.0, 1.0);
+        let fy = ((y - sr[1]) / sr[3].max(1.0)).clamp(0.0, 1.0);
+        self.ui.vault.ink.color_rgb = crate::ink_store::spectrum_bar_pick(fx, fy);
+        if self.ui.vault.ink.tool == InkTool::Eraser {
+            self.ui.vault.ink.tool = InkTool::Pen;
+        }
+        self.request_redraw();
+    }
+
+    fn pick_pdf_spectrum(&mut self, x: f32, y: f32) {
+        let [px, py, pw, _] = ScreenPainter::pdf_color_picker_bounds(&self.painter.last_metrics, self.ui.width);
+        let sx = px + 14.0;
+        let sy = py + 142.0;
+        let sw = (pw - 28.0).max(1.0);
+        let sh = 48.0;
+        let fx = ((x - sx) / sw).clamp(0.0, 1.0);
+        let fy = ((y - sy) / sh).clamp(0.0, 1.0);
+        let rgb = crate::ink_store::spectrum_bar_pick(fx, fy);
+        if let Some(ref mut pdf) = self.active_tab_mut().pdf {
+            pdf.color_rgb = rgb;
+            if pdf.tool == crate::pdf_viewer::PdfTool::Hand || pdf.tool == crate::pdf_viewer::PdfTool::Eraser {
+                pdf.tool = crate::pdf_viewer::PdfTool::Pen;
+            }
+        }
+        self.request_redraw();
+    }
+
+    fn handle_pdf_action(&mut self, hit: HitRegion, click_x: f32, click_y: f32) {
         let m = self.painter.last_metrics;
         let pdf_pane = m.pdf_pane(self.ui.width);
         match hit {
+            HitRegion::PdfCustomColor => {
+                self.ui.popover = if self.ui.popover == PopoverKind::PdfColorPicker {
+                    PopoverKind::None
+                } else {
+                    PopoverKind::PdfColorPicker
+                };
+                self.request_redraw();
+            }
+            HitRegion::PdfPickerSwatch(ci) => {
+                if let Some(&rgb) = INK_PALETTE.get(ci) {
+                    if let Some(ref mut pdf) = self.active_tab_mut().pdf {
+                        pdf.color_rgb = rgb;
+                        if pdf.tool == crate::pdf_viewer::PdfTool::Hand || pdf.tool == crate::pdf_viewer::PdfTool::Eraser {
+                            pdf.tool = crate::pdf_viewer::PdfTool::Pen;
+                        }
+                    }
+                    self.ui.popover = PopoverKind::None;
+                    self.request_redraw();
+                }
+            }
+            HitRegion::PdfSpectrumPick => {
+                self.dragging_pdf_spectrum = true;
+                unsafe { SetCapture(self.hwnd); }
+                self.pick_pdf_spectrum(click_x, click_y);
+            }
             HitRegion::PdfTool(id) => {
                 if let Some(ref mut pdf) = self.active_tab_mut().pdf {
                     pdf.tool = match id {
@@ -5539,7 +5674,9 @@ impl WindowState {
                     4 => "sage",
                     5 => "rose",
                     6 => "lavender",
-                    7 => "slate",
+                    7 => "sand",
+                    8 => "slate",
+                    9 => "graphite",
                     _ => "default",
                 };
                 self.ui.sheet_tint = st.to_owned();
@@ -5686,10 +5823,15 @@ impl WindowState {
             }
             // Sketchpad modal
             HitRegion::VaultInkCanvas => {
-                let (_, _, _, _, cx, cy, _, _) = ScreenPainter::sketch_modal_bounds(self.ui.width, self.ui.height);
+                let (_, _, _, _, cx, cy, cw, ch) = ScreenPainter::sketch_modal_bounds(self.ui.width, self.ui.height);
                 unsafe { SetCapture(self.hwnd); }
-                self.ui.vault.ink.begin_stroke(click_x - cx, click_y - cy);
+                self.ui.vault.ink.begin_stroke((click_x - cx).clamp(0.0, cw), (click_y - cy).clamp(0.0, ch));
                 self.request_redraw();
+            }
+            HitRegion::VaultInkSpectrum => {
+                self.dragging_ink_spectrum = true;
+                unsafe { SetCapture(self.hwnd); }
+                self.pick_sketch_spectrum(click_x, click_y);
             }
             HitRegion::VaultInkTool(t) => {
                 self.ui.vault.ink.tool = match t {
@@ -5794,6 +5936,9 @@ impl WindowState {
             HitRegion::PopupRow(idx) => self.apply_inline_popup(idx),
             HitRegion::QuickCaptureTodoToggle => { self.ui.vault.quick_capture_todo = !self.ui.vault.quick_capture_todo; self.request_redraw(); }
             HitRegion::QuickCaptureSubmit => self.submit_modal_input(),
+            HitRegion::PdfCustomColor
+            | HitRegion::PdfPickerSwatch(_)
+            | HitRegion::PdfSpectrumPick => self.handle_pdf_action(hit, click_x, click_y),
             _ => {}
         }
     }
@@ -6225,10 +6370,10 @@ impl WindowState {
                         items: vec![
                             ContextMenuItem { action_id: "caption", label: "Edit Caption…", shortcut: "", danger: false },
                             ContextMenuItem { action_id: "fullscreen", label: "Open Fullscreen", shortcut: "", danger: false },
-                            ContextMenuItem { action_id: "size_s", label: "Size: Small (260px)", shortcut: "", danger: false },
-                            ContextMenuItem { action_id: "size_m", label: "Size: Medium (440px)", shortcut: "", danger: false },
-                            ContextMenuItem { action_id: "size_l", label: "Size: Large (640px)", shortcut: "", danger: false },
-                            ContextMenuItem { action_id: "size_full", label: "Size: Full Width", shortcut: "", danger: false },
+                            ContextMenuItem { action_id: "size_s", label: "Width: 25%", shortcut: "", danger: false },
+                            ContextMenuItem { action_id: "size_m", label: "Width: 50%", shortcut: "", danger: false },
+                            ContextMenuItem { action_id: "size_l", label: "Width: 75%", shortcut: "", danger: false },
+                            ContextMenuItem { action_id: "size_full", label: "Width: Full (100%)", shortcut: "", danger: false },
                             ContextMenuItem { action_id: "align_left", label: "Align Left", shortcut: "", danger: false },
                             ContextMenuItem { action_id: "align_center", label: "Align Center", shortcut: "", danger: false },
                             ContextMenuItem { action_id: "ocr_img", label: "Copy Text (OCR)", shortcut: "", danger: false },
@@ -6499,9 +6644,18 @@ impl WindowState {
                     }
                 }
             }
-            ImageAction::Small => self.commit_image_attrs(line_idx, Some(260), None),
-            ImageAction::Medium => self.commit_image_attrs(line_idx, Some(440), None),
-            ImageAction::Large => self.commit_image_attrs(line_idx, Some(640), None),
+            ImageAction::Small => {
+                let w = (self.painter.last_metrics.primary.text_area_w * 0.25).round().max(120.0) as u32;
+                self.commit_image_attrs(line_idx, Some(w), None);
+            }
+            ImageAction::Medium => {
+                let w = (self.painter.last_metrics.primary.text_area_w * 0.50).round().max(180.0) as u32;
+                self.commit_image_attrs(line_idx, Some(w), None);
+            }
+            ImageAction::Large => {
+                let w = (self.painter.last_metrics.primary.text_area_w * 0.75).round().max(220.0) as u32;
+                self.commit_image_attrs(line_idx, Some(w), None);
+            }
             ImageAction::Full => {
                 let w = self.painter.last_metrics.primary.text_area_w.round() as u32;
                 self.commit_image_attrs(line_idx, Some(w.max(240)), None);
@@ -6553,10 +6707,48 @@ impl WindowState {
                 }
             }
             ImageAction::Delete => {
-                self.ui.selected_media_line = Some(line_idx);
-                self.cut_selection();
+                self.delete_media_line(line_idx);
             }
         }
+    }
+
+    fn delete_media_line(&mut self, line_idx: usize) {
+        let idx = self.editing_tab_idx();
+        {
+            let tab = &mut self.tabs[idx];
+            if tab.read_only || line_idx >= tab.engine.line_count() {
+                return;
+            }
+            let ls = tab.engine.line_start_byte(line_idx);
+            let le_full = tab.engine.line_end_byte(line_idx, true);
+            let total_lines = tab.engine.line_count();
+            let del_end = if le_full > ls { le_full } else { tab.engine.line_end_byte(line_idx, false) };
+            let mut del_start = ls;
+            if del_end == le_full && line_idx + 1 >= total_lines && del_start > 0 {
+                let prev_end = tab.engine.line_end_byte(line_idx - 1, false);
+                if prev_end < del_start {
+                    del_start = prev_end;
+                }
+            }
+            let _ = tab.engine.delete(del_start, del_end);
+            let pos = del_start.min(tab.engine.len_bytes());
+            tab.cursor = pos;
+            tab.anchor = pos;
+            tab.extra_carets.clear();
+            tab.revision += 1;
+            let snap = tab.engine.clone();
+            tab.history.record(snap, pos, pos, "Delete Image", CoalesceKind::None);
+        }
+        self.ui.selected_media_line = None;
+        self.painter.invalidate_cache();
+        self.arm_wal_timer();
+        if let Some(p) = self.tabs[idx].path.clone() {
+            if p.starts_with(&self.vault.vault_root) {
+                let _ = self.save_tab_to_path(idx, &p);
+            }
+        }
+        self.show_toast("Removed photo");
+        self.request_redraw();
     }
 
     fn copy_code_block_at_line(&mut self, open_line: usize) {

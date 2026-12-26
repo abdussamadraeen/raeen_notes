@@ -2,7 +2,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub use slate_core::{
-    decode_ink_json, encode_ink_json, InkStroke, InkTool, PaperStyle, INK_PALETTE_RGB as INK_PALETTE,
+    decode_ink_json, encode_ink_json, spectrum_bar_pick, InkStroke, InkTool, PaperStyle,
+    INK_PALETTE_RGB as INK_PALETTE,
 };
 
 use crate::vault_store::local_now_parts;

@@ -40,6 +40,7 @@ pub enum PopoverKind {
     NoteStyle,
     TextStyleMenu,
     VertTabsMenu,
+    PdfColorPicker,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -593,6 +594,7 @@ pub enum HitRegion {
     VaultInkSize(u8),
     VaultInkShapeToggle,
     VaultInkPaper,
+    VaultInkSpectrum,
     VaultInkUndo,
     VaultInkRedo,
     VaultInkClear,
@@ -607,6 +609,9 @@ pub enum HitRegion {
     // Native Live PDF Toolbar & Canvas (zero PNGs!)
     PdfTool(u8),
     PdfColor(usize),
+    PdfCustomColor,
+    PdfSpectrumPick,
+    PdfPickerSwatch(usize),
     PdfSize(u8),
     PdfShapeToggle,
     PdfUndo,

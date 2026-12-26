@@ -72,6 +72,10 @@ pub(crate) enum IconKind {
     FountainPen,
     Pencil,
     PaintBrush,
+    Highlighter,
+    Hand,
+    Square,
+    Redo,
 }
 
 /// Crisp anti-aliased Direct2D vector icons snapped to a 16x16 coordinate box
@@ -498,6 +502,35 @@ pub(crate) unsafe fn draw_icon(
             line(12.2, 2.6, 6.8, 8.0);
             dc.DrawRoundedRectangle(&rrect(2.8, 8.2, 5.2, 5.0, 2.2), brush, stroke_w, round_stroke);
             line(6.2, 7.4, 8.6, 9.8);
+        }
+        IconKind::Highlighter => {
+            line(9.8, 2.4, 13.0, 5.6);
+            line(13.0, 5.6, 7.2, 11.4);
+            line(7.2, 11.4, 4.0, 8.2);
+            line(4.0, 8.2, 9.8, 2.4);
+            line(3.8, 8.4, 2.6, 11.8);
+            line(2.6, 11.8, 5.8, 12.2);
+            line(2.6, 13.8, 13.4, 13.8);
+        }
+        IconKind::Hand => {
+            dc.DrawRoundedRectangle(&rrect(4.4, 6.8, 7.2, 6.2, 2.8), brush, stroke_w, round_stroke);
+            line(5.2, 6.8, 5.2, 3.6);
+            line(7.2, 6.8, 7.2, 2.6);
+            line(9.2, 6.8, 9.2, 3.2);
+            line(11.0, 7.4, 11.0, 4.6);
+            line(4.4, 9.6, 2.6, 7.8);
+        }
+        IconKind::Square => {
+            dc.DrawRoundedRectangle(&rrect(3.0, 3.0, 10.0, 10.0, 1.8), brush, stroke_w, round_stroke);
+        }
+        IconKind::Redo => {
+            line(12.5, 6.5, 9.5, 3.5);
+            line(12.5, 6.5, 9.5, 9.5);
+            line(12.2, 6.5, 5.5, 6.5);
+            line(5.5, 6.5, 3.4, 8.6);
+            line(3.4, 8.6, 3.4, 10.8);
+            line(3.4, 10.8, 5.5, 12.6);
+            line(5.5, 12.6, 9.5, 12.6);
         }
     }
 

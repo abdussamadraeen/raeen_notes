@@ -1133,8 +1133,35 @@ impl ScreenPainter {
             )
         };
 
-        // Scrollbar thumb geometry (syncs to exact doc pixel height when in Rich Clean mode!)
-        let (has_scrollbar, scroll_thumb_y, scroll_thumb_h) = if is_rich {
+        // Scrollbar thumb geometry (syncs cleanly to PDF pages, Rich Clean doc pixels, or source lines!)
+        let (has_scrollbar, scroll_thumb_y, scroll_thumb_h) = if let Some(ref pdf) = active.pdf {
+            let pdf_pane = PaneRect {
+                x: vault_w,
+                y: editor_top,
+                w: canvas_w.max(160.0),
+                h: editor_h.max(1.0),
+                gutter_w: 0.0,
+                text_x: vault_w,
+                text_area_w: canvas_w.max(160.0),
+            };
+            let (_, total_pdf_h) = crate::pdf_painter::pdf_page_placements(pdf, &pdf_pane);
+            let view_top = editor_top + crate::pdf_painter::PDF_TOOLBAR_H;
+            let view_h = (editor_h - crate::pdf_painter::PDF_TOOLBAR_H).max(1.0);
+            let max_px = (total_pdf_h - view_h).max(0.0);
+            let has_sb = max_px > 2.0;
+            let track_h = (view_h - 8.0).max(20.0);
+            let thumb_h = if has_sb {
+                ((view_h / total_pdf_h) * track_h).clamp(28.0, track_h)
+            } else {
+                track_h
+            };
+            let frac = if max_px > 0.0 {
+                (active.scroll_px as f32 / max_px).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            (has_sb, view_top + 4.0 + frac * (track_h - thumb_h).max(0.0), thumb_h)
+        } else if is_rich {
             let total_h = self
                 .rich_doc
                 .as_ref()
@@ -2029,9 +2056,9 @@ impl ScreenPainter {
         pane: &PaneRect,
     ) -> ([f32; 4], Vec<([f32; 4], ImageAction, &'static str)>) {
         let specs: &[(ImageAction, &str, f32)] = &[
-            (ImageAction::Small, "S", 24.0),
-            (ImageAction::Medium, "M", 24.0),
-            (ImageAction::Large, "L", 24.0),
+            (ImageAction::Small, "25%", 30.0),
+            (ImageAction::Medium, "50%", 30.0),
+            (ImageAction::Large, "75%", 30.0),
             (ImageAction::Full, "Full", 32.0),
             (ImageAction::AlignLeft, "", 24.0),
             (ImageAction::AlignCenter, "", 24.0),
@@ -2712,7 +2739,9 @@ impl ScreenPainter {
                         "sage" => hex(0x13211B, 1.0),
                         "rose" => hex(0x25171F, 1.0),
                         "lavender" => hex(0x1C172B, 1.0),
+                        "sand" => hex(0x221C16, 1.0),
                         "slate" => hex(0x1E222C, 1.0),
+                        "graphite" => hex(0x161920, 1.0),
                         _ => theme.sheet_bg,
                     }
                 } else {
@@ -2723,7 +2752,9 @@ impl ScreenPainter {
                         "sage" => hex(0xEFFBF5, 1.0),
                         "rose" => hex(0xFFF2F5, 1.0),
                         "lavender" => hex(0xF6F3FF, 1.0),
-                        "slate" => hex(0x1E222A, 1.0),
+                        "sand" => hex(0xFBF3E8, 1.0),
+                        "slate" => hex(0xEDF0F5, 1.0),
+                        "graphite" => hex(0xEFE7DA, 1.0),
                         _ => theme.sheet_bg,
                     }
                 };
@@ -2900,7 +2931,7 @@ impl ScreenPainter {
                 | OverlayKind::ImageCaption => self.draw_modal_input_card(dc, brush, rs, width, ui),
                 OverlayKind::SketchModal => self.draw_sketch_modal(dc, brush, rs, width, height, ui),
                 OverlayKind::ImageLightbox => {
-                    self.draw_image_lightbox_bitmap(dc, brush, width, height, lightbox_bmp.as_ref());
+                    self.draw_image_lightbox_bitmap(dc, brush, rs, ui.hover_region, width, height, lightbox_bmp.as_ref());
                 }
             }
 
@@ -4477,7 +4508,7 @@ impl ScreenPainter {
             ("Ctrl+B / I", "Bold / Italic"),
             ("Ctrl+Alt+M", "Toggle Source view"),
             ("Ctrl+F / H", "Find / Replace"),
-            ("Alt+W / Alt+P", "Whole word / Case"),
+            ("Ctrl+Alt+Z", "Focus mode"),
             ("Ctrl+P", "Command palette"),
             ("Ctrl+Shift+T", "Switch theme"),
             ("Ctrl+Z / Y", "Undo / Redo"),
@@ -4768,15 +4799,23 @@ impl ScreenPainter {
             }
         }
 
-        // Check centered Unlock button when active note is locked
-        if let Some(ref d) = self.rich_doc {
-            if d.encrypted {
-                let cx = m.primary.x + m.primary.w * 0.5;
-                let cy = m.primary.y + m.primary.h * 0.44;
-                if x >= cx - 68.0 && x <= cx + 68.0 && y >= cy + 56.0 && y <= cy + 90.0 {
-                    return HitRegion::FmtLockBtn;
+        // Check centered Unlock button ONLY when active note is an encrypted note canvas
+        if !ui.vault.gallery_mode
+            && !(ui.vault.open && ui.vault.view == VaultView::Tasks)
+            && active.pdf.is_none()
+            && ui.clean_markdown
+            && active.is_markdown
+            && !active.view_source
+        {
+            if let Some(ref d) = self.rich_doc {
+                if d.encrypted {
+                    let cx = m.primary.x + m.primary.w * 0.5;
+                    let cy = m.primary.y + m.primary.h * 0.44;
+                    if x >= cx - 68.0 && x <= cx + 68.0 && y >= cy + 56.0 && y <= cy + 90.0 {
+                        return HitRegion::FmtLockBtn;
+                    }
+                    return HitRegion::OverlayBody;
                 }
-                return HitRegion::OverlayBody;
             }
         }
 

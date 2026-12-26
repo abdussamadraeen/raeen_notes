@@ -523,7 +523,15 @@ fn shared_themes_commands_ink_rich_doc_and_vault_fs() {
     assert!(tbl.contains("|     |     |     |") && !tbl.contains("Column 1"));
     assert!(!slate_core::build_markdown_table(3, 3).contains("Col 1"));
 
-    // Ink format roundtrip
+    // Ink format + full spectrum HSV color picking roundtrip
+    assert_eq!(slate_core::INK_PALETTE_RGB.len(), 18);
+    assert_eq!(slate_core::hsv_to_rgb(0.0, 1.0, 1.0), 0xFF0000);
+    assert_eq!(slate_core::hsv_to_rgb(120.0, 1.0, 1.0), 0x00FF00);
+    assert_eq!(slate_core::hsv_to_rgb(240.0, 1.0, 1.0), 0x0000FF);
+    let gray = slate_core::spectrum_bar_pick(0.05, 0.5);
+    assert_eq!((gray >> 16) & 0xFF, (gray >> 8) & 0xFF);
+    let blue = slate_core::spectrum_bar_pick(0.72, 0.5);
+    assert_ne!(blue, gray);
     let strokes = vec![slate_core::InkStroke {
         color_rgb: 0x5B9DFF,
         width: 2.6,

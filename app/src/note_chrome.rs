@@ -78,6 +78,43 @@ pub(crate) fn active_folder_label(tab: &TabDoc, vault_root: &Path) -> String {
     }
 }
 
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn draw_spectrum_bar(
+    dc: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    border: D2D1_COLOR_F,
+) {
+    let cols = 48usize;
+    let rows = 4usize;
+    let cw = w / cols as f32;
+    let rh = h / rows as f32;
+    for r in 0..rows {
+        let fy = (r as f32 + 0.5) / rows as f32;
+        let py = y + r as f32 * rh;
+        for c in 0..cols {
+            let fx = (c as f32 + 0.5) / cols as f32;
+            let px = x + c as f32 * cw;
+            let rgb = slate_core::spectrum_bar_pick(fx, fy);
+            brush.SetColor(&hex(rgb, 1.0));
+            dc.FillRectangle(
+                &D2D_RECT_F {
+                    left: px,
+                    top: py,
+                    right: (px + cw + 0.6).min(x + w),
+                    bottom: (py + rh + 0.6).min(y + h),
+                },
+                brush,
+            );
+        }
+    }
+    brush.SetColor(&border);
+    dc.DrawRectangle(&D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }, brush, 1.0, None);
+}
+
 struct ActionBtn {
     rect: [f32; 4],
     region: HitRegion,
@@ -161,7 +198,7 @@ fn layout_action_buttons(
     let fmt_items: [(&str, Option<IconKind>, f32, HitRegion); 9] = [
         ("", Some(IconKind::Bold), 24.0, HitRegion::FmtBold),
         ("", Some(IconKind::Italic), 24.0, HitRegion::FmtItalic),
-        ("Hi", None, 23.0, HitRegion::FmtHighlight),
+        ("", Some(IconKind::Highlighter), 25.0, HitRegion::FmtHighlight),
         ("", Some(IconKind::Bullet), 24.0, HitRegion::FmtBullet),
         ("", Some(IconKind::NumberedList), 24.0, HitRegion::FmtNumbered),
         ("", Some(IconKind::Tasks), 24.0, HitRegion::FmtChecklist),
@@ -200,14 +237,14 @@ fn layout_action_buttons(
         });
         lx += ins_w + 4.0;
     }
-    let sty_w = 50.0;
+    let sty_w = 64.0;
     if lx + sty_w <= limit {
         style_rect = [lx, by, sty_w, bh];
         btns.push(ActionBtn {
             rect: style_rect,
             region: HitRegion::FmtNoteStyle,
             label: "Style",
-            icon: None,
+            icon: Some(IconKind::Palette),
         });
     }
 
@@ -316,6 +353,32 @@ pub(crate) fn chrome_tooltip(reg: HitRegion) -> Option<&'static str> {
         HitRegion::FindClose => "Close Find (Esc)",
         HitRegion::StickyHeading(_) => "Jump to Section Heading",
         HitRegion::GutterFold(_) => "Fold / Unfold Section (Ctrl+Shift+[)",
+        HitRegion::PdfTool(0) => "Hand Pan Tool",
+        HitRegion::PdfTool(1) => "Pen Annotation",
+        HitRegion::PdfTool(2) => "Highlighter Marker",
+        HitRegion::PdfTool(3) => "Rectangle Highlight",
+        HitRegion::PdfTool(4) => "Erase Annotations",
+        HitRegion::PdfSize(0) => "Fine Stroke",
+        HitRegion::PdfSize(1) => "Medium Stroke",
+        HitRegion::PdfSize(2) => "Thick Stroke",
+        HitRegion::PdfCustomColor => "Full Spectrum Color Picker",
+        HitRegion::PdfShapeToggle => "Auto-Snap Shapes",
+        HitRegion::PdfUndo => "Undo Page Annotation",
+        HitRegion::PdfRedo => "Redo Page Annotation",
+        HitRegion::PdfClearPage => "Clear Page Annotations",
+        HitRegion::PdfPrevPage => "Previous Page",
+        HitRegion::PdfNextPage => "Next Page",
+        HitRegion::PdfZoomOut => "Zoom Out",
+        HitRegion::PdfZoomIn => "Zoom In",
+        HitRegion::PdfOcrPage => "Extract Text (OCR)",
+        HitRegion::PdfSaveAnnotated => "Save PDF with Annotations",
+        HitRegion::VaultInkTool(0) => "Monoline Pen",
+        HitRegion::VaultInkTool(1) => "Fountain Pen",
+        HitRegion::VaultInkTool(2) => "Graphite Pencil",
+        HitRegion::VaultInkTool(3) => "Soft Brush",
+        HitRegion::VaultInkTool(4) => "Highlighter",
+        HitRegion::VaultInkTool(5) => "Stroke Eraser",
+        HitRegion::VaultInkSpectrum => "Click or drag to pick any color",
         _ => return None,
     })
 }
@@ -455,7 +518,8 @@ impl ScreenPainter {
                     };
                     let fg = if active { theme.accent } else { theme.text_secondary };
                     self.fill_rounded(dc, brush, bx, by, bw, bh, 6.0, bg);
-                    self.draw_ui_text(dc, brush, ui_small, "Style", bx + 4.0, by, bx + bw - 12.0, by + bh, fg, DWRITE_TEXT_ALIGNMENT_CENTER);
+                    draw_icon(dc, brush, rs, IconKind::Palette, bx + 11.0, by + bh * 0.5, 11.5, fg, 1.4);
+                    self.draw_ui_text(dc, brush, ui_small, "Style", bx + 17.0, by, bx + bw - 12.0, by + bh, fg, DWRITE_TEXT_ALIGNMENT_CENTER);
                     draw_icon(dc, brush, rs, IconKind::ChevronDown, bx + bw - 8.0, by + bh * 0.5 + 0.5, 9.0, theme.text_muted, 1.3);
                 }
                 HitRegion::FmtSourceBtn => {
@@ -560,7 +624,10 @@ impl ScreenPainter {
                         self.fill_rounded(dc, brush, bx, by, bw, bh, 7.0, theme.surface_hover);
                     }
                     let fg = if is_active { theme.accent } else { theme.text_secondary };
-                    if let Some(ico) = b.icon {
+                    if b.region == HitRegion::FmtHighlight {
+                        draw_icon(dc, brush, rs, IconKind::Highlighter, bx + bw * 0.5, by + bh * 0.5 - 1.5, 13.0, fg, 1.35);
+                        self.fill_rounded(dc, brush, bx + 5.0, by + bh - 5.5, bw - 10.0, 2.5, 1.2, hex(0xF59E0B, if is_active { 1.0 } else { 0.72 }));
+                    } else if let Some(ico) = b.icon {
                         draw_icon(dc, brush, rs, ico, bx + bw * 0.5, by + bh * 0.5, 14.0, fg, 1.35);
                     } else if !b.label.is_empty() {
                         let fmt = if matches!(b.region, HitRegion::FmtNoteStyle) { ui_small } else { ui_bold };
@@ -863,9 +930,9 @@ impl ScreenPainter {
                 }
             }
             PopoverKind::NoteStyle => {
-                // Samsung Notes–style Page Template Gallery (8 visual templates in 4x2 grid + 8 Paper Tints)
-                let pw = 296.0;
-                let ph = 282.0;
+                // Samsung Notes / Material Paper Studio (8 templates + 10 tactile named paper materials)
+                let pw = 308.0;
+                let ph = 326.0;
                 let anchor_x = if metrics.style_btn[2] > 0.0 { metrics.style_btn[0] } else { metrics.vault_w + 360.0 };
                 let px = anchor_x.clamp(12.0, (ui.width - pw - 12.0).max(12.0));
                 let py = metrics.editor_top + metrics.action_bar_h + 4.0;
@@ -885,7 +952,7 @@ impl ScreenPainter {
                     ("todo", "To-Do"),
                     ("music", "Music"),
                 ];
-                let cw = 60.0;
+                let cw = 63.0;
                 let ch = 48.0;
                 let cgap = 8.0;
                 let cx0 = px + 16.0;
@@ -893,7 +960,7 @@ impl ScreenPainter {
                     let col_i = i % 4;
                     let row_i = i / 4;
                     let cx = cx0 + col_i as f32 * (cw + cgap);
-                    let cy = py + 32.0 + row_i as f32 * 76.0;
+                    let cy = py + 32.0 + row_i as f32 * 74.0;
                     let active = ui.page_style == *id;
                     self.fill_rounded(dc, brush, cx, cy, cw, ch, 8.0, theme.sheet_bg);
                     self.stroke_rounded(dc, brush, cx, cy, cw, ch, 8.0, if active { theme.accent } else { theme.border }, if active { 1.8 } else { 1.0 });
@@ -915,7 +982,7 @@ impl ScreenPainter {
                                 self.fill_rect(dc, brush, cx + 6.0, ly, cw - 12.0, 1.0, theme.dot_grid);
                             }
                             for k in 1..5 {
-                                let lx = cx + k as f32 * 12.0;
+                                let lx = cx + k as f32 * 12.5;
                                 self.fill_rect(dc, brush, lx, cy + 6.0, 1.0, ch - 12.0, theme.dot_grid);
                             }
                         }
@@ -923,7 +990,7 @@ impl ScreenPainter {
                             brush.SetColor(&theme.dot_grid);
                             for ry in 1..4 {
                                 for rx in 1..5 {
-                                    let dx = cx + rx as f32 * 12.0;
+                                    let dx = cx + rx as f32 * 12.5;
                                     let dy = cy + ry as f32 * 12.0;
                                     dc.FillRectangle(&D2D_RECT_F { left: dx, top: dy, right: dx + 2.0, bottom: dy + 2.0 }, brush);
                                 }
@@ -951,34 +1018,104 @@ impl ScreenPainter {
                         }
                         _ => {}
                     }
-                    self.draw_ui_text(dc, brush, ui_small, lbl, cx, cy + ch + 2.0, cx + cw, cy + ch + 20.0, if active { theme.accent } else { theme.text_secondary }, DWRITE_TEXT_ALIGNMENT_CENTER);
+                    self.draw_ui_text(dc, brush, ui_small, lbl, cx, cy + ch + 2.0, cx + cw, cy + ch + 18.0, if active { theme.accent } else { theme.text_secondary }, DWRITE_TEXT_ALIGNMENT_CENTER);
                 }
 
-                self.draw_ui_text(dc, brush, ui_bold, "Paper color", px + 14.0, py + 190.0, px + pw - 14.0, py + 208.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
-                let tints: [(&str, u32); 8] = [
-                    ("default", 0xFFFFFF),
-                    ("cream", 0xFFF7D6),
-                    ("yellow", 0xFEF08A),
-                    ("sky", 0xE7F3FF),
-                    ("sage", 0xE6F7EE),
-                    ("rose", 0xFDECEF),
-                    ("lavender", 0xF3E8FF),
-                    ("slate", 0x222630),
-                ];
+                self.draw_ui_text(dc, brush, ui_bold, "Paper Material", px + 14.0, py + 186.0, px + pw - 14.0, py + 204.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
+                let tints: [(&str, &str, u32); 10] = if theme.kind.is_dark() {
+                    [
+                        ("default", "Paper", 0x1A1D24),
+                        ("cream", "Umber", 0x211D17),
+                        ("yellow", "Amber", 0x241F13),
+                        ("sky", "Night", 0x141F2D),
+                        ("sage", "Pine", 0x13211B),
+                        ("rose", "Wine", 0x25171F),
+                        ("lavender", "Plum", 0x1C172B),
+                        ("sand", "Espresso", 0x221C16),
+                        ("slate", "Slate", 0x1E222C),
+                        ("graphite", "Obsidian", 0x13161D),
+                    ]
+                } else {
+                    [
+                        ("default", "Paper", 0xFFFFFF),
+                        ("cream", "Cream", 0xFFF7D6),
+                        ("yellow", "Butter", 0xFEF08A),
+                        ("sky", "Mist", 0xE7F3FF),
+                        ("sage", "Sage", 0xE6F7EE),
+                        ("rose", "Rose", 0xFDECEF),
+                        ("lavender", "Lilac", 0xF3E8FF),
+                        ("sand", "Sand", 0xF5E6D3),
+                        ("slate", "Stone", 0xEDF0F5),
+                        ("graphite", "Linen", 0xEFE7DA),
+                    ]
+                };
                 let sx0 = px + 16.0;
-                let sy0 = py + 220.0;
-                for (i, (tid, rgb)) in tints.iter().enumerate() {
-                    let cx = sx0 + i as f32 * 33.5 + 13.0;
-                    let cy = sy0 + 16.0;
+                let sy0 = py + 210.0;
+                let sw = 50.0;
+                let sh = 28.0;
+                let sgap = 6.0;
+                for (i, (tid, name, rgb)) in tints.iter().enumerate() {
+                    let col_i = i % 5;
+                    let row_i = i / 5;
+                    let tx = sx0 + col_i as f32 * (sw + sgap);
+                    let ty = sy0 + row_i as f32 * 52.0;
                     let active = ui.sheet_tint == *tid;
+                    let hov = ui.hover_region == HitRegion::StyleTint(i as u8);
                     let col = if *tid == "default" { theme.sheet_bg } else { hex(*rgb, 1.0) };
+                    self.fill_rounded(dc, brush, tx, ty, sw, sh, 7.0, col);
+                    self.stroke_rounded(
+                        dc,
+                        brush,
+                        tx,
+                        ty,
+                        sw,
+                        sh,
+                        7.0,
+                        if active { theme.accent } else if hov { theme.text_secondary } else { theme.border },
+                        if active { 2.0 } else { 1.0 },
+                    );
+                    if active {
+                        let chk_col = if theme.kind.is_dark() { hex(0xFFFFFF, 0.95) } else { theme.accent };
+                        draw_icon(dc, brush, rs, IconKind::Check, tx + sw * 0.5, ty + sh * 0.5, 11.5, chk_col, 1.8);
+                    }
+                    self.draw_ui_text(dc, brush, ui_micro, name, tx - 2.0, ty + sh + 2.0, tx + sw + 2.0, ty + sh + 16.0, if active { theme.accent } else { theme.text_muted }, DWRITE_TEXT_ALIGNMENT_CENTER);
+                }
+            }
+            PopoverKind::PdfColorPicker => {
+                let [px, py, pw, ph] = Self::pdf_color_picker_bounds(metrics, ui.width);
+                self.fill_rounded(dc, brush, px + 2.0, py + 8.0, pw, ph, 13.0, theme.shadow);
+                self.fill_rounded(dc, brush, px, py, pw, ph, 13.0, theme.overlay_bg);
+                self.stroke_rounded(dc, brush, px, py, pw, ph, 13.0, theme.overlay_border, 1.0);
+                self.draw_ui_text(dc, brush, ui_bold, "Ink Color", px + 14.0, py + 8.0, px + pw - 90.0, py + 28.0, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
+
+                // Visual curated palette (18 swatches in 6x3)
+                let gx0 = px + 18.0;
+                let gy0 = py + 36.0;
+                for (i, &rgb) in INK_PALETTE.iter().enumerate() {
+                    let c = i % 6;
+                    let r = i / 6;
+                    let cx = gx0 + c as f32 * 36.0 + 12.0;
+                    let cy = gy0 + r as f32 * 30.0 + 12.0;
+                    let hov = ui.hover_region == HitRegion::PdfPickerSwatch(i);
                     dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                    brush.SetColor(&col);
-                    dc.FillEllipse(&D2D1_ELLIPSE { point: pt(cx, cy), radiusX: 12.0, radiusY: 12.0 }, brush);
-                    brush.SetColor(&if active { theme.accent } else { theme.border });
-                    dc.DrawEllipse(&D2D1_ELLIPSE { point: pt(cx, cy), radiusX: 12.0, radiusY: 12.0 }, brush, if active { 2.0 } else { 1.0 }, None);
+                    if hov {
+                        brush.SetColor(&theme.text);
+                        dc.DrawEllipse(&D2D1_ELLIPSE { point: pt(cx, cy), radiusX: 11.5, radiusY: 11.5 }, brush, 1.4, None);
+                    }
+                    brush.SetColor(&hex(rgb, 1.0));
+                    dc.FillEllipse(&D2D1_ELLIPSE { point: pt(cx, cy), radiusX: 8.5, radiusY: 8.5 }, brush);
+                    brush.SetColor(&theme.border);
+                    dc.DrawEllipse(&D2D1_ELLIPSE { point: pt(cx, cy), radiusX: 8.5, radiusY: 8.5 }, brush, 0.8, None);
                     dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
                 }
+
+                // Full continuous Rainbow + Grayscale Material Spectrum Bar
+                self.draw_ui_text(dc, brush, ui_micro, "Full Spectrum (Click or Drag)", px + 14.0, py + 126.0, px + pw - 14.0, py + 140.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
+                let sx = px + 14.0;
+                let sy = py + 142.0;
+                let sw = pw - 28.0;
+                let sh = 48.0;
+                draw_spectrum_bar(dc, brush, sx, sy, sw, sh, theme.border);
             }
             PopoverKind::VertTabsMenu => {
                 // Edge-style v menu: Turn off vertical tabs, Search Tabs, Recently Closed
@@ -1092,16 +1229,35 @@ impl ScreenPainter {
         }
     }
 
+    pub(crate) fn pdf_color_picker_bounds(metrics: &LayoutMetrics, width: f32) -> [f32; 4] {
+        let pw = 248.0;
+        let ph = 204.0;
+        let px = (metrics.primary.x + 280.0).clamp(12.0, (width - pw - 12.0).max(12.0));
+        let py = metrics.editor_top + 46.0;
+        [px, py, pw, ph]
+    }
+
     pub(crate) fn sketch_modal_bounds(width: f32, height: f32) -> (f32, f32, f32, f32, f32, f32, f32, f32) {
-        let mw = (width - 56.0).clamp(620.0, 1100.0);
-        let mh = (height - 56.0).clamp(430.0, 720.0);
+        let mw = (width - 40.0).clamp(640.0, 1120.0);
+        let mh = (height - 44.0).clamp(460.0, 740.0);
         let mx = (width - mw) * 0.5;
         let my = (height - mh) * 0.5;
         let cx = mx + 18.0;
-        let cy = my + 52.0;
+        let cy = my + 54.0;
         let cw = mw - 36.0;
-        let ch = mh - 144.0;
+        let ch = mh - 156.0;
         (mx, my, mw, mh, cx, cy, cw, ch)
+    }
+
+    /// Single shared dock layout for Sketch Studio rendering and hit-testing (zero drift!).
+    pub(crate) fn sketch_dock_geometry(mx: f32, mw: f32, my: f32, mh: f32) -> (f32, f32, usize, [f32; 4], f32) {
+        let dy1 = my + mh - 92.0;
+        let dy2 = my + mh - 48.0;
+        let spec_w = (mw * 0.34).clamp(160.0, 260.0);
+        let max_dots_w = mw - 44.0 - spec_w;
+        let dot_count = ((max_dots_w / 22.0).floor() as usize).min(INK_PALETTE.len());
+        let spec_rect = [mx + mw - 18.0 - spec_w, dy1 + 2.0, spec_w, 26.0];
+        (dy1, dy2, dot_count, spec_rect, mx + 18.0)
     }
 
     pub(crate) unsafe fn draw_sketch_modal(
@@ -1124,14 +1280,16 @@ impl ScreenPainter {
 
         let Some(ref ui_card) = self.ui_card_title_fmt else { return };
         let Some(ref ui_small) = self.ui_small_fmt else { return };
-        self.draw_ui_text(dc, brush, ui_card, "Sketch Studio", mx + 22.0, my + 14.0, mx + 220.0, my + 40.0, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
+        let ui_micro = self.ui_micro_fmt.as_ref().unwrap_or(ui_small);
+        self.draw_ui_text(dc, brush, ui_card, "Sketch Studio", mx + 22.0, my + 14.0, mx + 190.0, my + 42.0, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
+
         let tool_name = match ui.vault.ink.tool {
             crate::ink_store::InkTool::Pen => "Monoline Pen",
             crate::ink_store::InkTool::Fountain => "Fountain Pen",
-            crate::ink_store::InkTool::Pencil => "Pencil",
-            crate::ink_store::InkTool::Brush => "Brush",
+            crate::ink_store::InkTool::Pencil => "Graphite Pencil",
+            crate::ink_store::InkTool::Brush => "Watercolor Brush",
             crate::ink_store::InkTool::Highlighter => "Highlighter",
-            crate::ink_store::InkTool::Eraser => "Eraser",
+            crate::ink_store::InkTool::Eraser => "Stroke Eraser",
         };
         let paper_name = match ui.vault.ink.paper {
             PaperStyle::DotGrid => "Dot Grid",
@@ -1143,9 +1301,42 @@ impl ScreenPainter {
             PaperStyle::Music => "Music",
             PaperStyle::Blank => "Blank",
         };
-        let snap_lbl = if ui.vault.ink.auto_shape { "  •  Snap ON" } else { "" };
-        let subtitle = format!("{tool_name}  •  {paper_name}{snap_lbl}  •  {} strokes", ui.vault.ink.strokes.len());
-        self.draw_ui_text(dc, brush, ui_small, &subtitle, mx + mw - 380.0, my + 16.0, mx + mw - 22.0, my + 38.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
+
+        // Live Brush Stroke Preview Capsule in Header
+        let prev_x = mx + 186.0;
+        let prev_y = my + 13.0;
+        let prev_w = 114.0;
+        let prev_h = 28.0;
+        self.fill_rounded(dc, brush, prev_x, prev_y, prev_w, prev_h, 14.0, theme.sheet_bg);
+        self.stroke_rounded(dc, brush, prev_x, prev_y, prev_w, prev_h, 14.0, theme.border_subtle, 1.0);
+        if ui.vault.ink.tool == crate::ink_store::InkTool::Eraser {
+            draw_icon(dc, brush, rs, IconKind::Eraser, prev_x + 18.0, prev_y + 14.0, 13.0, theme.text_muted, 1.4);
+            self.draw_ui_text(dc, brush, ui_micro, "Eraser", prev_x + 30.0, prev_y, prev_x + prev_w - 8.0, prev_y + prev_h, theme.text_muted, DWRITE_TEXT_ALIGNMENT_CENTER);
+        } else {
+            let (pw, pa) = match ui.vault.ink.tool {
+                crate::ink_store::InkTool::Pen => (match ui.vault.ink.stroke_size { 0 => 1.4, 1 => 2.2, 2 => 3.4, 3 => 4.8, _ => 6.4 }, 1.0),
+                crate::ink_store::InkTool::Fountain => (match ui.vault.ink.stroke_size { 0 => 2.0, 1 => 3.2, 2 => 4.8, 3 => 6.5, _ => 8.2 }, 0.96),
+                crate::ink_store::InkTool::Pencil => (match ui.vault.ink.stroke_size { 0 => 1.2, 1 => 2.0, 2 => 2.8, 3 => 4.0, _ => 5.6 }, 0.62),
+                crate::ink_store::InkTool::Brush => (match ui.vault.ink.stroke_size { 0 => 3.5, 1 => 5.8, 2 => 8.5, 3 => 11.0, _ => 13.5 }, 0.72),
+                _ => (match ui.vault.ink.stroke_size { 0 => 6.0, 1 => 8.0, 2 => 10.5, 3 => 13.0, _ => 15.0 }, 0.34),
+            };
+            let pts = [
+                (prev_x + 14.0, prev_y + 17.0),
+                (prev_x + 36.0, prev_y + 9.0),
+                (prev_x + 62.0, prev_y + 19.0),
+                (prev_x + 88.0, prev_y + 11.0),
+                (prev_x + 100.0, prev_y + 15.0),
+            ];
+            dc.PushAxisAlignedClip(&D2D_RECT_F { left: prev_x + 4.0, top: prev_y + 2.0, right: prev_x + prev_w - 4.0, bottom: prev_y + prev_h - 2.0 }, D2D1_ANTIALIAS_MODE_ALIASED);
+            dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            self.draw_ink_polyline(dc, brush, rs, &pts, 0.0, 0.0, 1.0, 1.0, hex(ui.vault.ink.color_rgb, pa), pw);
+            dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+            dc.PopAxisAlignedClip();
+        }
+
+        let hex_lbl = format!("#{:06X}", ui.vault.ink.color_rgb);
+        let subtitle = format!("{tool_name}  •  {hex_lbl}  •  {paper_name}  •  {} strokes", ui.vault.ink.strokes.len());
+        self.draw_ui_text(dc, brush, ui_small, &subtitle, prev_x + prev_w + 10.0, my + 16.0, mx + mw - 22.0, my + 38.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
 
         self.fill_rounded(dc, brush, cx + 1.0, cy + 2.0, cw, ch, 10.0, theme.shadow);
         self.fill_rounded(dc, brush, cx, cy, cw, ch, 10.0, theme.sheet_bg);
@@ -1171,59 +1362,75 @@ impl ScreenPainter {
         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
         dc.PopAxisAlignedClip();
 
-        let dy1 = my + mh - 82.0;
-        let mut tx = mx + 18.0;
+        let (dy1, dy2, dot_count, spec_rect, mut bx) = Self::sketch_dock_geometry(mx, mw, my, mh);
+
+        // Row 1: Curated Studio Palette Dots + Unlimited Continuous Rainbow Spectrum Strip
+        let mut sx = mx + 18.0;
+        for &rgb in INK_PALETTE.iter().take(dot_count) {
+            let active = ui.vault.ink.color_rgb == rgb;
+            let cxd = sx + 10.0;
+            let cyd = dy1 + 15.0;
+            dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            if active {
+                brush.SetColor(&theme.text);
+                dc.DrawEllipse(&D2D1_ELLIPSE { point: pt(cxd, cyd), radiusX: 9.2, radiusY: 9.2 }, brush, 1.5, None);
+            }
+            brush.SetColor(&hex(rgb, 1.0));
+            dc.FillEllipse(&D2D1_ELLIPSE { point: pt(cxd, cyd), radiusX: 6.4, radiusY: 6.4 }, brush);
+            brush.SetColor(&theme.border);
+            dc.DrawEllipse(&D2D1_ELLIPSE { point: pt(cxd, cyd), radiusX: 6.4, radiusY: 6.4 }, brush, 0.7, None);
+            dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+            sx += 22.0;
+        }
+        draw_spectrum_bar(dc, brush, spec_rect[0], spec_rect[1], spec_rect[2], spec_rect[3], theme.border);
+
+        // Row 2: Tools (real Highlighter icon!) + Proportional Brush Thickness Dots + Snap + Paper + History + Actions
         let tools = [
             (0u8, IconKind::Sketch),
             (1, IconKind::FountainPen),
             (2, IconKind::Pencil),
             (3, IconKind::PaintBrush),
-            (4, IconKind::Bold),
+            (4, IconKind::Highlighter),
             (5, IconKind::Eraser),
         ];
         for (idx, icon) in tools {
             let active = ui.vault.ink.tool as u8 == idx;
-            self.fill_rounded(dc, brush, tx, dy1, 28.0, 28.0, 7.0, if active { theme.accent_soft } else { theme.input_bg });
-            draw_icon(dc, brush, rs, icon, tx + 14.0, dy1 + 14.0, 13.5, if active { theme.accent } else { theme.text_secondary }, 1.3);
-            tx += 31.0;
-        }
-        tx += 8.0;
-        for (sid, lbl) in [(0u8, "XS"), (1, "S"), (2, "M"), (3, "L"), (4, "XL")] {
-            let active = ui.vault.ink.stroke_size == sid;
-            self.fill_rounded(dc, brush, tx, dy1, 24.0, 28.0, 6.0, if active { theme.accent_soft } else { theme.input_bg });
-            self.draw_ui_text(dc, brush, ui_small, lbl, tx, dy1, tx + 24.0, dy1 + 28.0, if active { theme.accent } else { theme.text_secondary }, DWRITE_TEXT_ALIGNMENT_CENTER);
-            tx += 26.0;
-        }
-        tx += 8.0;
-        for &rgb in INK_PALETTE {
-            let active = ui.vault.ink.color_rgb == rgb;
-            let cxd = tx + 9.0;
-            let cyd = dy1 + 14.0;
-            dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            let hov = ui.hover_region == HitRegion::VaultInkTool(idx);
+            self.fill_rounded(dc, brush, bx, dy2, 28.0, 28.0, 7.0, if active { theme.accent_soft } else if hov { theme.surface_hover } else { theme.input_bg });
             if active {
-                brush.SetColor(&theme.text);
-                dc.DrawEllipse(&D2D1_ELLIPSE { point: pt(cxd, cyd), radiusX: 8.5, radiusY: 8.5 }, brush, 1.4, None);
+                self.stroke_rounded(dc, brush, bx, dy2, 28.0, 28.0, 7.0, theme.accent, 1.1);
             }
-            brush.SetColor(&hex(rgb, 1.0));
-            dc.FillEllipse(&D2D1_ELLIPSE { point: pt(cxd, cyd), radiusX: 5.8, radiusY: 5.8 }, brush);
-            dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
-            tx += 20.0;
+            draw_icon(dc, brush, rs, icon, bx + 14.0, dy2 + 14.0, 13.5, if active { theme.accent } else { theme.text_secondary }, 1.35);
+            bx += 31.0;
         }
-
-        let dy2 = my + mh - 46.0;
-        let mut bx = mx + 18.0;
+        bx += 6.0;
+        // 5 Visual Brush-Tip Size Dots (NO cryptic XS/S/M/L/XL letters!)
+        for (sid, rad) in [(0u8, 1.8f32), (1, 3.0), (2, 4.4), (3, 5.8), (4, 7.4)] {
+            let active = ui.vault.ink.stroke_size == sid;
+            let hov = ui.hover_region == HitRegion::VaultInkSize(sid);
+            self.fill_rounded(dc, brush, bx, dy2, 24.0, 28.0, 6.0, if active { theme.accent_soft } else if hov { theme.surface_hover } else { theme.input_bg });
+            if active {
+                self.stroke_rounded(dc, brush, bx, dy2, 24.0, 28.0, 6.0, theme.accent, 1.1);
+            }
+            dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            brush.SetColor(&if active { hex(ui.vault.ink.color_rgb, 1.0) } else { theme.text_secondary });
+            dc.FillEllipse(&D2D1_ELLIPSE { point: pt(bx + 12.0, dy2 + 14.0), radiusX: rad, radiusY: rad }, brush);
+            dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+            bx += 26.0;
+        }
+        bx += 8.0;
         let snap_bg = if ui.vault.ink.auto_shape { theme.accent_soft } else { theme.input_bg };
         let snap_fg = if ui.vault.ink.auto_shape { theme.accent } else { theme.text_secondary };
-        self.fill_rounded(dc, brush, bx, dy2, 54.0, 28.0, 7.0, snap_bg);
-        self.draw_ui_text(dc, brush, ui_small, "Snap", bx, dy2, bx + 54.0, dy2 + 28.0, snap_fg, DWRITE_TEXT_ALIGNMENT_CENTER);
+        self.fill_rounded(dc, brush, bx, dy2, 48.0, 28.0, 7.0, snap_bg);
+        self.draw_ui_text(dc, brush, ui_small, "Snap", bx, dy2, bx + 48.0, dy2 + 28.0, snap_fg, DWRITE_TEXT_ALIGNMENT_CENTER);
+        bx += 52.0;
+        self.fill_rounded(dc, brush, bx, dy2, 54.0, 28.0, 7.0, theme.input_bg);
+        self.draw_ui_text(dc, brush, ui_small, "Paper", bx, dy2, bx + 54.0, dy2 + 28.0, theme.text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER);
         bx += 58.0;
-        for (bw, lbl, ico) in [(66.0, "Paper", None), (30.0, "", Some(IconKind::Undo)), (42.0, "Redo", None), (46.0, "Clear", None)] {
+
+        for (bw, ico) in [(28.0, IconKind::Undo), (28.0, IconKind::Redo), (28.0, IconKind::Trash)] {
             self.fill_rounded(dc, brush, bx, dy2, bw, 28.0, 7.0, theme.input_bg);
-            if let Some(ic) = ico {
-                draw_icon(dc, brush, rs, ic, bx + bw * 0.5, dy2 + 14.0, 12.5, theme.text_secondary, 1.3);
-            } else {
-                self.draw_ui_text(dc, brush, ui_small, lbl, bx, dy2, bx + bw, dy2 + 28.0, theme.text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER);
-            }
+            draw_icon(dc, brush, rs, ico, bx + bw * 0.5, dy2 + 14.0, 12.5, theme.text_secondary, 1.35);
             bx += bw + 4.0;
         }
 
@@ -1239,6 +1446,8 @@ impl ScreenPainter {
         &self,
         dc: &ID2D1DeviceContext,
         brush: &ID2D1SolidColorBrush,
+        rs: Option<&ID2D1StrokeStyle>,
+        hover: HitRegion,
         width: f32,
         height: f32,
         lightbox: Option<&(windows::Win32::Graphics::Direct2D::ID2D1Bitmap1, u32, u32)>,
@@ -1261,14 +1470,26 @@ impl ScreenPainter {
                 None,
             );
         }
-        let bar_w = 248.0;
+        let bar_w = 270.0;
         let bx = (width - bar_w) * 0.5;
-        let by = height - 62.0;
-        self.fill_rounded(dc, brush, bx, by, bar_w, 36.0, 18.0, self.theme.overlay_bg);
+        let by = height - 64.0;
+        self.fill_rounded(dc, brush, bx + 2.0, by + 6.0, bar_w, 38.0, 19.0, self.theme.shadow);
+        self.fill_rounded(dc, brush, bx, by, bar_w, 38.0, 19.0, self.theme.overlay_bg);
+        self.stroke_rounded(dc, brush, bx, by, bar_w, 38.0, 19.0, self.theme.overlay_border, 1.0);
         if let Some(ref ui_small) = self.ui_small_fmt {
-            self.draw_ui_text(dc, brush, ui_small, "Copy Image", bx + 8.0, by, bx + 92.0, by + 36.0, self.theme.text, DWRITE_TEXT_ALIGNMENT_CENTER);
-            self.draw_ui_text(dc, brush, ui_small, "Save As…", bx + 94.0, by, bx + 174.0, by + 36.0, self.theme.text, DWRITE_TEXT_ALIGNMENT_CENTER);
-            self.draw_ui_text(dc, brush, ui_small, "Close", bx + 176.0, by, bx + 240.0, by + 36.0, self.theme.accent, DWRITE_TEXT_ALIGNMENT_CENTER);
+            let btns = [
+                (HitRegion::LightboxCopy, IconKind::Copy, "Copy", bx + 6.0, 88.0),
+                (HitRegion::LightboxSave, IconKind::SaveAs, "Save As", bx + 96.0, 92.0),
+                (HitRegion::LightboxClose, IconKind::Close, "Close", bx + 190.0, 74.0),
+            ];
+            for (i, (reg, ico, lbl, x0, bw)) in btns.iter().enumerate() {
+                if hover == *reg {
+                    self.fill_rounded(dc, brush, *x0, by + 4.0, *bw, 30.0, 15.0, self.theme.overlay_hover);
+                }
+                let col = if i == 2 { self.theme.accent } else { self.theme.text };
+                draw_icon(dc, brush, rs, *ico, *x0 + 18.0, by + 19.0, 12.0, col, 1.35);
+                self.draw_ui_text(dc, brush, ui_small, lbl, *x0 + 26.0, by, *x0 + *bw - 6.0, by + 38.0, col, DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
         }
     }
 
@@ -1443,14 +1664,14 @@ impl ScreenPainter {
         let m = self.last_metrics;
 
         if ui.overlay == OverlayKind::ImageLightbox {
-            let bar_w = 248.0;
+            let bar_w = 270.0;
             let bx = (width - bar_w) * 0.5;
-            let by = height - 62.0;
-            if y >= by && y <= by + 36.0 && x >= bx && x <= bx + bar_w {
-                if x <= bx + 92.0 {
+            let by = height - 64.0;
+            if y >= by && y <= by + 38.0 && x >= bx && x <= bx + bar_w {
+                if x <= bx + 94.0 {
                     return Some(HitRegion::LightboxCopy);
                 }
-                if x <= bx + 174.0 {
+                if x <= bx + 188.0 {
                     return Some(HitRegion::LightboxSave);
                 }
                 return Some(HitRegion::LightboxClose);
@@ -1461,31 +1682,19 @@ impl ScreenPainter {
         if ui.overlay == OverlayKind::SketchModal {
             let (mx, my, mw, mh, cx, cy, cw, ch) = Self::sketch_modal_bounds(width, height);
             if x >= mx && x <= mx + mw && y >= my && y <= my + mh {
-                let dy1 = my + mh - 82.0;
+                let (dy1, dy2, dot_count, spec_rect, mut bx) = Self::sketch_dock_geometry(mx, mw, my, mh);
                 if y >= dy1 && y <= dy1 + 30.0 {
-                    let mut tx = mx + 18.0;
-                    for t in 0u8..6 {
-                        if x >= tx && x <= tx + 28.0 {
-                            return Some(HitRegion::VaultInkTool(t));
-                        }
-                        tx += 31.0;
-                    }
-                    tx += 8.0;
-                    for s in 0u8..5 {
-                        if x >= tx && x <= tx + 24.0 {
-                            return Some(HitRegion::VaultInkSize(s));
-                        }
-                        tx += 26.0;
-                    }
-                    tx += 8.0;
-                    for ci in 0..INK_PALETTE.len() {
-                        if x >= tx && x <= tx + 19.0 {
+                    let mut sx = mx + 18.0;
+                    for ci in 0..dot_count {
+                        if x >= sx && x <= sx + 21.0 {
                             return Some(HitRegion::VaultInkColor(ci));
                         }
-                        tx += 20.0;
+                        sx += 22.0;
+                    }
+                    if x >= spec_rect[0] && x <= spec_rect[0] + spec_rect[2] && y >= spec_rect[1] - 2.0 && y <= spec_rect[1] + spec_rect[3] + 2.0 {
+                        return Some(HitRegion::VaultInkSpectrum);
                     }
                 }
-                let dy2 = my + mh - 46.0;
                 if y >= dy2 && y <= dy2 + 30.0 {
                     let ins_x = mx + mw - 102.0;
                     let can_x = ins_x - 62.0;
@@ -1495,24 +1704,37 @@ impl ScreenPainter {
                     if x >= can_x && x <= can_x + 56.0 {
                         return Some(HitRegion::VaultInkCancel);
                     }
-                    let mut bx = mx + 18.0;
-                    if x >= bx && x <= bx + 54.0 {
+                    for t in 0u8..6 {
+                        if x >= bx && x <= bx + 28.0 {
+                            return Some(HitRegion::VaultInkTool(t));
+                        }
+                        bx += 31.0;
+                    }
+                    bx += 6.0;
+                    for s in 0u8..5 {
+                        if x >= bx && x <= bx + 24.0 {
+                            return Some(HitRegion::VaultInkSize(s));
+                        }
+                        bx += 26.0;
+                    }
+                    bx += 8.0;
+                    if x >= bx && x <= bx + 48.0 {
                         return Some(HitRegion::VaultInkShapeToggle);
                     }
-                    bx += 58.0;
-                    if x >= bx && x <= bx + 66.0 {
+                    bx += 52.0;
+                    if x >= bx && x <= bx + 54.0 {
                         return Some(HitRegion::VaultInkPaper);
                     }
-                    bx += 70.0;
-                    if x >= bx && x <= bx + 30.0 {
+                    bx += 58.0;
+                    if x >= bx && x <= bx + 28.0 {
                         return Some(HitRegion::VaultInkUndo);
                     }
-                    bx += 34.0;
-                    if x >= bx && x <= bx + 42.0 {
+                    bx += 32.0;
+                    if x >= bx && x <= bx + 28.0 {
                         return Some(HitRegion::VaultInkRedo);
                     }
-                    bx += 46.0;
-                    if x >= bx && x <= bx + 46.0 {
+                    bx += 32.0;
+                    if x >= bx && x <= bx + 28.0 {
                         return Some(HitRegion::VaultInkClear);
                     }
                 }
@@ -1679,26 +1901,55 @@ impl ScreenPainter {
                 }
             }
             PopoverKind::NoteStyle => {
-                let pw = 296.0;
-                let ph = 282.0;
+                let pw = 308.0;
+                let ph = 326.0;
                 let anchor_x = if m.style_btn[2] > 0.0 { m.style_btn[0] } else { m.vault_w + 360.0 };
                 let px = anchor_x.clamp(12.0, (width - pw - 12.0).max(12.0));
                 let py = m.editor_top + m.action_bar_h + 4.0;
                 if x >= px && x <= px + pw && y >= py && y <= py + ph {
                     let y0 = py + 32.0;
-                    if y >= y0 && y <= y0 + 150.0 {
-                        let col = ((x - (px + 16.0)) / 68.0).floor() as isize;
-                        let row = ((y - y0) / 76.0).floor() as isize;
+                    if y >= y0 && y <= y0 + 148.0 {
+                        let col = ((x - (px + 16.0)) / 71.0).floor() as isize;
+                        let row = ((y - y0) / 74.0).floor() as isize;
                         if (0..4).contains(&col) && (0..2).contains(&row) {
                             return Some(HitRegion::StyleTemplate((row * 4 + col) as u8));
                         }
                     }
-                    let sy0 = py + 220.0;
-                    if y >= sy0 && y <= sy0 + 36.0 {
-                        let slot = ((x - (px + 16.0)) / 33.5).floor() as isize;
-                        if (0..8).contains(&slot) {
-                            return Some(HitRegion::StyleTint(slot as u8));
+                    let sy0 = py + 210.0;
+                    if y >= sy0 && y <= sy0 + 100.0 {
+                        let col = ((x - (px + 16.0)) / 56.0).floor() as isize;
+                        let row = ((y - sy0) / 52.0).floor() as isize;
+                        if (0..5).contains(&col) && (0..2).contains(&row) {
+                            let idx = row * 5 + col;
+                            if (0..10).contains(&idx) {
+                                return Some(HitRegion::StyleTint(idx as u8));
+                            }
                         }
+                    }
+                    return Some(HitRegion::OverlayBody);
+                }
+            }
+            PopoverKind::PdfColorPicker => {
+                let [px, py, pw, ph] = Self::pdf_color_picker_bounds(&m, width);
+                if x >= px && x <= px + pw && y >= py && y <= py + ph {
+                    let gx0 = px + 18.0;
+                    let gy0 = py + 36.0;
+                    if x >= gx0 && x <= gx0 + 216.0 && y >= gy0 && y <= gy0 + 90.0 {
+                        let c = ((x - gx0) / 36.0).floor() as isize;
+                        let r = ((y - gy0) / 30.0).floor() as isize;
+                        if (0..6).contains(&c) && (0..3).contains(&r) {
+                            let idx = (r * 6 + c) as usize;
+                            if idx < INK_PALETTE.len() {
+                                return Some(HitRegion::PdfPickerSwatch(idx));
+                            }
+                        }
+                    }
+                    let sx = px + 14.0;
+                    let sy = py + 142.0;
+                    let sw = pw - 28.0;
+                    let sh = 48.0;
+                    if x >= sx && x <= sx + sw && y >= sy && y <= sy + sh {
+                        return Some(HitRegion::PdfSpectrumPick);
                     }
                     return Some(HitRegion::OverlayBody);
                 }
