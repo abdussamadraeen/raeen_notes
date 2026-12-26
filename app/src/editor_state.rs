@@ -38,6 +38,7 @@ pub enum PopoverKind {
     TablePicker,
     InsertMenu,
     NoteStyle,
+    VertTabsMenu,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -219,7 +220,10 @@ pub const PALETTE_COMMANDS: &[PaletteItem] = &[
     PaletteItem { id: "save", label: "Save", shortcut: "Ctrl+S" },
     PaletteItem { id: "save_as", label: "Save As…", shortcut: "Ctrl+Shift+S" },
     PaletteItem { id: "new_tab", label: "New Standalone Tab", shortcut: "" },
+    PaletteItem { id: "new_scratch", label: "New Jot Tab (Auto-Saved Scratch)", shortcut: "Ctrl+Shift+N" },
+    PaletteItem { id: "toggle_split", label: "Toggle Split View", shortcut: "Ctrl+Alt+S" },
     PaletteItem { id: "vertical_tabs", label: "Toggle Vertical Tabs", shortcut: "Ctrl+Alt+V" },
+    PaletteItem { id: "reopen_closed", label: "Reopen Recently Closed Tab", shortcut: "" },
     PaletteItem { id: "switch_tab", label: "Switch Open Tabs", shortcut: "Ctrl+Shift+A" },
     PaletteItem { id: "close_tab", label: "Close Tab", shortcut: "Ctrl+W" },
     PaletteItem { id: "theme_paper", label: "Theme: Paper", shortcut: "" },
@@ -264,6 +268,7 @@ pub struct TabDoc {
     pub has_bom: bool,
     pub read_only: bool,
     pub ephemeral: bool,
+    pub is_scratch: bool,
     pub used_mmap: bool,
     pub disk_stamp: Option<(u64, u64)>,
     pub disk_conflict: bool,
@@ -300,6 +305,7 @@ impl TabDoc {
             has_bom: false,
             read_only: false,
             ephemeral: false,
+            is_scratch: false,
             used_mmap: false,
             disk_stamp: None,
             disk_conflict: false,
@@ -316,6 +322,13 @@ impl TabDoc {
         let mut t = Self::new_empty(doc_id, title);
         t.ephemeral = true;
         t.recovery_needs_rewrite = false;
+        t
+    }
+
+    pub fn new_scratch(doc_id: String, title: String) -> Self {
+        let mut t = Self::new_empty(doc_id, title);
+        t.is_scratch = true;
+        t.recovery_needs_rewrite = true;
         t
     }
 
@@ -403,6 +416,15 @@ pub struct FindState {
 }
 
 #[derive(Clone, Debug)]
+pub struct ClosedTabEntry {
+    pub title: String,
+    pub path: Option<PathBuf>,
+    pub text: Option<String>,
+    pub is_scratch: bool,
+    pub closed_ms: u64,
+}
+
+#[derive(Clone, Debug)]
 pub struct UiSnapshot {
     pub width: f32,
     pub height: f32,
@@ -419,7 +441,10 @@ pub struct UiSnapshot {
     pub font_size: f32,
     pub active_tab: usize,
     pub vertical_tabs: bool,
+    pub vtabs_pinned: bool,
+    pub vtabs_hover: bool,
     pub vtabs_scroll: f32,
+    pub recently_closed: Vec<ClosedTabEntry>,
     pub split_mode: SplitMode,
     pub split_tab: Option<usize>,
     pub split_ratio: f32,
@@ -476,11 +501,17 @@ pub enum HitRegion {
     VaultToggleBtn,
     VertTabsToggleBtn,
     TitleCommandPill,
+    TitleSplitBtn,
+    NewScratchTab,
     TitleShareBtn,
     TitleThemeBtn,
     TabScrollLeft,
     TabScrollRight,
-    VertTabsCollapse,
+    VertTabsMenuBtn,
+    VertTabsPin,
+    VertTabsTurnOff,
+    VertTabsSearch,
+    ReopenClosedTab(usize),
     VertTabsBg,
     Tab(usize),
     TabClose(usize),
@@ -631,6 +662,8 @@ pub struct LayoutMetrics {
     pub vault_w: f32,
     pub action_bar_h: f32,
     pub cmd_pill: [f32; 4],
+    pub scratch_btn: [f32; 4],
+    pub split_btn: [f32; 4],
     pub share_btn: [f32; 4],
     pub theme_btn: [f32; 4],
     pub folder_btn: [f32; 4],
@@ -684,6 +717,8 @@ impl Default for LayoutMetrics {
             vault_w: 0.0,
             action_bar_h: 38.0,
             cmd_pill: [0.0; 4],
+            scratch_btn: [0.0; 4],
+            split_btn: [0.0; 4],
             share_btn: [0.0; 4],
             theme_btn: [0.0; 4],
             folder_btn: [0.0; 4],
@@ -745,5 +780,23 @@ pub fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KB", b / KB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scratch_tab_is_not_ephemeral_and_preserves_title() {
+        let mut t = TabDoc::new_scratch("jot-123".to_owned(), "Jot".to_owned());
+        assert!(t.is_scratch);
+        assert!(!t.ephemeral);
+        assert!(t.recovery_needs_rewrite);
+        assert_eq!(t.display_title(), "Jot");
+        t.refresh_title();
+        assert_eq!(t.display_title(), "Jot");
+        assert!(filter_palette("jot").iter().any(|p| p.id == "new_scratch"));
+        assert!(filter_palette("split").iter().any(|p| p.id == "toggle_split"));
     }
 }

@@ -66,6 +66,8 @@ pub(crate) enum IconKind {
     AlignLeft,
     AlignCenter,
     ExternalLink,
+    Split,
+    Zap,
 }
 
 /// Crisp anti-aliased Direct2D vector icons snapped to a 16x16 coordinate box
@@ -451,6 +453,20 @@ pub(crate) unsafe fn draw_icon(
             line(11.6, 13.0, 3.0, 13.0);
             line(3.0, 13.0, 3.0, 4.4);
             line(3.0, 4.4, 6.8, 4.4);
+        }
+        IconKind::Split => {
+            dc.DrawRoundedRectangle(&rrect(2.2, 3.0, 11.6, 10.0, 1.8), brush, stroke_w, round_stroke);
+            line(8.0, 3.2, 8.0, 12.8);
+            line(4.1, 6.2, 6.2, 6.2);
+            line(4.1, 9.0, 6.2, 9.0);
+        }
+        IconKind::Zap => {
+            line(9.6, 2.2, 4.4, 8.6);
+            line(4.4, 8.6, 8.1, 8.6);
+            line(8.1, 8.6, 6.4, 13.8);
+            line(6.4, 13.8, 11.6, 7.4);
+            line(11.6, 7.4, 7.9, 7.4);
+            line(7.9, 7.4, 9.6, 2.2);
         }
     }
 

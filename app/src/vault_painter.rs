@@ -9,7 +9,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
 };
 
-use crate::editor_state::{HitRegion, LayoutMetrics, TabDoc, UiSnapshot, VaultView};
+use crate::editor_state::{HitRegion, LayoutMetrics, PopoverKind, TabDoc, UiSnapshot, VaultView};
 use crate::icons::{draw_icon, IconKind};
 use crate::media_store::resolve_note_asset;
 use crate::screen_painter::ScreenPainter;
@@ -20,6 +20,29 @@ pub(crate) const FOLDERS_W: f32 = 160.0;
 pub(crate) const LIST_W: f32 = 216.0;
 /// Reserves room for the 22px Raeen Notes logo + Folders toggle + Vertical Tabs toggle.
 pub(crate) const VAULT_TOGGLE_W: f32 = 96.0;
+pub(crate) const VTAB_COLLAPSED_W: f32 = 48.0;
+
+pub(crate) fn vtabs_layout_width(ui: &UiSnapshot, width: f32) -> f32 {
+    if !ui.vertical_tabs {
+        return 0.0;
+    }
+    if ui.vtabs_pinned {
+        (if ui.vault.open { 172.0f32 } else { 204.0f32 }).min((width * 0.24).max(148.0))
+    } else {
+        VTAB_COLLAPSED_W
+    }
+}
+
+pub(crate) fn vtabs_draw_width(ui: &UiSnapshot, width: f32) -> f32 {
+    if !ui.vertical_tabs {
+        return 0.0;
+    }
+    if ui.vtabs_pinned || ui.vtabs_hover || ui.popover == PopoverKind::VertTabsMenu {
+        (if ui.vault.open { 184.0f32 } else { 204.0f32 }).min((width * 0.26).max(164.0))
+    } else {
+        VTAB_COLLAPSED_W
+    }
+}
 
 pub(crate) fn clean_preview_text(raw: &str) -> String {
     crate::editor_state::clean_markdown_text(raw, true)
@@ -157,41 +180,93 @@ impl ScreenPainter {
         ui: &UiSnapshot,
         metrics: &LayoutMetrics,
     ) {
-        let vw = metrics.vtabs_w;
+        let vw = vtabs_draw_width(ui, ui.width);
         if vw <= 20.0 {
             return;
         }
+        let expanded = vw > 72.0;
+        let is_overlay = ui.vertical_tabs && !ui.vtabs_pinned && expanded;
         let theme = self.theme;
         let top = metrics.editor_top;
         let bottom = metrics.editor_bottom;
         let h = metrics.editor_h;
 
+        if is_overlay {
+            self.fill_rect(dc, brush, vw, top, 8.0, h, D2D1_COLOR_F { a: 0.06, ..theme.shadow });
+            self.fill_rect(dc, brush, vw, top, 4.0, h, D2D1_COLOR_F { a: 0.14, ..theme.shadow });
+        }
         self.fill_rect(dc, brush, 0.0, top, vw, h, theme.rail_bg);
-        self.fill_rect(dc, brush, vw - 1.0, top, 1.0, h, theme.border_subtle);
+        self.fill_rect(
+            dc,
+            brush,
+            vw - 1.0,
+            top,
+            1.0,
+            h,
+            if is_overlay { theme.border } else { theme.border_subtle },
+        );
 
         let Some(ref ui_micro) = self.ui_micro_fmt else { return };
         let Some(ref ui_small) = self.ui_small_fmt else { return };
         let ui_bold = self.ui_bold_fmt.as_ref().unwrap_or(ui_small);
 
-        self.draw_ui_text(
-            dc,
-            brush,
-            ui_micro,
-            &format!("TABS  ·  {}", tabs.len()),
-            14.0,
-            top + 8.0,
-            vw - 38.0,
-            top + 32.0,
-            theme.text_muted,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-        );
+        if expanded {
+            let menu_open = ui.popover == PopoverKind::VertTabsMenu;
+            let menu_hov = ui.hover_region == HitRegion::VertTabsMenuBtn;
+            if menu_open {
+                self.fill_rounded(dc, brush, 8.0, top + 6.0, 26.0, 26.0, 7.0, theme.accent_soft);
+            } else if menu_hov {
+                self.fill_rounded(dc, brush, 8.0, top + 6.0, 26.0, 26.0, 7.0, theme.surface_hover);
+            }
+            draw_icon(
+                dc,
+                brush,
+                rs,
+                IconKind::ChevronDown,
+                21.0,
+                top + 19.0,
+                12.5,
+                if menu_open { theme.accent } else { theme.text_secondary },
+                1.45,
+            );
 
-        let cbx = vw - 30.0;
-        let cby = top + 9.0;
-        if ui.hover_region == HitRegion::VertTabsCollapse {
-            self.fill_rounded(dc, brush, cbx, cby, 22.0, 22.0, 6.0, theme.surface_hover);
+            self.draw_ui_text(
+                dc,
+                brush,
+                ui_micro,
+                &format!("TABS  ·  {}", tabs.len()),
+                38.0,
+                top + 8.0,
+                vw - 38.0,
+                top + 32.0,
+                theme.text_muted,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            );
+
+            let px = vw - 34.0;
+            let py = top + 6.0;
+            if ui.vtabs_pinned {
+                self.fill_rounded(dc, brush, px, py, 26.0, 26.0, 7.0, theme.accent_soft);
+            } else if ui.hover_region == HitRegion::VertTabsPin {
+                self.fill_rounded(dc, brush, px, py, 26.0, 26.0, 7.0, theme.surface_hover);
+            }
+            draw_icon(
+                dc,
+                brush,
+                rs,
+                if ui.vtabs_pinned { IconKind::PinFilled } else { IconKind::Pin },
+                px + 13.0,
+                py + 13.0,
+                13.5,
+                if ui.vtabs_pinned { theme.accent } else { theme.text_secondary },
+                1.35,
+            );
+        } else {
+            if ui.hover_region == HitRegion::VertTabsMenuBtn {
+                self.fill_rounded(dc, brush, 8.0, top + 6.0, vw - 16.0, 26.0, 7.0, theme.surface_hover);
+            }
+            draw_icon(dc, brush, rs, IconKind::ChevronDown, vw * 0.5, top + 19.0, 12.5, theme.text_secondary, 1.45);
         }
-        draw_icon(dc, brush, rs, IconKind::VerticalTabs, cbx + 11.0, cby + 11.0, 13.0, theme.text_secondary, 1.35);
 
         let list_top = top + 38.0;
         let (nt_y, is_inline) = vtabs_inline_new_tab_y(top, bottom, tabs.len(), ui.vtabs_scroll);
@@ -217,46 +292,68 @@ impl ScreenPainter {
                 }
                 let ico = if tab.pdf.is_some() {
                     IconKind::FilePdf
+                } else if tab.is_scratch {
+                    IconKind::Zap
                 } else if tab.ephemeral {
                     IconKind::Ghost
                 } else {
                     IconKind::FileText
                 };
-                draw_icon(
-                    dc,
-                    brush,
-                    rs,
-                    ico,
-                    22.0,
-                    ry + row_h * 0.5,
-                    12.5,
-                    if active { theme.accent } else { theme.text_secondary },
-                    1.3,
-                );
-                let fmt = if active { ui_bold } else { ui_small };
-                self.draw_ui_text(
-                    dc,
-                    brush,
-                    fmt,
-                    tab.display_title(),
-                    33.0,
-                    ry,
-                    vw - 30.0,
-                    ry + row_h,
-                    if active { theme.text } else { theme.text_secondary },
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                );
-                let cx = vw - 19.0;
-                let cy = ry + row_h * 0.5;
-                let dirty = tab.is_dirty();
-                if dirty && ui.hover_tab_close != Some(idx) {
-                    dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                    brush.SetColor(&theme.accent);
-                    dc.FillEllipse(&windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE { point: crate::screen_painter::pt(cx, cy), radiusX: 3.0, radiusY: 3.0 }, brush);
-                    dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
-                } else if hovered || active || ui.hover_tab_close == Some(idx) {
-                    let close_col = if ui.hover_tab_close == Some(idx) { theme.text } else { theme.text_muted };
-                    self.draw_x_icon(dc, brush, cx, cy, 3.6, close_col, 1.2);
+                if expanded {
+                    draw_icon(
+                        dc,
+                        brush,
+                        rs,
+                        ico,
+                        22.0,
+                        ry + row_h * 0.5,
+                        12.5,
+                        if active || tab.is_scratch { theme.accent } else { theme.text_secondary },
+                        1.3,
+                    );
+                    let fmt = if active { ui_bold } else { ui_small };
+                    self.draw_ui_text(
+                        dc,
+                        brush,
+                        fmt,
+                        tab.display_title(),
+                        33.0,
+                        ry,
+                        vw - 30.0,
+                        ry + row_h,
+                        if active { theme.text } else { theme.text_secondary },
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                    );
+                    let cx = vw - 19.0;
+                    let cy = ry + row_h * 0.5;
+                    let dirty = tab.is_dirty();
+                    if dirty && ui.hover_tab_close != Some(idx) {
+                        dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                        brush.SetColor(&theme.accent);
+                        dc.FillEllipse(&windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE { point: crate::screen_painter::pt(cx, cy), radiusX: 3.0, radiusY: 3.0 }, brush);
+                        dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                    } else if hovered || active || ui.hover_tab_close == Some(idx) {
+                        let close_col = if ui.hover_tab_close == Some(idx) { theme.text } else { theme.text_muted };
+                        self.draw_x_icon(dc, brush, cx, cy, 3.6, close_col, 1.2);
+                    }
+                } else {
+                    draw_icon(
+                        dc,
+                        brush,
+                        rs,
+                        ico,
+                        vw * 0.5 + 1.0,
+                        ry + row_h * 0.5,
+                        14.0,
+                        if active || tab.is_scratch { theme.accent } else { theme.text_secondary },
+                        1.35,
+                    );
+                    if tab.is_dirty() {
+                        dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                        brush.SetColor(&theme.accent);
+                        dc.FillEllipse(&windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE { point: crate::screen_painter::pt(vw - 13.0, ry + 8.0), radiusX: 2.5, radiusY: 2.5 }, brush);
+                        dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                    }
                 }
             }
             ry += step;
@@ -268,9 +365,13 @@ impl ScreenPainter {
         if ui.hover_new_tab {
             self.fill_rounded(dc, brush, 8.0, nt_y + 1.0, vw - 16.0, 29.0, 8.0, theme.surface_hover);
         }
-        draw_icon(dc, brush, rs, IconKind::Plus, 22.0, nt_y + 15.5, 13.0, theme.text_secondary, 1.4);
-        self.draw_ui_text(dc, brush, ui_small, "New tab", 34.0, nt_y + 1.0, vw - 52.0, nt_y + 30.0, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
-        self.draw_ui_text(dc, brush, ui_micro, "Ctrl+N", vw - 52.0, nt_y + 1.0, vw - 14.0, nt_y + 30.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
+        if expanded {
+            draw_icon(dc, brush, rs, IconKind::Plus, 22.0, nt_y + 15.5, 13.0, theme.text_secondary, 1.4);
+            self.draw_ui_text(dc, brush, ui_small, "New tab", 34.0, nt_y + 1.0, vw - 52.0, nt_y + 30.0, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
+            self.draw_ui_text(dc, brush, ui_micro, "Ctrl+N", vw - 52.0, nt_y + 1.0, vw - 14.0, nt_y + 30.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
+        } else {
+            draw_icon(dc, brush, rs, IconKind::Plus, vw * 0.5, nt_y + 15.5, 14.0, theme.text_secondary, 1.4);
+        }
     }
 
     pub(crate) unsafe fn draw_vault_drawer(
@@ -964,6 +1065,22 @@ impl ScreenPainter {
             {
                 return Some(HitRegion::TitleCommandPill);
             }
+            if m.scratch_btn[2] > 0.0
+                && x >= m.scratch_btn[0]
+                && x <= m.scratch_btn[0] + m.scratch_btn[2]
+                && y >= m.scratch_btn[1]
+                && y <= m.scratch_btn[1] + m.scratch_btn[3]
+            {
+                return Some(HitRegion::NewScratchTab);
+            }
+            if m.split_btn[2] > 0.0
+                && x >= m.split_btn[0]
+                && x <= m.split_btn[0] + m.split_btn[2]
+                && y >= m.split_btn[1]
+                && y <= m.split_btn[1] + m.split_btn[3]
+            {
+                return Some(HitRegion::TitleSplitBtn);
+            }
             if m.share_btn[2] > 0.0
                 && x >= m.share_btn[0]
                 && x <= m.share_btn[0] + m.share_btn[2]
@@ -986,11 +1103,21 @@ impl ScreenPainter {
             return None;
         }
 
-        // Pane 0: Edge-style Vertical Tabs Rail (works whether Folders drawer is open or collapsed)
-        if m.vtabs_w > 20.0 && x < m.vtabs_w {
-            let vw = m.vtabs_w;
-            if x >= vw - 34.0 && y >= m.editor_top + 6.0 && y <= m.editor_top + 34.0 {
-                return Some(HitRegion::VertTabsCollapse);
+        // Pane 0: Edge-style Vertical Tabs Rail (hover-to-expand overlay or pinned)
+        let draw_vw = vtabs_draw_width(ui, width);
+        if draw_vw > 20.0 && x < draw_vw {
+            let expanded = draw_vw > 72.0;
+            if y >= m.editor_top + 4.0 && y <= m.editor_top + 35.0 {
+                if expanded {
+                    if x <= 38.0 {
+                        return Some(HitRegion::VertTabsMenuBtn);
+                    }
+                    if x >= draw_vw - 38.0 {
+                        return Some(HitRegion::VertTabsPin);
+                    }
+                    return Some(HitRegion::VertTabsBg);
+                }
+                return Some(HitRegion::VertTabsMenuBtn);
             }
             let (nt_y, is_inline) = vtabs_inline_new_tab_y(m.editor_top, m.editor_bottom, tab_count, ui.vtabs_scroll);
             if y >= nt_y && y <= nt_y + 32.0 {
@@ -1003,7 +1130,7 @@ impl ScreenPainter {
                 let idx = (ry_off / 35.0).floor() as isize;
                 if idx >= 0 && (idx as usize) < tab_count && (ry_off % 35.0) <= 32.0 {
                     let ti = idx as usize;
-                    if x >= vw - 30.0 {
+                    if expanded && x >= draw_vw - 30.0 {
                         return Some(HitRegion::TabClose(ti));
                     }
                     return Some(HitRegion::Tab(ti));

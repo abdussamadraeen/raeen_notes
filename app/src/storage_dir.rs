@@ -105,6 +105,7 @@ pub struct AppSettings {
     pub vault_dir: Option<String>,
     pub vault_open: bool,
     pub vertical_tabs: bool,
+    pub vtabs_pinned: bool,
     pub page_style: String,
     pub sheet_tint: String,
 }
@@ -128,6 +129,7 @@ impl Default for AppSettings {
             vault_dir: None,
             vault_open: true,
             vertical_tabs: false,
+            vtabs_pinned: false,
             page_style: "blank".to_owned(),
             sheet_tint: "default".to_owned(),
         }
@@ -197,6 +199,9 @@ impl AppSettings {
         if let Some(b) = v.get("vertical_tabs").and_then(|x| x.as_bool()) {
             s.vertical_tabs = b;
         }
+        if let Some(b) = v.get("vtabs_pinned").and_then(|x| x.as_bool()) {
+            s.vtabs_pinned = b;
+        }
         if let Some(ps) = v.get("page_style").and_then(|x| x.as_str()) {
             s.page_style = ps.to_owned();
         }
@@ -232,6 +237,7 @@ impl AppSettings {
         m.insert("sheet_tint".into(), Json::Str(self.sheet_tint.clone()));
         m.insert("vault_open".into(), Json::Bool(self.vault_open));
         m.insert("vertical_tabs".into(), Json::Bool(self.vertical_tabs));
+        m.insert("vtabs_pinned".into(), Json::Bool(self.vtabs_pinned));
         let text = Json::Obj(m).to_json_string();
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
@@ -331,5 +337,30 @@ impl SessionState {
         if fs::write(&tmp, text.as_bytes()).is_ok() {
             let _ = fs::rename(&tmp, path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_roundtrip_vtabs_pinned() {
+        let dir = std::env::temp_dir().join(format!("slate_settings_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let file = dir.join("settings.json");
+
+        let def = AppSettings::default();
+        assert!(!def.vtabs_pinned);
+
+        let mut mod_s = def;
+        mod_s.vertical_tabs = true;
+        mod_s.vtabs_pinned = true;
+        mod_s.save(&file);
+
+        let loaded = AppSettings::load(&file);
+        assert!(loaded.vertical_tabs);
+        assert!(loaded.vtabs_pinned);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

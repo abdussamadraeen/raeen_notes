@@ -972,11 +972,7 @@ impl ScreenPainter {
     ) -> LayoutMetrics {
         let active = &tabs[ui.active_tab.min(tabs.len().saturating_sub(1))];
         let line_h = self.line_height();
-        let vtabs_w = if ui.vertical_tabs {
-            (if ui.vault.open { 166.0f32 } else { 196.0f32 }).min((width * 0.22).max(132.0))
-        } else {
-            0.0
-        };
+        let vtabs_w = crate::vault_painter::vtabs_layout_width(ui, width);
         let (folders_w, list_w) = sidebar_dims(ui, (width - vtabs_w).max(200.0));
         let vault_w = vtabs_w + folders_w + list_w;
 
@@ -1086,21 +1082,31 @@ impl ScreenPainter {
             (has_sb, primary.y + 4.0 + scroll_frac * (track_h - thumb_h).max(0.0), thumb_h)
         };
 
-        // Titlebar controls layout (compact right cluster -> generous horizontal tab space)
+        // Titlebar controls layout: Search/Commands | Jot (Scratch) | Split | Share | Theme | _ □ ×
         let show_tabs = !ui.vertical_tabs;
         let caption_total_w = CAPTION_BTN_W * 3.0;
-        let theme_btn = [width - caption_total_w - 88.0, 7.0, 82.0, 24.0];
-        let share_btn = [theme_btn[0] - 70.0, 7.0, 64.0, 24.0];
-        let cmd_pill = if width >= 1040.0 {
-            [share_btn[0] - 126.0 - 8.0, 7.0, 126.0, 24.0]
-        } else if width >= 700.0 {
-            [share_btn[0] - 30.0 - 8.0, 7.0, 30.0, 24.0]
+        let theme_btn = [width - caption_total_w - 86.0, 7.0, 80.0, 24.0];
+        let share_btn = [theme_btn[0] - 66.0, 7.0, 62.0, 24.0];
+        let split_btn = if width >= 820.0 {
+            [share_btn[0] - 58.0, 7.0, 54.0, 24.0]
+        } else {
+            [share_btn[0] - 32.0, 7.0, 28.0, 24.0]
+        };
+        let scratch_btn = if width >= 880.0 {
+            [split_btn[0] - 56.0, 7.0, 52.0, 24.0]
+        } else {
+            [split_btn[0] - 32.0, 7.0, 28.0, 24.0]
+        };
+        let cmd_pill = if width >= 1120.0 {
+            [scratch_btn[0] - 122.0, 7.0, 114.0, 24.0]
+        } else if width >= 680.0 {
+            [scratch_btn[0] - 36.0, 7.0, 28.0, 24.0]
         } else {
             [0.0; 4]
         };
 
         let base_left = 8.0 + VAULT_TOGGLE_W;
-        let controls_right_x = if cmd_pill[2] > 0.0 { cmd_pill[0] - 10.0 } else { share_btn[0] - 10.0 };
+        let controls_right_x = if cmd_pill[2] > 0.0 { cmd_pill[0] - 8.0 } else { scratch_btn[0] - 8.0 };
         let raw_avail = (controls_right_x - base_left - NEW_TAB_W - 8.0).max(60.0);
         let min_tab_w = 104.0f32;
         let need_overflow = show_tabs && (tabs.len() as f32 * min_tab_w > raw_avail);
@@ -1182,6 +1188,8 @@ impl ScreenPainter {
             vault_w,
             action_bar_h,
             cmd_pill,
+            scratch_btn,
+            split_btn,
             share_btn,
             theme_btn,
             folder_btn,
@@ -2690,14 +2698,14 @@ impl ScreenPainter {
                 }
             }
 
-            // 4. Vertical Tabs Rail + Folders + Note List Sidebars
-            if ui.vertical_tabs {
-                dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-                self.draw_vertical_tabs_strip(dc, brush, rs, tabs, ui, &metrics);
-            }
+            // 4. Folders + Note List Sidebars, then Vertical Tabs Rail (above canvas when hover-expanded)
             if ui.vault.open {
                 dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                 self.draw_vault_drawer(dc, brush, rs, tabs, ui, vault_root, &metrics);
+            }
+            if ui.vertical_tabs {
+                dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                self.draw_vertical_tabs_strip(dc, brush, rs, tabs, ui, &metrics);
             }
 
             // 5. Status Bar (only in Source / Code / plain-file mode)
@@ -2866,13 +2874,13 @@ impl ScreenPainter {
             let folder = active_folder_label(active, vault_root);
             let clean_name = active.display_title();
             let crumb = format!("{folder}  ›  {clean_name}");
-            let r_limit = if metrics.cmd_pill[2] > 0.0 { metrics.cmd_pill[0] - 16.0 } else { metrics.share_btn[0] - 16.0 };
+            let r_limit = if metrics.cmd_pill[2] > 0.0 { metrics.cmd_pill[0] - 16.0 } else { metrics.scratch_btn[0] - 16.0 };
             if let Some(ref fmt) = self.ui_bold_fmt {
                 self.draw_ui_text(dc, brush, fmt, &crumb, 104.0, 0.0, r_limit.max(120.0), TITLEBAR_H, theme.text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING);
             }
         }
 
-        // Compact right titlebar controls: Search / Commands | Share | Theme | _ □ ×
+        // Compact right titlebar controls: Commands | Jot (Scratch) | Split | Share | Theme | _ □ ×
         let [cx_p, cy_p, cw_p, ch_p] = metrics.cmd_pill;
         if cw_p > 0.0 {
             let cmd_hov = ui.hover_region == HitRegion::TitleCommandPill;
@@ -2881,11 +2889,39 @@ impl ScreenPainter {
             if cw_p <= 44.0 {
                 draw_icon(dc, brush, rs, IconKind::Search, cx_p + cw_p * 0.5, cy_p + ch_p * 0.5, 12.5, theme.text_secondary, 1.35);
             } else {
-                draw_icon(dc, brush, rs, IconKind::Search, cx_p + 13.0, cy_p + ch_p * 0.5, 12.0, theme.text_muted, 1.3);
+                draw_icon(dc, brush, rs, IconKind::Search, cx_p + 12.0, cy_p + ch_p * 0.5, 12.0, theme.text_muted, 1.3);
                 if let Some(ref sfmt) = self.ui_small_fmt {
-                    self.draw_ui_text(dc, brush, sfmt, "Commands", cx_p + 25.0, cy_p, cx_p + cw_p - 44.0, cy_p + ch_p, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
-                    self.draw_ui_text(dc, brush, sfmt, "Ctrl+P", cx_p + cw_p - 44.0, cy_p, cx_p + cw_p - 8.0, cy_p + ch_p, theme.gutter_text, DWRITE_TEXT_ALIGNMENT_TRAILING);
+                    self.draw_ui_text(dc, brush, sfmt, "Commands", cx_p + 23.0, cy_p, cx_p + cw_p - 40.0, cy_p + ch_p, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
+                    self.draw_ui_text(dc, brush, sfmt, "Ctrl+P", cx_p + cw_p - 42.0, cy_p, cx_p + cw_p - 7.0, cy_p + ch_p, theme.gutter_text, DWRITE_TEXT_ALIGNMENT_TRAILING);
                 }
+            }
+        }
+
+        let [jx, jy, jw, jh] = metrics.scratch_btn;
+        let j_active = tabs.get(ui.active_tab).map(|t| t.is_scratch).unwrap_or(false);
+        let j_hov = ui.hover_region == HitRegion::NewScratchTab;
+        self.fill_rounded(dc, brush, jx, jy, jw, jh, 7.0, if j_hov { theme.surface_hover } else if j_active { theme.accent_soft } else { theme.surface_bg });
+        self.stroke_rounded(dc, brush, jx, jy, jw, jh, 7.0, if j_hov || j_active { theme.accent } else { theme.border_subtle }, 1.0);
+        if jw <= 36.0 {
+            draw_icon(dc, brush, rs, IconKind::Zap, jx + jw * 0.5, jy + jh * 0.5, 12.5, theme.accent, 1.35);
+        } else {
+            draw_icon(dc, brush, rs, IconKind::Zap, jx + 12.0, jy + jh * 0.5, 12.0, theme.accent, 1.35);
+            if let Some(ref sfmt) = self.ui_small_fmt {
+                self.draw_ui_text(dc, brush, sfmt, "Jot", jx + 21.0, jy, jx + jw - 5.0, jy + jh, if j_active { theme.accent } else { theme.text }, DWRITE_TEXT_ALIGNMENT_LEADING);
+            }
+        }
+
+        let [spx, spy, spw, sph] = metrics.split_btn;
+        let sp_on = ui.split_mode != SplitMode::None;
+        let sp_hov = ui.hover_region == HitRegion::TitleSplitBtn;
+        self.fill_rounded(dc, brush, spx, spy, spw, sph, 7.0, if sp_on { theme.accent_soft } else if sp_hov { theme.surface_hover } else { theme.surface_bg });
+        self.stroke_rounded(dc, brush, spx, spy, spw, sph, 7.0, if sp_on { theme.accent } else { theme.border_subtle }, 1.0);
+        if spw <= 36.0 {
+            draw_icon(dc, brush, rs, IconKind::Split, spx + spw * 0.5, spy + sph * 0.5, 12.5, if sp_on { theme.accent } else { theme.text_secondary }, 1.35);
+        } else {
+            draw_icon(dc, brush, rs, IconKind::Split, spx + 12.0, spy + sph * 0.5, 12.0, if sp_on { theme.accent } else { theme.text_secondary }, 1.35);
+            if let Some(ref sfmt) = self.ui_small_fmt {
+                self.draw_ui_text(dc, brush, sfmt, "Split", spx + 21.0, spy, spx + spw - 4.0, spy + sph, if sp_on { theme.accent } else { theme.text }, DWRITE_TEXT_ALIGNMENT_LEADING);
             }
         }
 

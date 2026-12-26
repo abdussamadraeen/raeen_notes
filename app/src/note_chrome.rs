@@ -265,9 +265,12 @@ pub(crate) fn chrome_tooltip(reg: HitRegion) -> Option<&'static str> {
     Some(match reg {
         HitRegion::VaultToggleBtn => "Folders (Ctrl+\\)",
         HitRegion::VertTabsToggleBtn => "Vertical Tabs (Ctrl+Alt+V)",
-        HitRegion::VertTabsCollapse => "Turn off vertical tabs (Ctrl+Alt+V)",
+        HitRegion::VertTabsMenuBtn => "Tab actions & recently closed",
+        HitRegion::VertTabsPin => "Pin / Unpin Vertical Tabs",
         HitRegion::TabScrollLeft => "Previous Tabs",
         HitRegion::TabScrollRight => "Next Tabs",
+        HitRegion::TitleSplitBtn => "Split View (Ctrl+Alt+S)",
+        HitRegion::NewScratchTab => "New Jot Tab — Auto-Saved Scratch (Ctrl+Shift+N)",
         HitRegion::FmtH1 => "Heading 1",
         HitRegion::FmtH2 => "Heading 2",
         HitRegion::FmtBold => "Bold (Ctrl+B)",
@@ -595,6 +598,7 @@ impl ScreenPainter {
         let theme = self.theme;
         let Some(ref ui_small) = self.ui_small_fmt else { return };
         let Some(ref ui_bold) = self.ui_bold_fmt else { return };
+        let ui_micro = self.ui_micro_fmt.as_ref().unwrap_or(ui_small);
 
         match ui.popover {
             PopoverKind::None => {}
@@ -836,6 +840,63 @@ impl ScreenPainter {
                     brush.SetColor(&if active { theme.accent } else { theme.border });
                     dc.DrawEllipse(&D2D1_ELLIPSE { point: pt(cx, cy), radiusX: 13.0, radiusY: 13.0 }, brush, if active { 2.0 } else { 1.0 }, None);
                     dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                }
+            }
+            PopoverKind::VertTabsMenu => {
+                // Edge-style v menu: Turn off vertical tabs, Search Tabs, Recently Closed
+                let rec_count = ui.recently_closed.len().min(6);
+                let rec_rows_h = if rec_count == 0 { 28.0 } else { rec_count as f32 * 34.0 };
+                let pw = 258.0;
+                let ph = 118.0 + rec_rows_h;
+                let px = 8.0f32.clamp(8.0, (ui.width - pw - 8.0).max(8.0));
+                let py = metrics.editor_top + 36.0;
+
+                self.fill_rounded(dc, brush, px + 2.0, py + 8.0, pw, ph, 12.0, theme.shadow);
+                self.fill_rounded(dc, brush, px, py, pw, ph, 12.0, theme.overlay_bg);
+                self.stroke_rounded(dc, brush, px, py, pw, ph, 12.0, theme.overlay_border, 1.0);
+
+                // Row 1: Turn off vertical tabs
+                let ry1 = py + 8.0;
+                if ui.hover_region == HitRegion::VertTabsTurnOff {
+                    self.fill_rounded(dc, brush, px + 6.0, ry1, pw - 12.0, 32.0, 7.0, theme.overlay_hover);
+                }
+                draw_icon(dc, brush, rs, IconKind::VerticalTabs, px + 21.0, ry1 + 16.0, 14.0, theme.text_secondary, 1.35);
+                self.draw_ui_text(dc, brush, ui_small, "Turn off vertical tabs", px + 36.0, ry1, px + pw - 58.0, ry1 + 32.0, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
+                self.draw_ui_text(dc, brush, ui_micro, "Ctrl+Alt+V", px + pw - 66.0, ry1, px + pw - 12.0, ry1 + 32.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
+
+                self.fill_rect(dc, brush, px + 10.0, ry1 + 36.0, pw - 20.0, 1.0, theme.border_subtle);
+
+                // Search Tabs pill (Edge blue focus outline look)
+                let sy = ry1 + 43.0;
+                let s_hov = ui.hover_region == HitRegion::VertTabsSearch;
+                self.fill_rounded(dc, brush, px + 10.0, sy, pw - 20.0, 32.0, 8.0, if s_hov { theme.surface_hover } else { theme.input_bg });
+                self.stroke_rounded(dc, brush, px + 10.0, sy, pw - 20.0, 32.0, 8.0, theme.accent, 1.35);
+                draw_icon(dc, brush, rs, IconKind::Search, px + 24.0, sy + 16.0, 13.0, theme.text_secondary, 1.35);
+                self.draw_ui_text(dc, brush, ui_small, "Search Tabs", px + 38.0, sy, px + pw - 80.0, sy + 32.0, theme.text_secondary, DWRITE_TEXT_ALIGNMENT_LEADING);
+                self.draw_ui_text(dc, brush, ui_micro, "Ctrl+Shift+A", px + pw - 86.0, sy, px + pw - 18.0, sy + 32.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
+
+                let hy = sy + 40.0;
+                self.draw_ui_text(dc, brush, ui_bold, "Recently Closed", px + 14.0, hy, px + pw - 14.0, hy + 22.0, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
+
+                let list_y = hy + 24.0;
+                if rec_count == 0 {
+                    self.draw_ui_text(dc, brush, ui_micro, "No recently closed tabs", px + 14.0, list_y, px + pw - 14.0, list_y + 24.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
+                } else {
+                    let now = slate_core::history_tree::now_ms();
+                    for (i, entry) in ui.recently_closed.iter().take(6).enumerate() {
+                        let ry = list_y + i as f32 * 34.0;
+                        if ui.hover_region == HitRegion::ReopenClosedTab(i) {
+                            self.fill_rounded(dc, brush, px + 6.0, ry, pw - 12.0, 32.0, 7.0, theme.overlay_hover);
+                        }
+                        self.fill_rounded(dc, brush, px + 12.0, ry + 4.0, 24.0, 24.0, 6.0, theme.input_bg);
+                        let ico = if entry.is_scratch { IconKind::Zap } else { IconKind::FileText };
+                        draw_icon(dc, brush, rs, ico, px + 24.0, ry + 16.0, 12.5, if entry.is_scratch { theme.accent } else { theme.text_secondary }, 1.3);
+                        self.draw_ui_text(dc, brush, ui_small, &entry.title, px + 43.0, ry + 1.0, px + pw - 58.0, ry + 20.0, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
+                        let secs = now.saturating_sub(entry.closed_ms) / 1000;
+                        let age = if secs < 60 { "Just now".to_owned() } else if secs < 3600 { format!("{}m ago", secs / 60) } else { format!("{}h ago", secs / 3600) };
+                        let sub = if entry.is_scratch { format!("Jot  ·  {age}") } else if entry.path.is_some() { format!("Saved  ·  {age}") } else { format!("Draft  ·  {age}") };
+                        self.draw_ui_text(dc, brush, ui_micro, &sub, px + 43.0, ry + 16.0, px + pw - 12.0, ry + 31.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
+                    }
                 }
             }
         }
@@ -1485,6 +1546,32 @@ impl ScreenPainter {
                         let slot = ((x - (px + 16.0)) / 38.0).floor() as isize;
                         if (0..6).contains(&slot) {
                             return Some(HitRegion::StyleTint(slot as u8));
+                        }
+                    }
+                    return Some(HitRegion::OverlayBody);
+                }
+            }
+            PopoverKind::VertTabsMenu => {
+                let rec_count = ui.recently_closed.len().min(6);
+                let rec_rows_h = if rec_count == 0 { 28.0 } else { rec_count as f32 * 34.0 };
+                let pw = 258.0;
+                let ph = 118.0 + rec_rows_h;
+                let px = 8.0f32.clamp(8.0, (width - pw - 8.0).max(8.0));
+                let py = m.editor_top + 36.0;
+                if x >= px && x <= px + pw && y >= py && y <= py + ph {
+                    let ry1 = py + 8.0;
+                    if y >= ry1 && y <= ry1 + 32.0 {
+                        return Some(HitRegion::VertTabsTurnOff);
+                    }
+                    let sy = ry1 + 43.0;
+                    if y >= sy && y <= sy + 32.0 {
+                        return Some(HitRegion::VertTabsSearch);
+                    }
+                    let list_y = sy + 64.0;
+                    if rec_count > 0 && y >= list_y {
+                        let slot = ((y - list_y) / 34.0).floor() as usize;
+                        if slot < rec_count {
+                            return Some(HitRegion::ReopenClosedTab(slot));
                         }
                     }
                     return Some(HitRegion::OverlayBody);
