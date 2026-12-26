@@ -21,7 +21,8 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID,
     D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1,
     D2D1_LAYER_PARAMETERS1, D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
     D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
@@ -2842,9 +2843,9 @@ impl ScreenPainter {
         let dc = &gpu.dc;
         let theme = self.theme;
 
-        // Decode embedded 3D Raeen Notes squircle logo ONCE into GPU memory (zero disk I/O).
+        // Decode embedded 64x64 optical UI squircle logo ONCE into GPU memory (zero disk I/O).
         if self.app_logo.is_none() {
-            const LOGO_PNG: &[u8] = include_bytes!("../../assets/icons/slate_warm.png");
+            const LOGO_PNG: &[u8] = include_bytes!("../../assets/icons/slate_ui.png");
             if let Ok((px, w, h)) = decode_image_bytes_pbgra(LOGO_PNG) {
                 let props = D2D1_BITMAP_PROPERTIES1 {
                     pixelFormat: D2D1_PIXEL_FORMAT {
@@ -3266,9 +3267,9 @@ impl ScreenPainter {
         if let Some((ref logo_bmp, _, _)) = self.app_logo {
             dc.DrawBitmap(
                 logo_bmp,
-                Some(&D2D_RECT_F { left: 10.0, top: 8.0, right: 32.0, bottom: 30.0 }),
+                Some(&D2D_RECT_F { left: 9.0, top: 7.0, right: 33.0, bottom: 31.0 }),
                 1.0,
-                D2D1_INTERPOLATION_MODE_LINEAR,
+                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
                 None,
                 None,
             );

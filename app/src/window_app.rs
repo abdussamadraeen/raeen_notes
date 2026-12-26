@@ -61,7 +61,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_HAND, IDC_IBEAM, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDNO, IDYES,
     IMAGE_ICON, LR_SHARED, MB_ICONQUESTION,
     MB_YESNOCANCEL, MSG, NCCALCSIZE_PARAMS, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SM_CXICON,
-    SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYSIZEFRAME, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+    SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CXSMICON, SM_CYSIZEFRAME, SW_MAXIMIZE, SW_RESTORE,
+    SW_SHOW, SW_SHOWNORMAL,
     WINDOWPLACEMENT,
     WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_HOTKEY,
     WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS,
@@ -199,13 +200,14 @@ pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
         .map(|h| HICON(h.0))
         .unwrap_or_default()
     };
+    let sm_sz = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
     let icon_sm = unsafe {
         LoadImageW(
             Some(hinst.into()),
             PCWSTR(1usize as *const u16),
             IMAGE_ICON,
-            16,
-            16,
+            sm_sz,
+            sm_sz,
             LR_SHARED,
         )
         .ok()
