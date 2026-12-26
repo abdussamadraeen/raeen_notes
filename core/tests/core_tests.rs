@@ -537,12 +537,30 @@ fn shared_themes_commands_ink_rich_doc_and_vault_fs() {
         width: 2.6,
         alpha: 1.0,
         points: vec![(10.0, 20.0), (30.5, 45.0)],
+        kind: 1,
+        widths: vec![2.2, 3.0],
     }];
     let ink_json = slate_core::encode_ink_json(&strokes);
     let back = slate_core::decode_ink_json(&ink_json);
     assert_eq!(back.len(), 1);
     assert_eq!(back[0].color_rgb, 0x5B9DFF);
     assert_eq!(back[0].points.len(), 2);
+    assert_eq!(back[0].kind, 1);
+    assert_eq!(back[0].widths.len(), 2);
+    let (h, s, v) = slate_core::rgb_to_hsv(slate_core::sv_square_pick(210.0, 0.75, 0.25));
+    assert!((h - 210.0).abs() < 4.0 && (s - 0.75).abs() < 0.05 && (v - 0.75).abs() < 0.05);
+    let split_line = slate_core::InkStroke {
+        color_rgb: 0x18181B,
+        width: 3.0,
+        alpha: 1.0,
+        points: (0..20).map(|i| (i as f32 * 10.0, 50.0)).collect(),
+        kind: 0,
+        widths: Vec::new(),
+    };
+    let after_erase = slate_core::erase_stroke_split(&[split_line], 95.0, 48.0, 105.0, 52.0, 14.0).unwrap();
+    assert_eq!(after_erase.len(), 2);
+    let lasso_hits = slate_core::lasso_select_indices(&after_erase, &[(0.0, 0.0), (90.0, 0.0), (90.0, 100.0), (0.0, 100.0)]);
+    assert_eq!(lasso_hits, vec![0]);
 
     // Rich doc AST + wrap/unwrap + smart enter
     let md = "---\ntags: [demo]\n---\n# Title\n\nText ==hi== ~~old~~ **bold** [web](https://example.com)\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n![Hero|w=320,center](assets/h.png)\n";

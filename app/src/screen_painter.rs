@@ -10,8 +10,9 @@ use slate_core::{
 use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW,
-    D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1,
@@ -1387,6 +1388,245 @@ impl ScreenPainter {
                 rs,
             );
         }
+    }
+
+    /// Renders a stroke with authentic brush physics:
+    /// - Kind 1/3 (Fountain Calligraphy & Watercolor Brush): variable-width filled polygon ribbon
+    /// - Kind 2 (Graphite Pencil): textured core + deterministic charcoal tooth grains
+    /// - Kind 0/4 (Monoline Pen / Highlighter) or snapped shapes: Catmull-Rom smooth polyline
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(crate) unsafe fn draw_ink_stroke(
+        &self,
+        dc: &ID2D1DeviceContext,
+        brush: &ID2D1SolidColorBrush,
+        rs: Option<&ID2D1StrokeStyle>,
+        stroke: &slate_core::InkStroke,
+        origin_x: f32,
+        origin_y: f32,
+        scale_x: f32,
+        scale_y: f32,
+        selected: bool,
+    ) {
+        if stroke.points.is_empty() {
+            return;
+        }
+        if selected {
+            let halo_col = D2D1_COLOR_F { a: 0.36, ..self.theme.accent };
+            self.draw_ink_polyline(
+                dc,
+                brush,
+                rs,
+                &stroke.points,
+                origin_x,
+                origin_y,
+                scale_x,
+                scale_y,
+                halo_col,
+                (stroke.width * scale_x + 7.0).max(5.5),
+            );
+        }
+        if stroke.points.len() == 1 {
+            let (px, py) = stroke.points[0];
+            let r = (stroke.width * scale_x * 0.5).max(0.9);
+            brush.SetColor(&hex(stroke.color_rgb, stroke.alpha));
+            dc.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: pt(origin_x + px * scale_x, origin_y + py * scale_y),
+                    radiusX: r,
+                    radiusY: r,
+                },
+                brush,
+            );
+            return;
+        }
+
+        if stroke.kind == 2 {
+            let base_w = (stroke.width * scale_x * 0.72).max(0.9);
+            let core_a = (stroke.alpha * 0.48).clamp(0.08, 0.85);
+            self.draw_ink_polyline(
+                dc,
+                brush,
+                rs,
+                &stroke.points,
+                origin_x,
+                origin_y,
+                scale_x,
+                scale_y,
+                hex(stroke.color_rgb, core_a),
+                base_w,
+            );
+            let spts: Vec<(f32, f32)> = stroke
+                .points
+                .iter()
+                .map(|&(px, py)| (origin_x + px * scale_x, origin_y + py * scale_y))
+                .collect();
+            let sws: Vec<f32> = if stroke.widths.len() == stroke.points.len() {
+                stroke.widths.iter().map(|&w| (w * scale_x).max(0.9)).collect()
+            } else {
+                vec![(stroke.width * scale_x).max(1.0); stroke.points.len()]
+            };
+            let dots = slate_core::pencil_grain_dots(&spts, &sws, stroke.color_rgb as u64);
+            if !dots.is_empty() {
+                for (gx, gy, gr, ga) in dots {
+                    brush.SetColor(&hex(stroke.color_rgb, (stroke.alpha * ga).clamp(0.10, 0.92)));
+                    dc.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: pt(gx, gy),
+                            radiusX: gr,
+                            radiusY: gr,
+                        },
+                        brush,
+                    );
+                }
+            }
+            return;
+        }
+
+        if matches!(stroke.kind, 1 | 3)
+            && stroke.widths.len() == stroke.points.len()
+            && stroke.points.len() >= 2
+        {
+            if stroke.kind == 3 {
+                let bloom_a = (stroke.alpha * 0.24).clamp(0.06, 0.35);
+                self.draw_ink_polyline(
+                    dc,
+                    brush,
+                    rs,
+                    &stroke.points,
+                    origin_x,
+                    origin_y,
+                    scale_x,
+                    scale_y,
+                    hex(stroke.color_rgb, bloom_a),
+                    (stroke.width * scale_x * 1.45).max(2.0),
+                );
+            }
+            let spts: Vec<(f32, f32)> = stroke
+                .points
+                .iter()
+                .map(|&(px, py)| (origin_x + px * scale_x, origin_y + py * scale_y))
+                .collect();
+            let sws: Vec<f32> = stroke
+                .widths
+                .iter()
+                .map(|&w| (w * scale_x).max(0.8))
+                .collect();
+            let poly = slate_core::stroke_ribbon_polygon(&spts, &sws);
+            if poly.len() >= 3 {
+                if let Ok(geom) = self.d2d_factory.CreatePathGeometry() {
+                    if let Ok(sink) = geom.Open() {
+                        sink.BeginFigure(pt(poly[0].0, poly[0].1), D2D1_FIGURE_BEGIN_FILLED);
+                        let rest: Vec<_> = poly[1..].iter().map(|&(px, py)| pt(px, py)).collect();
+                        sink.AddLines(&rest);
+                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                        if sink.Close().is_ok() {
+                            brush.SetColor(&hex(stroke.color_rgb, stroke.alpha));
+                            dc.FillGeometry(&geom, brush, None);
+                            let r0 = sws[0] * 0.5;
+                            let rl = *sws.last().unwrap_or(&sws[0]) * 0.5;
+                            let tail = *spts.last().unwrap_or(&spts[0]);
+                            dc.FillEllipse(&D2D1_ELLIPSE { point: pt(spts[0].0, spts[0].1), radiusX: r0, radiusY: r0 }, brush);
+                            dc.FillEllipse(&D2D1_ELLIPSE { point: pt(tail.0, tail.1), radiusX: rl, radiusY: rl }, brush);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        self.draw_ink_polyline(
+            dc,
+            brush,
+            rs,
+            &stroke.points,
+            origin_x,
+            origin_y,
+            scale_x,
+            scale_y,
+            hex(stroke.color_rgb, stroke.alpha),
+            (stroke.width * scale_x).max(1.1),
+        );
+    }
+
+    /// Subtle 1px frosted inner specular top rim (inspired by Artefact CleanFloatingSurface).
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(crate) unsafe fn draw_top_glass_rim(
+        &self,
+        dc: &ID2D1DeviceContext,
+        brush: &ID2D1SolidColorBrush,
+        x: f32,
+        y: f32,
+        w: f32,
+        r: f32,
+    ) {
+        let inset = (r * 0.65).max(6.0);
+        if w <= inset * 2.0 + 4.0 {
+            return;
+        }
+        let a = if self.theme.kind.is_dark() { 0.11 } else { 0.42 };
+        brush.SetColor(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a });
+        dc.DrawLine(pt(x + inset, y + 1.0), pt(x + w - inset, y + 1.0), brush, 1.0, None);
+    }
+
+    /// Tapered brush-thickness wedge slider (Saber-style trapezoid fill + active color thumb).
+    #[allow(unsafe_op_in_unsafe_fn)]
+    pub(crate) unsafe fn draw_tapered_size_slider(
+        &self,
+        dc: &ID2D1DeviceContext,
+        brush: &ID2D1SolidColorBrush,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        ratio_01: f32,
+        active_rgb: u32,
+        track_col: D2D1_COLOR_F,
+        thumb_core_col: D2D1_COLOR_F,
+    ) {
+        let r = ratio_01.clamp(0.0, 1.0);
+        let cy = y + h * 0.5;
+        let half_min = 1.3f32;
+        let half_max = (h * 0.36).clamp(3.2, 6.2);
+        let thumb_x = x + 3.0 + r * (w - 6.0).max(1.0);
+
+        dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        if let Ok(bg_geom) = self.d2d_factory.CreatePathGeometry() {
+            if let Ok(sink) = bg_geom.Open() {
+                sink.BeginFigure(pt(x, cy - half_min), D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLines(&[
+                    pt(x + w, cy - half_max),
+                    pt(x + w, cy + half_max),
+                    pt(x, cy + half_min),
+                ]);
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                if sink.Close().is_ok() {
+                    brush.SetColor(&track_col);
+                    dc.FillGeometry(&bg_geom, brush, None);
+                }
+            }
+        }
+        let active_half = half_min + (half_max - half_min) * r;
+        if let Ok(fg_geom) = self.d2d_factory.CreatePathGeometry() {
+            if let Ok(sink) = fg_geom.Open() {
+                sink.BeginFigure(pt(x, cy - half_min), D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLines(&[
+                    pt(thumb_x, cy - active_half),
+                    pt(thumb_x, cy + active_half),
+                    pt(x, cy + half_min),
+                ]);
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                if sink.Close().is_ok() {
+                    brush.SetColor(&hex(active_rgb, 0.86));
+                    dc.FillGeometry(&fg_geom, brush, None);
+                }
+            }
+        }
+        let tr = (active_half + 1.4).clamp(4.0, 6.4);
+        brush.SetColor(&hex(active_rgb, 1.0));
+        dc.FillEllipse(&D2D1_ELLIPSE { point: pt(thumb_x, cy), radiusX: tr, radiusY: tr }, brush);
+        brush.SetColor(&thumb_core_col);
+        dc.DrawEllipse(&D2D1_ELLIPSE { point: pt(thumb_x, cy), radiusX: tr, radiusY: tr }, brush, 1.4, None);
+        dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
     }
 
     /// Rebuilds/returns unified exact visual layout for the active Rich Clean Markdown note.
@@ -2935,7 +3175,7 @@ impl ScreenPainter {
                 }
             }
 
-            self.draw_popover(dc, brush, rs, ui, &metrics);
+            self.draw_popover(dc, brush, rs, ui, tabs[active_idx].pdf.as_ref(), &metrics);
             self.draw_inline_popup(dc, brush, rs, width, height, ui);
 
             if let Some((tip, tx, ty)) = ui.hover_tooltip {
@@ -3403,42 +3643,10 @@ impl ScreenPainter {
                         dc.PushAxisAlignedClip(&D2D_RECT_F { left: sx + 4.0, top: y + 4.0, right: sx + sw - 4.0, bottom: y + *h - 4.0 }, D2D1_ANTIALIAS_MODE_ALIASED);
                         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                         for st in strokes {
-                            self.draw_ink_polyline(dc, brush, rs, &st.points, sx + 10.0, y + 8.0, scale, scale, hex(st.color_rgb, st.alpha), (st.width * scale).max(1.2));
+                            self.draw_ink_stroke(dc, brush, rs, st, sx + 10.0, y + 8.0, scale, scale, false);
                         }
                         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
-                        // Floating Selection Formatting Pill (Craft / Notion quick style bar)
-        if let Some((pill, btns)) = Self::selection_toolbar_buttons(tab, doc, pane, ui, self.line_height()) {
-            self.fill_rounded(dc, brush, pill[0] + 1.0, pill[1] + 4.0, pill[2], pill[3], 9.0, theme.shadow);
-            self.fill_rounded(dc, brush, pill[0], pill[1], pill[2], pill[3], 9.0, theme.overlay_bg);
-            self.stroke_rounded(dc, brush, pill[0], pill[1], pill[2], pill[3], 9.0, theme.overlay_border, 1.0);
-            for (br, bid) in btns {
-                let hov = ui.hover_sel_btn == Some(bid);
-                if hov {
-                    self.fill_rounded(dc, brush, br[0], br[1], br[2], br[3], 6.0, theme.tab_hover_bg);
-                }
-                let col = if hov { theme.accent } else { theme.text_secondary };
-                match bid {
-                    0 => draw_icon(dc, brush, rs, IconKind::Bold, br[0] + br[2] * 0.5, br[1] + br[3] * 0.5, 12.5, col, 1.45),
-                    1 => draw_icon(dc, brush, rs, IconKind::Italic, br[0] + br[2] * 0.5, br[1] + br[3] * 0.5, 12.5, col, 1.45),
-                    2 => {
-                        self.fill_rounded(dc, brush, br[0] + 4.0, br[1] + 4.0, br[2] - 8.0, br[3] - 8.0, 4.0, theme.md_highlight_bg);
-                        if let Some(ref bfmt) = self.ui_bold_fmt {
-                            self.draw_ui_text(dc, brush, bfmt, "H", br[0], br[1], br[0] + br[2], br[1] + br[3], if hov { theme.accent } else { theme.text }, DWRITE_TEXT_ALIGNMENT_CENTER);
-                        }
-                    }
-                    3 => {
-                        if let Some(ref sfmt) = self.ui_small_fmt {
-                            self.draw_ui_text(dc, brush, sfmt, "S", br[0], br[1], br[0] + br[2], br[1] + br[3], col, DWRITE_TEXT_ALIGNMENT_CENTER);
-                        }
-                        self.fill_rect(dc, brush, br[0] + 7.0, br[1] + br[3] * 0.5, br[2] - 14.0, 1.2, col);
-                    }
-                    4 => draw_icon(dc, brush, rs, IconKind::Code, br[0] + br[2] * 0.5, br[1] + br[3] * 0.5, 13.0, col, 1.4),
-                    _ => draw_icon(dc, brush, rs, IconKind::Link, br[0] + br[2] * 0.5, br[1] + br[3] * 0.5, 12.5, col, 1.4),
-                }
-            }
-        }
-
-        dc.PopAxisAlignedClip();
+                        dc.PopAxisAlignedClip();
                     }
                 }
                 BlockKind::Audio { path, label } => {
@@ -3690,6 +3898,7 @@ impl ScreenPainter {
             self.fill_rounded(dc, brush, pill[0] + 1.0, pill[1] + 4.0, pill[2], pill[3], 8.0, theme.shadow);
             self.fill_rounded(dc, brush, pill[0], pill[1], pill[2], pill[3], 8.0, theme.overlay_bg);
             self.stroke_rounded(dc, brush, pill[0], pill[1], pill[2], pill[3], 8.0, theme.overlay_border, 1.0);
+            self.draw_top_glass_rim(dc, brush, pill[0], pill[1], pill[2], 8.0);
             for (br, act, label) in btns {
                 let col = if matches!(act, ImageAction::Delete) { theme.danger } else { theme.text_secondary };
                 if !label.is_empty() {
@@ -3726,6 +3935,7 @@ impl ScreenPainter {
             self.fill_rounded(dc, brush, pill[0] + 1.0, pill[1] + 4.0, pill[2], pill[3], 9.0, theme.shadow);
             self.fill_rounded(dc, brush, pill[0], pill[1], pill[2], pill[3], 9.0, theme.overlay_bg);
             self.stroke_rounded(dc, brush, pill[0], pill[1], pill[2], pill[3], 9.0, theme.overlay_border, 1.0);
+            self.draw_top_glass_rim(dc, brush, pill[0], pill[1], pill[2], 9.0);
             for (br, bid) in btns {
                 let hov = ui.hover_sel_btn == Some(bid);
                 if hov {
@@ -4251,6 +4461,7 @@ impl ScreenPainter {
         self.fill_rounded(dc, brush, x + 1.0, y + 4.0, w, h, 8.0, theme.shadow);
         self.fill_rounded(dc, brush, x, y, w, h, 8.0, theme.overlay_bg);
         self.stroke_rounded(dc, brush, x, y, w, h, 8.0, theme.overlay_border, 1.0);
+        self.draw_top_glass_rim(dc, brush, x, y, w, 8.0);
         let Some(ref fmt) = self.ui_fmt else { return };
         let Some(ref sfmt) = self.ui_small_fmt else { return };
 
@@ -4330,6 +4541,7 @@ impl ScreenPainter {
         self.fill_rounded(dc, brush, x + 1.0, y + 4.0, w, h, 8.0, theme.shadow);
         self.fill_rounded(dc, brush, x, y, w, h, 8.0, theme.overlay_bg);
         self.stroke_rounded(dc, brush, x, y, w, h, 8.0, theme.overlay_border, 1.0);
+        self.draw_top_glass_rim(dc, brush, x, y, w, 8.0);
         self.fill_rounded(dc, brush, x + 8.0, y + 8.0, w - 16.0, 28.0, 5.0, theme.input_bg);
         self.stroke_rounded(dc, brush, x + 8.0, y + 8.0, w - 16.0, 28.0, 5.0, theme.accent, 1.0);
         if let Some(ref fmt) = self.ui_fmt {
@@ -4448,6 +4660,7 @@ impl ScreenPainter {
         self.fill_rounded(dc, brush, x + 2.0, y + 8.0, w, h, 10.0, theme.shadow);
         self.fill_rounded(dc, brush, x, y, w, h, 10.0, theme.overlay_bg);
         self.stroke_rounded(dc, brush, x, y, w, h, 10.0, theme.overlay_border, 1.0);
+        self.draw_top_glass_rim(dc, brush, x, y, w, 10.0);
         self.fill_rounded(dc, brush, x + 10.0, y + 10.0, w - 20.0, 30.0, 6.0, theme.input_bg);
         self.stroke_rounded(dc, brush, x + 10.0, y + 10.0, w - 20.0, 30.0, 6.0, theme.accent, 1.0);
 
@@ -4521,6 +4734,7 @@ impl ScreenPainter {
         self.fill_rounded(dc, brush, x + 2.0, y + 8.0, w, h, 10.0, theme.shadow);
         self.fill_rounded(dc, brush, x, y, w, h, 10.0, theme.overlay_bg);
         self.stroke_rounded(dc, brush, x, y, w, h, 10.0, theme.overlay_border, 1.0);
+        self.draw_top_glass_rim(dc, brush, x, y, w, 10.0);
         if let (Some(bfmt), Some(sfmt)) = (&self.ui_bold_fmt, &self.ui_small_fmt) {
             self.draw_ui_text(dc, brush, bfmt, "Keyboard Shortcuts", x + 18.0, y + 10.0, x + w - 18.0, y + 34.0, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
             let col_w = (w - 36.0) * 0.5;
@@ -4560,6 +4774,8 @@ impl ScreenPainter {
         let y = height - 42.0;
         self.fill_rounded(dc, brush, x, y, w, h, 14.0, D2D1_COLOR_F { a: theme.overlay_bg.a * a, ..theme.overlay_bg });
         self.stroke_rounded(dc, brush, x, y, w, h, 14.0, D2D1_COLOR_F { a, ..theme.overlay_border }, 1.0);
+        brush.SetColor(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: a * 0.25 });
+        dc.DrawLine(pt(x + 12.0, y + 1.0), pt(x + w - 12.0, y + 1.0), brush, 1.0, None);
         if let Some(ref fmt) = self.ui_small_fmt {
             self.draw_ui_text(dc, brush, fmt, msg, x, y, x + w, y + h, D2D1_COLOR_F { a, ..theme.text }, DWRITE_TEXT_ALIGNMENT_CENTER);
         }

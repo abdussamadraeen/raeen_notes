@@ -1,9 +1,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 pub use slate_core::{
-    decode_ink_json, encode_ink_json, spectrum_bar_pick, InkStroke, InkTool, PaperStyle,
-    INK_PALETTE_RGB as INK_PALETTE,
+    compute_velocity_widths, decode_ink_json, encode_ink_json, erase_stroke_split, hsv_to_rgb,
+    lasso_select_indices, optimize_stroke_with_widths, rgb_to_hsv, spectrum_bar_pick,
+    streamline_point, InkStroke, InkTool, PaperStyle, INK_PALETTE_RGB as INK_PALETTE,
 };
 
 use crate::vault_store::local_now_parts;
@@ -11,71 +13,180 @@ use crate::vault_store::local_now_parts;
 #[derive(Clone, Debug)]
 pub struct InkCanvasState {
     pub strokes: Vec<InkStroke>,
-    pub redo_stack: Vec<InkStroke>,
+    pub undo_stack: Vec<Vec<InkStroke>>,
+    pub redo_stack: Vec<Vec<InkStroke>>,
     pub active_stroke: Option<InkStroke>,
+    pub active_raw_pts: Vec<(f32, f32)>,
+    pub active_times_ms: Vec<f64>,
+    pub stroke_started_at: Instant,
     pub tool: InkTool,
     pub color_rgb: u32,
-    /// 0 = XS, 1 = S, 2 = M, 3 = L, 4 = XL.
-    pub stroke_size: u8,
-    /// Xournal++ / Samsung Notes–style automatic line/circle/rect snapping on pen release.
+    pub hsv_h: f32,
+    pub hsv_s: f32,
+    pub hsv_v: f32,
+    pub recent_colors: Vec<u32>,
+    /// Continuous nib base thickness in logical DIPs (`1.0..=28.0`).
+    pub size_px: f32,
+    /// Continuous stroke opacity multiplier (`0.15..=1.0`).
+    pub alpha_mul: f32,
+    /// Xournal++ / Samsung Notes–style automatic line/circle/rect/triangle snapping.
     pub auto_shape: bool,
     pub paper: PaperStyle,
     pub drawing: bool,
+    pub last_erase_pt: Option<(f32, f32)>,
+    pub erased_in_drag: bool,
+    pub selected_strokes: Vec<usize>,
+    pub lasso_poly: Vec<(f32, f32)>,
+    pub lasso_drag: Option<(f32, f32)>,
+    pub show_color_studio: bool,
 }
 
 impl Default for InkCanvasState {
     fn default() -> Self {
+        let rgb = 0x2563EB;
+        let (h, s, v) = rgb_to_hsv(rgb);
         Self {
             strokes: Vec::new(),
+            undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             active_stroke: None,
+            active_raw_pts: Vec::new(),
+            active_times_ms: Vec::new(),
+            stroke_started_at: Instant::now(),
             tool: InkTool::Pen,
-            color_rgb: 0x2563EB,
-            stroke_size: 1,
+            color_rgb: rgb,
+            hsv_h: h,
+            hsv_s: s,
+            hsv_v: v,
+            recent_colors: vec![0x2563EB, 0xDC2626, 0x16A34A, 0xF59E0B, 0x7C3AED, 0x18181B],
+            size_px: 3.2,
+            alpha_mul: 1.0,
             auto_shape: true,
             paper: PaperStyle::DotGrid,
             drawing: false,
+            last_erase_pt: None,
+            erased_in_drag: false,
+            selected_strokes: Vec::new(),
+            lasso_poly: Vec::new(),
+            lasso_drag: None,
+            show_color_studio: false,
         }
     }
 }
 
 impl InkCanvasState {
+    fn snapshot_undo(&mut self) {
+        self.redo_stack.clear();
+        if self.undo_stack.len() >= 48 {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(self.strokes.clone());
+    }
+
+    pub fn set_color_rgb(&mut self, rgb: u32) {
+        self.color_rgb = rgb & 0x00FF_FFFF;
+        let (h, s, v) = rgb_to_hsv(self.color_rgb);
+        if s > 0.02 && v > 0.02 {
+            self.hsv_h = h;
+        }
+        self.hsv_s = s;
+        self.hsv_v = v;
+        self.record_recent_color(self.color_rgb);
+        if !self.selected_strokes.is_empty() {
+            self.recolor_selected(self.color_rgb);
+        }
+    }
+
+    pub fn set_hsv(&mut self, h: f32, s: f32, v: f32) {
+        self.hsv_h = h.rem_euclid(360.0);
+        self.hsv_s = s.clamp(0.0, 1.0);
+        self.hsv_v = v.clamp(0.0, 1.0);
+        self.color_rgb = hsv_to_rgb(self.hsv_h, self.hsv_s, self.hsv_v);
+        if !self.selected_strokes.is_empty() {
+            self.recolor_selected(self.color_rgb);
+        }
+    }
+
+    pub fn record_recent_color(&mut self, rgb: u32) {
+        self.recent_colors.retain(|&c| c != rgb);
+        self.recent_colors.insert(0, rgb);
+        self.recent_colors.truncate(6);
+    }
+
+    pub fn effective_width_and_alpha(&self) -> (f32, f32) {
+        let s = self.size_px.clamp(1.0, 28.0);
+        let a = self.alpha_mul.clamp(0.15, 1.0);
+        match self.tool {
+            InkTool::Pen => (s, a),
+            InkTool::Fountain => ((s * 1.45).clamp(1.8, 34.0), (0.96 * a).clamp(0.12, 1.0)),
+            InkTool::Pencil => ((s * 0.92).clamp(1.1, 22.0), (0.68 * a).clamp(0.12, 0.92)),
+            InkTool::Brush => ((s * 2.25).clamp(3.0, 44.0), (0.78 * a).clamp(0.12, 0.95)),
+            InkTool::Highlighter => ((s * 3.8).clamp(8.0, 48.0), (0.30 * a).clamp(0.10, 0.65)),
+            InkTool::Eraser | InkTool::Lasso => (s, a),
+        }
+    }
+
+    pub fn selection_bounds(&self) -> Option<[f32; 4]> {
+        if self.selected_strokes.is_empty() {
+            return None;
+        }
+        let (mut minx, mut miny, mut maxx, mut maxy) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        let mut any = false;
+        for &idx in &self.selected_strokes {
+            if let Some(st) = self.strokes.get(idx) {
+                let pad = st.width * 0.5 + 4.0;
+                for &(px, py) in &st.points {
+                    minx = minx.min(px - pad);
+                    miny = miny.min(py - pad);
+                    maxx = maxx.max(px + pad);
+                    maxy = maxy.max(py + pad);
+                    any = true;
+                }
+            }
+        }
+        any.then_some([minx, miny, (maxx - minx).max(12.0), (maxy - miny).max(12.0)])
+    }
+
     pub fn begin_stroke(&mut self, nx: f32, ny: f32) {
+        self.drawing = true;
         if self.tool == InkTool::Eraser {
-            self.erase_near(nx, ny);
-            self.drawing = true;
+            self.last_erase_pt = Some((nx, ny));
+            self.erased_in_drag = false;
+            self.erase_segment(nx, ny, nx, ny);
             return;
         }
-        let (width, alpha) = match self.tool {
-            InkTool::Pen => (
-                match self.stroke_size { 0 => 1.2, 1 => 2.2, 2 => 3.4, 3 => 5.0, _ => 7.2 },
-                1.0,
-            ),
-            InkTool::Fountain => (
-                match self.stroke_size { 0 => 2.0, 1 => 3.6, 2 => 5.4, 3 => 7.6, _ => 10.2 },
-                0.96,
-            ),
-            InkTool::Pencil => (
-                match self.stroke_size { 0 => 1.1, 1 => 1.8, 2 => 2.8, 3 => 4.2, _ => 6.0 },
-                0.56,
-            ),
-            InkTool::Brush => (
-                match self.stroke_size { 0 => 4.5, 1 => 8.0, 2 => 13.0, 3 => 20.0, _ => 28.0 },
-                0.68,
-            ),
-            InkTool::Highlighter => (
-                match self.stroke_size { 0 => 8.0, 1 => 12.0, 2 => 16.0, 3 => 22.0, _ => 30.0 },
-                0.28,
-            ),
-            InkTool::Eraser => (2.0, 1.0),
-        };
+        if self.tool == InkTool::Lasso {
+            if let Some([bx, by, bw, bh]) = self.selection_bounds() {
+                if nx >= bx && nx <= bx + bw && ny >= by && ny <= by + bh {
+                    self.snapshot_undo();
+                    self.lasso_drag = Some((nx, ny));
+                    return;
+                }
+            }
+            self.selected_strokes.clear();
+            self.lasso_drag = None;
+            self.lasso_poly.clear();
+            self.lasso_poly.push((nx, ny));
+            return;
+        }
+
+        self.selected_strokes.clear();
+        self.record_recent_color(self.color_rgb);
+        let (width, alpha) = self.effective_width_and_alpha();
+        self.stroke_started_at = Instant::now();
+        self.active_raw_pts.clear();
+        self.active_raw_pts.push((nx, ny));
+        self.active_times_ms.clear();
+        self.active_times_ms.push(0.0);
+        let widths = compute_velocity_widths(&[(nx, ny)], &[0.0], width, self.tool);
         self.active_stroke = Some(InkStroke {
             color_rgb: self.color_rgb,
             width,
             alpha,
             points: vec![(nx, ny)],
+            kind: self.tool.as_u8(),
+            widths,
         });
-        self.drawing = true;
     }
 
     pub fn push_point(&mut self, nx: f32, ny: f32) {
@@ -83,59 +194,158 @@ impl InkCanvasState {
             return;
         }
         if self.tool == InkTool::Eraser {
-            self.erase_near(nx, ny);
+            let (ax, ay) = self.last_erase_pt.unwrap_or((nx, ny));
+            self.erase_segment(ax, ay, nx, ny);
+            self.last_erase_pt = Some((nx, ny));
             return;
         }
-        if let Some(ref mut s) = self.active_stroke {
-            if let Some(&(lx, ly)) = s.points.last() {
-                let d2 = (nx - lx) * (nx - lx) + (ny - ly) * (ny - ly);
-                if d2 < 2.2 * 2.2 {
-                    return;
+        if self.tool == InkTool::Lasso {
+            if let Some((lx, ly)) = self.lasso_drag {
+                let dx = nx - lx;
+                let dy = ny - ly;
+                for &idx in &self.selected_strokes {
+                    if let Some(st) = self.strokes.get_mut(idx) {
+                        for p in &mut st.points {
+                            p.0 += dx;
+                            p.1 += dy;
+                        }
+                    }
+                }
+                self.lasso_drag = Some((nx, ny));
+            } else if let Some(&(lx, ly)) = self.lasso_poly.last() {
+                if (nx - lx).hypot(ny - ly) >= 3.0 {
+                    self.lasso_poly.push((nx, ny));
                 }
             }
-            s.points.push((nx, ny));
+            return;
+        }
+
+        let stabilize = match self.tool {
+            InkTool::Highlighter => 0.62,
+            InkTool::Fountain => 0.42,
+            InkTool::Brush => 0.40,
+            InkTool::Pen => 0.28,
+            _ => 0.16,
+        };
+        let elapsed = self.stroke_started_at.elapsed().as_secs_f64() * 1000.0;
+        let tool = self.tool;
+        if let Some(ref mut s) = self.active_stroke {
+            let prev = s.points.last().copied().unwrap_or((nx, ny));
+            let sp = streamline_point(prev, (nx, ny), stabilize);
+            let d2 = (sp.0 - prev.0) * (sp.0 - prev.0) + (sp.1 - prev.1) * (sp.1 - prev.1);
+            if d2 < 2.0 * 2.0 {
+                return;
+            }
+            s.points.push(sp);
+            self.active_raw_pts.push((nx, ny));
+            self.active_times_ms.push(elapsed);
+            s.widths = compute_velocity_widths(&s.points, &self.active_times_ms, s.width, tool);
         }
     }
 
     pub fn end_stroke(&mut self) {
         self.drawing = false;
+        self.last_erase_pt = None;
+        self.erased_in_drag = false;
+        if self.tool == InkTool::Lasso {
+            if self.lasso_drag.take().is_none() && self.lasso_poly.len() >= 3 {
+                self.selected_strokes = lasso_select_indices(&self.strokes, &self.lasso_poly);
+            }
+            self.lasso_poly.clear();
+            return;
+        }
+
         if let Some(mut s) = self.active_stroke.take() {
             if !s.points.is_empty() {
+                if s.points.len() >= 8 {
+                    let (opt_pts, opt_w) = optimize_stroke_with_widths(&s.points, &s.widths, 2.4, 0.65);
+                    s.points = opt_pts;
+                    s.widths = opt_w;
+                }
                 if matches!(self.tool, InkTool::Pen | InkTool::Fountain)
                     && self.auto_shape
                     && s.points.len() >= 5
                 {
                     if let Some(snapped) = slate_core::recognize_and_snap_shape(&s.points) {
                         s.points = snapped;
+                        s.widths.clear();
+                        s.kind = 0;
                     }
                 }
-                self.redo_stack.clear();
+                self.snapshot_undo();
                 self.strokes.push(s);
+            }
+        }
+        self.active_raw_pts.clear();
+        self.active_times_ms.clear();
+    }
+
+    fn erase_segment(&mut self, ax: f32, ay: f32, bx: f32, by: f32) {
+        let radius = (self.size_px * 1.8).clamp(8.0, 28.0);
+        if let Some(next) = erase_stroke_split(&self.strokes, ax, ay, bx, by, radius) {
+            if !self.erased_in_drag {
+                self.snapshot_undo();
+                self.erased_in_drag = true;
+            }
+            self.strokes = next;
+        }
+    }
+
+    pub fn recolor_selected(&mut self, rgb: u32) {
+        if self.selected_strokes.is_empty() {
+            return;
+        }
+        self.snapshot_undo();
+        for &idx in &self.selected_strokes {
+            if let Some(st) = self.strokes.get_mut(idx) {
+                st.color_rgb = rgb;
             }
         }
     }
 
-    fn erase_near(&mut self, nx: f32, ny: f32) {
-        // Segment-level distance test (modeled after Xournal++ EraseHandler.cpp)
-        self.strokes
-            .retain(|s| !slate_core::stroke_hits_point(&s.points, nx, ny, 16.0));
+    pub fn delete_selected(&mut self) {
+        if self.selected_strokes.is_empty() {
+            return;
+        }
+        self.snapshot_undo();
+        let mut keep = vec![true; self.strokes.len()];
+        for &idx in &self.selected_strokes {
+            if let Some(slot) = keep.get_mut(idx) {
+                *slot = false;
+            }
+        }
+        let mut idx = 0usize;
+        self.strokes.retain(|_| {
+            let k = keep[idx];
+            idx += 1;
+            k
+        });
+        self.selected_strokes.clear();
     }
 
     pub fn undo(&mut self) {
-        if let Some(s) = self.strokes.pop() {
-            self.redo_stack.push(s);
+        self.selected_strokes.clear();
+        if let Some(prev) = self.undo_stack.pop() {
+            self.redo_stack.push(self.strokes.clone());
+            self.strokes = prev;
         }
     }
 
     pub fn redo(&mut self) {
-        if let Some(s) = self.redo_stack.pop() {
-            self.strokes.push(s);
+        self.selected_strokes.clear();
+        if let Some(next) = self.redo_stack.pop() {
+            self.undo_stack.push(self.strokes.clone());
+            self.strokes = next;
         }
     }
 
     pub fn clear(&mut self) {
-        self.strokes.clear();
-        self.redo_stack.clear();
+        if !self.strokes.is_empty() {
+            self.snapshot_undo();
+            self.strokes.clear();
+        }
+        self.selected_strokes.clear();
+        self.lasso_poly.clear();
         self.active_stroke = None;
     }
 

@@ -65,7 +65,7 @@ pub struct PdfToolbarBtn {
     pub region: HitRegion,
     pub label: &'static str,
     pub icon: Option<IconKind>,
-    pub dot_radius: Option<f32>,
+    pub size_ratio: Option<f32>,
     pub custom_spectrum: bool,
     pub swatch_rgb: Option<u32>,
     pub active: bool,
@@ -95,7 +95,7 @@ pub fn pdf_toolbar_buttons(pdf: &PdfTabState, pane: &PaneRect) -> Vec<PdfToolbar
             region: HitRegion::PdfTool(id),
             label: "",
             icon: Some(ico),
-            dot_radius: None,
+            size_ratio: None,
             custom_spectrum: false,
             swatch_rgb: None,
             active: pdf.tool == t,
@@ -105,27 +105,24 @@ pub fn pdf_toolbar_buttons(pdf: &PdfTabState, pane: &PaneRect) -> Vec<PdfToolbar
     }
 
     x += 6.0;
-    // Proportional visual brush thickness dots (replaces cryptic S / M / L letters)
-    for (sid, rad) in [(0u8, 2.3f32), (1, 4.1), (2, 6.0)] {
-        btns.push(PdfToolbarBtn {
-            x,
-            y: by,
-            w: 24.0,
-            h: bh,
-            region: HitRegion::PdfSize(sid),
-            label: "",
-            icon: None,
-            dot_radius: Some(rad),
-            custom_spectrum: false,
-            swatch_rgb: None,
-            active: pdf.stroke_size == sid,
-            accent: false,
-        });
-        x += 26.0;
-    }
+    // Continuous Saber-style tapered brush-thickness wedge slider
+    btns.push(PdfToolbarBtn {
+        x,
+        y: by,
+        w: 84.0,
+        h: bh,
+        region: HitRegion::PdfSizeSlider,
+        label: "",
+        icon: None,
+        size_ratio: Some(((pdf.size_pt - 1.0) / 17.0).clamp(0.0, 1.0)),
+        custom_spectrum: false,
+        swatch_rgb: None,
+        active: false,
+        accent: false,
+    });
+    x += 88.0;
 
-    x += 6.0;
-    let max_swatches = if pane.w < 840.0 { 6 } else { PDF_INK_PALETTE.len() };
+    let max_swatches = if pane.w < 860.0 { 5 } else { PDF_INK_PALETTE.len().min(7) };
     for (ci, &rgb) in PDF_INK_PALETTE.iter().take(max_swatches).enumerate() {
         btns.push(PdfToolbarBtn {
             x,
@@ -135,7 +132,7 @@ pub fn pdf_toolbar_buttons(pdf: &PdfTabState, pane: &PaneRect) -> Vec<PdfToolbar
             region: HitRegion::PdfColor(ci),
             label: "",
             icon: None,
-            dot_radius: None,
+            size_ratio: None,
             custom_spectrum: false,
             swatch_rgb: Some(rgb),
             active: pdf.color_rgb == rgb,
@@ -153,7 +150,7 @@ pub fn pdf_toolbar_buttons(pdf: &PdfTabState, pane: &PaneRect) -> Vec<PdfToolbar
         region: HitRegion::PdfCustomColor,
         label: "",
         icon: None,
-        dot_radius: None,
+        size_ratio: None,
         custom_spectrum: true,
         swatch_rgb: Some(pdf.color_rgb),
         active: !PDF_INK_PALETTE.contains(&pdf.color_rgb),
@@ -169,7 +166,7 @@ pub fn pdf_toolbar_buttons(pdf: &PdfTabState, pane: &PaneRect) -> Vec<PdfToolbar
         region: HitRegion::PdfShapeToggle,
         label: "Snap",
         icon: None,
-        dot_radius: None,
+        size_ratio: None,
         custom_spectrum: false,
         swatch_rgb: None,
         active: pdf.auto_shape,
@@ -190,7 +187,7 @@ pub fn pdf_toolbar_buttons(pdf: &PdfTabState, pane: &PaneRect) -> Vec<PdfToolbar
             region: reg,
             label: "",
             icon: Some(ico),
-            dot_radius: None,
+            size_ratio: None,
             custom_spectrum: false,
             swatch_rgb: None,
             active: false,
@@ -218,7 +215,7 @@ pub fn pdf_toolbar_buttons(pdf: &PdfTabState, pane: &PaneRect) -> Vec<PdfToolbar
                 region: reg,
                 label,
                 icon: ico,
-                dot_radius: None,
+                size_ratio: None,
                 custom_spectrum: false,
                 swatch_rgb: None,
                 active: false,
@@ -239,7 +236,7 @@ pub fn pdf_toolbar_buttons(pdf: &PdfTabState, pane: &PaneRect) -> Vec<PdfToolbar
             region: HitRegion::PdfPrevPage,
             label: "",
             icon: Some(IconKind::ChevronLeft),
-            dot_radius: None,
+            size_ratio: None,
             custom_spectrum: false,
             swatch_rgb: None,
             active: false,
@@ -506,12 +503,19 @@ impl ScreenPainter {
                 if b.active && !b.accent {
                     self.stroke_rounded(dc, brush, b.x, b.y, b.w, b.h, 7.0, theme.accent, 1.2);
                 }
-                if let Some(rad) = b.dot_radius {
-                    dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                    let dot_col = if b.active { hex(pdf.color_rgb, 1.0) } else { fg };
-                    brush.SetColor(&dot_col);
-                    dc.FillEllipse(&D2D1_ELLIPSE { point: pt(b.x + b.w * 0.5, b.y + b.h * 0.5), radiusX: rad, radiusY: rad }, brush);
-                    dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                if let Some(ratio) = b.size_ratio {
+                    self.draw_tapered_size_slider(
+                        dc,
+                        brush,
+                        b.x + 8.0,
+                        b.y + 4.0,
+                        b.w - 16.0,
+                        b.h - 8.0,
+                        ratio,
+                        pdf.color_rgb,
+                        theme.border,
+                        hex(0xFFFFFF, 1.0),
+                    );
                 } else if let Some(ico) = b.icon {
                     if b.label.is_empty() {
                         draw_icon(dc, brush, rs, ico, b.x + b.w * 0.5, b.y + b.h * 0.5, 13.5, fg, 1.4);
@@ -546,4 +550,11 @@ impl ScreenPainter {
             }
         }
     }
+}
+
+pub fn pdf_size_slider_rect(pdf: &PdfTabState, pane: &PaneRect) -> Option<[f32; 4]> {
+    pdf_toolbar_buttons(pdf, pane)
+        .into_iter()
+        .find(|b| b.region == HitRegion::PdfSizeSlider)
+        .map(|b| [b.x + 8.0, b.y + 4.0, (b.w - 16.0).max(1.0), b.h - 8.0])
 }

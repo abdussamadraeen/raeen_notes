@@ -23,7 +23,9 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, InvalidateRect, ScreenToClient, HBRUSH, PAINTSTRUCT,
+    BeginPaint, EndPaint, EnumDisplaySettingsW, GetMonitorInfoW, InvalidateRect,
+    MonitorFromWindow, ScreenToClient, DEVMODEW, ENUM_CURRENT_SETTINGS, HBRUSH, MONITORINFOEXW,
+    MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
@@ -103,6 +105,33 @@ const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const CFS_POINT: u32 = 0x0002;
 const CF_UNICODETEXT_U32: u32 = 13;
 
+/// Query active monitor refresh cadence so animations step natively (capycanvas tactic).
+fn monitor_timer_ms(hwnd: HWND) -> u32 {
+    unsafe {
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if !mon.0.is_null() {
+            let mut mi = MONITORINFOEXW::default();
+            mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(mon, &mut mi.monitorInfo).as_bool() {
+                let mut dm = DEVMODEW::default();
+                dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+                if EnumDisplaySettingsW(
+                    PCWSTR(mi.szDevice.as_ptr()),
+                    ENUM_CURRENT_SETTINGS,
+                    &mut dm,
+                )
+                .as_bool()
+                    && dm.dmDisplayFrequency > 20
+                    && dm.dmDisplayFrequency <= 360
+                {
+                    return (1000 / dm.dmDisplayFrequency).clamp(4, 16);
+                }
+            }
+        }
+    }
+    12
+}
+
 struct IndexDoneMsg {
     doc_id: String,
     chunks: Vec<slate_core::TextChunk>,
@@ -120,8 +149,8 @@ struct WindowState {
     dragging_sel: bool,
     dragging_splitter: bool,
     dragging_scroll_offset: f32,
-    dragging_ink_spectrum: bool,
-    dragging_pdf_spectrum: bool,
+    ink_drag_mode: u8,
+    pdf_drag_mode: u8,
     dragging_pdf_pan: Option<(f32, f64)>,
     tracking_mouse: bool,
     last_click_time: Instant,
@@ -129,6 +158,7 @@ struct WindowState {
     last_click_pos: (f32, f32),
     toast_started: Option<Instant>,
     anim_running: bool,
+    anim_period_ms: u32,
     anim_last_at: Option<Instant>,
     wal_timer_armed: bool,
     last_hover_pos: (f32, f32),
@@ -305,8 +335,8 @@ pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
         dragging_sel: false,
         dragging_splitter: false,
         dragging_scroll_offset: 0.0,
-        dragging_ink_spectrum: false,
-        dragging_pdf_spectrum: false,
+        ink_drag_mode: 0,
+        pdf_drag_mode: 0,
         dragging_pdf_pan: None,
         tracking_mouse: false,
         last_click_time: Instant::now(),
@@ -314,6 +344,7 @@ pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
         last_click_pos: (0.0, 0.0),
         toast_started: None,
         anim_running: false,
+        anim_period_ms: monitor_timer_ms(hwnd),
         anim_last_at: None,
         wal_timer_armed: false,
         last_hover_pos: (-1000.0, -1000.0),
@@ -515,6 +546,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_DPICHANGED => {
             let new_dpi = (wparam.0 & 0xFFFF) as f32;
             st.painter.set_dpi(new_dpi);
+            st.anim_period_ms = monitor_timer_ms(hwnd);
             let scale = new_dpi / 96.0;
             st.ui.width = st.width_px as f32 / scale;
             st.ui.height = st.height_px as f32 / scale;
@@ -714,9 +746,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 unsafe { let _ = ReleaseCapture(); }
                 st.request_redraw();
             }
-            if st.dragging_ink_spectrum || st.dragging_pdf_spectrum || st.dragging_pdf_pan.is_some() {
-                st.dragging_ink_spectrum = false;
-                st.dragging_pdf_spectrum = false;
+            if st.ink_drag_mode != 0 || st.pdf_drag_mode != 0 || st.dragging_pdf_pan.is_some() {
+                if matches!(st.ink_drag_mode, 3..=5) {
+                    let c = st.ui.vault.ink.color_rgb;
+                    st.ui.vault.ink.record_recent_color(c);
+                }
+                if matches!(st.pdf_drag_mode, 2 | 3) {
+                    if let Some(ref mut pdf) = st.active_tab_mut().pdf {
+                        let c = pdf.color_rgb;
+                        pdf.set_color_rgb(c);
+                    }
+                }
+                st.ink_drag_mode = 0;
+                st.pdf_drag_mode = 0;
                 st.dragging_pdf_pan = None;
                 unsafe { let _ = ReleaseCapture(); }
                 st.request_redraw();
@@ -985,7 +1027,7 @@ impl WindowState {
             self.anim_running = true;
             set_winmm_timer_period(true);
             self.anim_last_at = Some(Instant::now());
-            unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, 8, None); }
+            unsafe { SetTimer(Some(self.hwnd), TIMER_ANIM, self.anim_period_ms, None); }
         }
     }
 
@@ -1156,12 +1198,14 @@ impl WindowState {
             self.request_redraw();
             return;
         }
-        if self.dragging_ink_spectrum && self.ui.overlay == OverlayKind::SketchModal {
-            self.pick_sketch_spectrum(x, y);
+        if self.ink_drag_mode != 0 && self.ui.overlay == OverlayKind::SketchModal {
+            self.update_sketch_drag(x, y);
             return;
         }
-        if self.dragging_pdf_spectrum && self.ui.popover == PopoverKind::PdfColorPicker {
-            self.pick_pdf_spectrum(x, y);
+        if self.pdf_drag_mode != 0
+            && (self.pdf_drag_mode == 1 || self.ui.popover == PopoverKind::PdfColorPicker)
+        {
+            self.update_pdf_drag(x, y);
             return;
         }
         if let Some((start_y, base_scroll)) = self.dragging_pdf_pan {
@@ -1416,7 +1460,10 @@ impl WindowState {
                     | HitRegion::ThemeOption(_)
                     | HitRegion::PdfCustomColor
                     | HitRegion::PdfPickerSwatch(_)
-                    | HitRegion::PdfSpectrumPick
+                    | HitRegion::PdfRecentColor(_)
+                    | HitRegion::PdfSvSquare
+                    | HitRegion::PdfHueBar
+                    | HitRegion::PdfOpacityBar
                     | HitRegion::OverlayBody
             )
         {
@@ -1444,7 +1491,10 @@ impl WindowState {
                     | HitRegion::Scrollbar
                     | HitRegion::PdfCustomColor
                     | HitRegion::PdfPickerSwatch(_)
-                    | HitRegion::PdfSpectrumPick
+                    | HitRegion::PdfRecentColor(_)
+                    | HitRegion::PdfSvSquare
+                    | HitRegion::PdfHueBar
+                    | HitRegion::PdfOpacityBar
                     | HitRegion::ShareExportPdf
                     | HitRegion::ShareCopyImage
                     | HitRegion::ShareSaveImage
@@ -2024,7 +2074,16 @@ impl WindowState {
                 VK_BACK => { self.ui.overlay_input.pop(); self.request_redraw(); return true; }
                 _ => return false,
             },
-            OverlayKind::Shortcuts | OverlayKind::SketchModal | OverlayKind::ImageLightbox => return true,
+            OverlayKind::SketchModal => {
+                if vk == VK_DELETE || vk == VK_BACK {
+                    if !self.ui.vault.ink.selected_strokes.is_empty() {
+                        self.ui.vault.ink.delete_selected();
+                        self.request_redraw();
+                    }
+                }
+                return true;
+            }
+            OverlayKind::Shortcuts | OverlayKind::ImageLightbox => return true,
             OverlayKind::None => {}
         }
 
@@ -4375,32 +4434,114 @@ impl WindowState {
         }
     }
 
-    fn pick_sketch_spectrum(&mut self, x: f32, y: f32) {
-        let (mx, my, mw, mh, _, _, _, _) = ScreenPainter::sketch_modal_bounds(self.ui.width, self.ui.height);
-        let (_, _, _, sr, _) = ScreenPainter::sketch_dock_geometry(mx, mw, my, mh);
-        let fx = ((x - sr[0]) / sr[2].max(1.0)).clamp(0.0, 1.0);
-        let fy = ((y - sr[1]) / sr[3].max(1.0)).clamp(0.0, 1.0);
-        self.ui.vault.ink.color_rgb = crate::ink_store::spectrum_bar_pick(fx, fy);
-        if self.ui.vault.ink.tool == InkTool::Eraser {
-            self.ui.vault.ink.tool = InkTool::Pen;
+    fn update_sketch_drag(&mut self, x: f32, y: f32) {
+        let (mx, my, mw, mh, _, _, _, _) =
+            ScreenPainter::sketch_modal_bounds(self.ui.width, self.ui.height);
+        let has_sel = !self.ui.vault.ink.selected_strokes.is_empty();
+        let dock = ScreenPainter::sketch_dock_geometry(
+            mx,
+            mw,
+            my,
+            mh,
+            self.ui.vault.ink.recent_colors.len(),
+            has_sel,
+        );
+        match self.ink_drag_mode {
+            1 => {
+                let tx = dock.size_slider[0] + 7.0;
+                let tw = (dock.size_slider[2] - 14.0).max(1.0);
+                let r = ((x - tx) / tw).clamp(0.0, 1.0);
+                self.ui.vault.ink.size_px = 1.0 + r * 27.0;
+            }
+            2 => {
+                let ox = dock.opacity_slider[0] + 5.0;
+                let ow = (dock.opacity_slider[2] - 10.0).max(1.0);
+                let r = ((x - ox) / ow).clamp(0.0, 1.0);
+                self.ui.vault.ink.alpha_mul = (0.15 + r * 0.85).clamp(0.15, 1.0);
+            }
+            3 => {
+                let (_, sv, _) = ScreenPainter::sketch_color_studio_rects(mx, my, mh);
+                let fx = ((x - sv[0]) / sv[2].max(1.0)).clamp(0.0, 1.0);
+                let fy = ((y - sv[1]) / sv[3].max(1.0)).clamp(0.0, 1.0);
+                let h = self.ui.vault.ink.hsv_h;
+                self.ui.vault.ink.set_hsv(h, fx, 1.0 - fy);
+                if self.ui.vault.ink.tool == InkTool::Eraser {
+                    self.ui.vault.ink.tool = InkTool::Pen;
+                }
+            }
+            4 => {
+                let (_, _, hue) = ScreenPainter::sketch_color_studio_rects(mx, my, mh);
+                let fy = ((y - hue[1]) / hue[3].max(1.0)).clamp(0.0, 1.0);
+                let s = self.ui.vault.ink.hsv_s;
+                let v = self.ui.vault.ink.hsv_v;
+                self.ui.vault.ink.set_hsv(fy * 359.9, s, v);
+                if self.ui.vault.ink.tool == InkTool::Eraser {
+                    self.ui.vault.ink.tool = InkTool::Pen;
+                }
+            }
+            5 => {
+                let sr = dock.spec_rect;
+                let fx = ((x - sr[0]) / sr[2].max(1.0)).clamp(0.0, 1.0);
+                let fy = ((y - sr[1]) / sr[3].max(1.0)).clamp(0.0, 1.0);
+                self.ui.vault.ink.set_color_rgb(crate::ink_store::spectrum_bar_pick(fx, fy));
+                if self.ui.vault.ink.tool == InkTool::Eraser {
+                    self.ui.vault.ink.tool = InkTool::Pen;
+                }
+            }
+            _ => {}
         }
         self.request_redraw();
     }
 
-    fn pick_pdf_spectrum(&mut self, x: f32, y: f32) {
-        let [px, py, pw, _] = ScreenPainter::pdf_color_picker_bounds(&self.painter.last_metrics, self.ui.width);
-        let sx = px + 14.0;
-        let sy = py + 142.0;
-        let sw = (pw - 28.0).max(1.0);
-        let sh = 48.0;
-        let fx = ((x - sx) / sw).clamp(0.0, 1.0);
-        let fy = ((y - sy) / sh).clamp(0.0, 1.0);
-        let rgb = crate::ink_store::spectrum_bar_pick(fx, fy);
-        if let Some(ref mut pdf) = self.active_tab_mut().pdf {
-            pdf.color_rgb = rgb;
-            if pdf.tool == crate::pdf_viewer::PdfTool::Hand || pdf.tool == crate::pdf_viewer::PdfTool::Eraser {
-                pdf.tool = crate::pdf_viewer::PdfTool::Pen;
+    fn update_pdf_drag(&mut self, x: f32, y: f32) {
+        let m = self.painter.last_metrics;
+        match self.pdf_drag_mode {
+            1 => {
+                let pdf_pane = m.pdf_pane(self.ui.width);
+                if let Some(sr) = self
+                    .active_tab()
+                    .pdf
+                    .as_ref()
+                    .and_then(|p| crate::pdf_painter::pdf_size_slider_rect(p, &pdf_pane))
+                {
+                    let r = ((x - sr[0]) / sr[2].max(1.0)).clamp(0.0, 1.0);
+                    if let Some(ref mut pdf) = self.active_tab_mut().pdf {
+                        pdf.size_pt = 1.0 + r * 17.0;
+                    }
+                }
             }
+            2 => {
+                let (_, sv, _, _) = ScreenPainter::pdf_picker_plane_rects(&m, self.ui.width);
+                let fx = ((x - sv[0]) / sv[2].max(1.0)).clamp(0.0, 1.0);
+                let fy = ((y - sv[1]) / sv[3].max(1.0)).clamp(0.0, 1.0);
+                if let Some(ref mut pdf) = self.active_tab_mut().pdf {
+                    let h = pdf.hsv_h;
+                    pdf.set_hsv(h, fx, 1.0 - fy);
+                    if pdf.tool == crate::pdf_viewer::PdfTool::Hand || pdf.tool == crate::pdf_viewer::PdfTool::Eraser {
+                        pdf.tool = crate::pdf_viewer::PdfTool::Pen;
+                    }
+                }
+            }
+            3 => {
+                let (_, _, hue, _) = ScreenPainter::pdf_picker_plane_rects(&m, self.ui.width);
+                let fy = ((y - hue[1]) / hue[3].max(1.0)).clamp(0.0, 1.0);
+                if let Some(ref mut pdf) = self.active_tab_mut().pdf {
+                    let s = pdf.hsv_s;
+                    let v = pdf.hsv_v;
+                    pdf.set_hsv(fy * 359.9, s, v);
+                    if pdf.tool == crate::pdf_viewer::PdfTool::Hand || pdf.tool == crate::pdf_viewer::PdfTool::Eraser {
+                        pdf.tool = crate::pdf_viewer::PdfTool::Pen;
+                    }
+                }
+            }
+            4 => {
+                let (_, _, _, op) = ScreenPainter::pdf_picker_plane_rects(&m, self.ui.width);
+                let fy = ((y - op[1]) / op[3].max(1.0)).clamp(0.0, 1.0);
+                if let Some(ref mut pdf) = self.active_tab_mut().pdf {
+                    pdf.opacity = (1.0 - fy * 0.85).clamp(0.15, 1.0);
+                }
+            }
+            _ => {}
         }
         self.request_redraw();
     }
@@ -4420,7 +4561,7 @@ impl WindowState {
             HitRegion::PdfPickerSwatch(ci) => {
                 if let Some(&rgb) = INK_PALETTE.get(ci) {
                     if let Some(ref mut pdf) = self.active_tab_mut().pdf {
-                        pdf.color_rgb = rgb;
+                        pdf.set_color_rgb(rgb);
                         if pdf.tool == crate::pdf_viewer::PdfTool::Hand || pdf.tool == crate::pdf_viewer::PdfTool::Eraser {
                             pdf.tool = crate::pdf_viewer::PdfTool::Pen;
                         }
@@ -4429,10 +4570,42 @@ impl WindowState {
                     self.request_redraw();
                 }
             }
-            HitRegion::PdfSpectrumPick => {
-                self.dragging_pdf_spectrum = true;
+            HitRegion::PdfRecentColor(ri) => {
+                let col = self
+                    .active_tab()
+                    .pdf
+                    .as_ref()
+                    .and_then(|p| p.recent_colors.get(ri).copied());
+                if let Some(rgb) = col {
+                    if let Some(ref mut pdf) = self.active_tab_mut().pdf {
+                        pdf.set_color_rgb(rgb);
+                        if pdf.tool == crate::pdf_viewer::PdfTool::Hand || pdf.tool == crate::pdf_viewer::PdfTool::Eraser {
+                            pdf.tool = crate::pdf_viewer::PdfTool::Pen;
+                        }
+                    }
+                    self.ui.popover = PopoverKind::None;
+                    self.request_redraw();
+                }
+            }
+            HitRegion::PdfSvSquare => {
+                self.pdf_drag_mode = 2;
                 unsafe { SetCapture(self.hwnd); }
-                self.pick_pdf_spectrum(click_x, click_y);
+                self.update_pdf_drag(click_x, click_y);
+            }
+            HitRegion::PdfHueBar => {
+                self.pdf_drag_mode = 3;
+                unsafe { SetCapture(self.hwnd); }
+                self.update_pdf_drag(click_x, click_y);
+            }
+            HitRegion::PdfOpacityBar => {
+                self.pdf_drag_mode = 4;
+                unsafe { SetCapture(self.hwnd); }
+                self.update_pdf_drag(click_x, click_y);
+            }
+            HitRegion::PdfSizeSlider => {
+                self.pdf_drag_mode = 1;
+                unsafe { SetCapture(self.hwnd); }
+                self.update_pdf_drag(click_x, click_y);
             }
             HitRegion::PdfTool(id) => {
                 if let Some(ref mut pdf) = self.active_tab_mut().pdf {
@@ -4449,7 +4622,7 @@ impl WindowState {
             HitRegion::PdfColor(ci) => {
                 if let Some(&rgb) = crate::pdf_viewer::PDF_INK_PALETTE.get(ci) {
                     if let Some(ref mut pdf) = self.active_tab_mut().pdf {
-                        pdf.color_rgb = rgb;
+                        pdf.set_color_rgb(rgb);
                         if pdf.tool == crate::pdf_viewer::PdfTool::Hand
                             || pdf.tool == crate::pdf_viewer::PdfTool::Eraser
                         {
@@ -4458,12 +4631,6 @@ impl WindowState {
                     }
                     self.request_redraw();
                 }
-            }
-            HitRegion::PdfSize(sid) => {
-                if let Some(ref mut pdf) = self.active_tab_mut().pdf {
-                    pdf.stroke_size = sid;
-                }
-                self.request_redraw();
             }
             HitRegion::PdfShapeToggle => {
                 let mut on = true;
@@ -5828,10 +5995,34 @@ impl WindowState {
                 self.ui.vault.ink.begin_stroke((click_x - cx).clamp(0.0, cw), (click_y - cy).clamp(0.0, ch));
                 self.request_redraw();
             }
-            HitRegion::VaultInkSpectrum => {
-                self.dragging_ink_spectrum = true;
+            HitRegion::VaultInkColorToggle => {
+                self.ui.vault.ink.show_color_studio = !self.ui.vault.ink.show_color_studio;
+                self.request_redraw();
+            }
+            HitRegion::VaultInkSvSquare => {
+                self.ink_drag_mode = 3;
                 unsafe { SetCapture(self.hwnd); }
-                self.pick_sketch_spectrum(click_x, click_y);
+                self.update_sketch_drag(click_x, click_y);
+            }
+            HitRegion::VaultInkHueBar => {
+                self.ink_drag_mode = 4;
+                unsafe { SetCapture(self.hwnd); }
+                self.update_sketch_drag(click_x, click_y);
+            }
+            HitRegion::VaultInkSizeSlider => {
+                self.ink_drag_mode = 1;
+                unsafe { SetCapture(self.hwnd); }
+                self.update_sketch_drag(click_x, click_y);
+            }
+            HitRegion::VaultInkOpacitySlider => {
+                self.ink_drag_mode = 2;
+                unsafe { SetCapture(self.hwnd); }
+                self.update_sketch_drag(click_x, click_y);
+            }
+            HitRegion::VaultInkSpectrum => {
+                self.ink_drag_mode = 5;
+                unsafe { SetCapture(self.hwnd); }
+                self.update_sketch_drag(click_x, click_y);
             }
             HitRegion::VaultInkTool(t) => {
                 self.ui.vault.ink.tool = match t {
@@ -5840,21 +6031,29 @@ impl WindowState {
                     3 => InkTool::Brush,
                     4 => InkTool::Highlighter,
                     5 => InkTool::Eraser,
+                    6 => InkTool::Lasso,
                     _ => InkTool::Pen,
                 };
                 self.request_redraw();
             }
-            HitRegion::VaultInkSize(s) => {
-                self.ui.vault.ink.stroke_size = s.min(4);
+            HitRegion::VaultInkSelectionDelete => {
+                self.ui.vault.ink.delete_selected();
                 self.request_redraw();
             }
             HitRegion::VaultInkShapeToggle => {
                 self.ui.vault.ink.auto_shape = !self.ui.vault.ink.auto_shape;
                 self.request_redraw();
             }
+            HitRegion::VaultInkRecentColor(ri) => {
+                if let Some(rgb) = self.ui.vault.ink.recent_colors.get(ri).copied() {
+                    self.ui.vault.ink.set_color_rgb(rgb);
+                    if self.ui.vault.ink.tool == InkTool::Eraser { self.ui.vault.ink.tool = InkTool::Pen; }
+                    self.request_redraw();
+                }
+            }
             HitRegion::VaultInkColor(ci) => {
                 if let Some(&rgb) = INK_PALETTE.get(ci) {
-                    self.ui.vault.ink.color_rgb = rgb;
+                    self.ui.vault.ink.set_color_rgb(rgb);
                     if self.ui.vault.ink.tool == InkTool::Eraser { self.ui.vault.ink.tool = InkTool::Pen; }
                     self.request_redraw();
                 }
@@ -5877,38 +6076,31 @@ impl WindowState {
             HitRegion::VaultInkClear => { self.ui.vault.ink.clear(); self.request_redraw(); }
             HitRegion::VaultInkCancel => {
                 self.ui.overlay = OverlayKind::None;
+                self.ui.vault.ink.show_color_studio = false;
                 self.ui.vault.editing_sketch_path = None;
                 self.request_redraw();
             }
             HitRegion::VaultInkEmbed => {
                 if let Some(existing_p) = self.ui.vault.editing_sketch_path.take() {
-                    if let Ok(mut root) = Ok::<_, ()>(slate_core::Json::obj()) {
-                        let arr: Vec<slate_core::Json> = self.ui.vault.ink.strokes.iter().map(|s| {
-                            let pts: Vec<slate_core::Json> = s.points.iter().map(|&(x, y)| slate_core::Json::Arr(vec![slate_core::Json::Num(x as f64), slate_core::Json::Num(y as f64)])).collect();
-                            let mut obj = slate_core::Json::obj();
-                            obj.insert("color".into(), slate_core::Json::Int(s.color_rgb as i64));
-                            obj.insert("width".into(), slate_core::Json::Num(s.width as f64));
-                            obj.insert("alpha".into(), slate_core::Json::Num(s.alpha as f64));
-                            obj.insert("pts".into(), slate_core::Json::Arr(pts));
-                            slate_core::Json::Obj(obj)
-                        }).collect();
-                        root.insert("strokes".into(), slate_core::Json::Arr(arr));
-                        let _ = std::fs::write(&existing_p, slate_core::Json::Obj(root).to_json_string());
-                        self.painter.invalidate_sketch_cache(&existing_p);
-                    }
+                    let json = slate_core::encode_ink_json(&self.ui.vault.ink.strokes);
+                    let _ = std::fs::write(&existing_p, json);
+                    self.painter.invalidate_sketch_cache(&existing_p);
                     self.ui.overlay = OverlayKind::None;
+                    self.ui.vault.ink.show_color_studio = false;
                     self.ui.vault.ink.clear();
                     self.painter.invalidate_cache();
                     self.show_toast("Sketch updated");
                 } else if !self.ui.vault.ink.strokes.is_empty() {
                     if let Ok((_p, rel)) = self.ui.vault.ink.save_to_vault_assets(&self.vault.vault_root) {
                         self.ui.vault.ink.clear();
+                        self.ui.vault.ink.show_color_studio = false;
                         self.ui.overlay = OverlayKind::None;
                         self.insert_media_markdown(&format!("![sketch]({rel})"));
                         self.show_toast("Sketch inserted");
                     }
                 } else {
                     self.ui.overlay = OverlayKind::None;
+                    self.ui.vault.ink.show_color_studio = false;
                     self.request_redraw();
                 }
             }
@@ -5938,7 +6130,10 @@ impl WindowState {
             HitRegion::QuickCaptureSubmit => self.submit_modal_input(),
             HitRegion::PdfCustomColor
             | HitRegion::PdfPickerSwatch(_)
-            | HitRegion::PdfSpectrumPick => self.handle_pdf_action(hit, click_x, click_y),
+            | HitRegion::PdfRecentColor(_)
+            | HitRegion::PdfSvSquare
+            | HitRegion::PdfHueBar
+            | HitRegion::PdfOpacityBar => self.handle_pdf_action(hit, click_x, click_y),
             _ => {}
         }
     }

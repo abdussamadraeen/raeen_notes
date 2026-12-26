@@ -76,6 +76,7 @@ pub(crate) enum IconKind {
     Hand,
     Square,
     Redo,
+    Lasso,
 }
 
 /// Crisp anti-aliased Direct2D vector icons snapped to a 16x16 coordinate box
@@ -531,6 +532,11 @@ pub(crate) unsafe fn draw_icon(
             line(3.4, 8.6, 3.4, 10.8);
             line(3.4, 10.8, 5.5, 12.6);
             line(5.5, 12.6, 9.5, 12.6);
+        }
+        IconKind::Lasso => {
+            dc.DrawEllipse(&D2D1_ELLIPSE { point: pt(8.0, 7.2), radiusX: 4.8, radiusY: 3.6 }, brush, stroke_w, round_stroke);
+            line(10.6, 10.2, 13.0, 13.2);
+            dc.FillEllipse(&circ(10.2, 10.2, 1.25), brush);
         }
     }
 

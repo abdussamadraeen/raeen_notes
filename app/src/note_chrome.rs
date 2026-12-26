@@ -115,6 +115,160 @@ unsafe fn draw_spectrum_bar(
     dc.DrawRectangle(&D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }, brush, 1.0, None);
 }
 
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn draw_opacity_slider(
+    painter: &ScreenPainter,
+    dc: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    rect: [f32; 4],
+    rgb: u32,
+    opacity: f32,
+    border: D2D1_COLOR_F,
+    vertical: bool,
+) {
+    let [x, y, w, h] = rect;
+    // Crisp 4px checkerboard backing (ImageToolbox / ProCraft alpha bar)
+    let cell = 4.0f32;
+    let cols = (w / cell).ceil() as usize;
+    let rows = (h / cell).ceil() as usize;
+    for r in 0..rows {
+        let cy0 = y + r as f32 * cell;
+        let cy1 = (cy0 + cell).min(y + h);
+        for c in 0..cols {
+            let cx0 = x + c as f32 * cell;
+            let cx1 = (cx0 + cell).min(x + w);
+            let light = (r + c) % 2 == 0;
+            brush.SetColor(&hex(if light { 0xE2E8F0 } else { 0x94A3B8 }, 1.0));
+            dc.FillRectangle(&D2D_RECT_F { left: cx0, top: cy0, right: cx1, bottom: cy1 }, brush);
+        }
+    }
+
+    let steps = 16usize;
+    if vertical {
+        let sh = h / steps as f32;
+        for i in 0..steps {
+            let t = 1.0 - (i as f32 + 0.5) / steps as f32;
+            let a = (0.15 + t * 0.85).clamp(0.15, 1.0);
+            let py = y + i as f32 * sh;
+            brush.SetColor(&hex(rgb, a));
+            dc.FillRectangle(&D2D_RECT_F { left: x, top: py, right: x + w, bottom: (py + sh + 0.6).min(y + h) }, brush);
+        }
+        painter.stroke_rounded(dc, brush, x, y, w, h, 4.0, border, 1.0);
+        let t = ((opacity.clamp(0.15, 1.0) - 0.15) / 0.85).clamp(0.0, 1.0);
+        let ty = y + (1.0 - t) * h;
+        painter.fill_rounded(dc, brush, x - 2.0, ty - 2.5, w + 4.0, 5.0, 2.5, hex(0xFFFFFF, 0.96));
+        painter.stroke_rounded(dc, brush, x - 2.0, ty - 2.5, w + 4.0, 5.0, 2.5, hex(0x0F172A, 0.8), 1.0);
+    } else {
+        let sw = w / steps as f32;
+        for i in 0..steps {
+            let t = (i as f32 + 0.5) / steps as f32;
+            let a = (0.15 + t * 0.85).clamp(0.15, 1.0);
+            let px = x + i as f32 * sw;
+            brush.SetColor(&hex(rgb, a));
+            dc.FillRectangle(&D2D_RECT_F { left: px, top: y, right: (px + sw + 0.6).min(x + w), bottom: y + h }, brush);
+        }
+        painter.stroke_rounded(dc, brush, x, y, w, h, 4.0, border, 1.0);
+        let t = ((opacity.clamp(0.15, 1.0) - 0.15) / 0.85).clamp(0.0, 1.0);
+        let tx = x + 3.0 + t * (w - 6.0).max(1.0);
+        painter.fill_rounded(dc, brush, tx - 2.5, y - 1.5, 5.0, h + 3.0, 2.5, hex(0xFFFFFF, 0.96));
+        painter.stroke_rounded(dc, brush, tx - 2.5, y - 1.5, 5.0, h + 3.0, 2.5, hex(0x0F172A, 0.8), 1.0);
+    }
+}
+
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn draw_hsv_color_plane(
+    painter: &ScreenPainter,
+    dc: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    sv_rect: [f32; 4],
+    hue_rect: [f32; 4],
+    hsv_h: f32,
+    hsv_s: f32,
+    hsv_v: f32,
+    border: D2D1_COLOR_F,
+) {
+    let [sx, sy, sw, sh] = sv_rect;
+    let cols = 18usize;
+    let rows = 12usize;
+    let cw = sw / cols as f32;
+    let rh = sh / rows as f32;
+    for r in 0..rows {
+        let fy = (r as f32 + 0.5) / rows as f32;
+        let py = sy + r as f32 * rh;
+        for c in 0..cols {
+            let fx = (c as f32 + 0.5) / cols as f32;
+            let px = sx + c as f32 * cw;
+            let rgb = slate_core::sv_square_pick(hsv_h, fx, fy);
+            brush.SetColor(&hex(rgb, 1.0));
+            dc.FillRectangle(
+                &D2D_RECT_F {
+                    left: px,
+                    top: py,
+                    right: (px + cw + 0.6).min(sx + sw),
+                    bottom: (py + rh + 0.6).min(sy + sh),
+                },
+                brush,
+            );
+        }
+    }
+    painter.stroke_rounded(dc, brush, sx, sy, sw, sh, 4.0, border, 1.0);
+
+    let [hx, hy, hw, hh] = hue_rect;
+    let hsteps = 24usize;
+    let hrh = hh / hsteps as f32;
+    for i in 0..hsteps {
+        let hue = ((i as f32 + 0.5) / hsteps as f32) * 360.0;
+        let py = hy + i as f32 * hrh;
+        let rgb = slate_core::hsv_to_rgb(hue, 1.0, 1.0);
+        brush.SetColor(&hex(rgb, 1.0));
+        dc.FillRectangle(&D2D_RECT_F { left: hx, top: py, right: hx + hw, bottom: (py + hrh + 0.6).min(hy + hh) }, brush);
+    }
+    painter.stroke_rounded(dc, brush, hx, hy, hw, hh, 4.0, border, 1.0);
+
+    dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    let tx = sx + hsv_s.clamp(0.0, 1.0) * sw;
+    let ty = sy + (1.0 - hsv_v.clamp(0.0, 1.0)) * sh;
+    brush.SetColor(&hex(0x0F172A, 0.72));
+    dc.DrawEllipse(&D2D1_ELLIPSE { point: pt(tx, ty), radiusX: 6.2, radiusY: 6.2 }, brush, 2.2, None);
+    brush.SetColor(&hex(0xFFFFFF, 0.98));
+    dc.DrawEllipse(&D2D1_ELLIPSE { point: pt(tx, ty), radiusX: 5.5, radiusY: 5.5 }, brush, 1.6, None);
+
+    let hty = hy + (hsv_h.rem_euclid(360.0) / 360.0) * hh;
+    painter.fill_rounded(dc, brush, hx - 2.0, hty - 2.5, hw + 4.0, 5.0, 2.5, hex(0xFFFFFF, 0.96));
+    painter.stroke_rounded(dc, brush, hx - 2.0, hty - 2.5, hw + 4.0, 5.0, 2.5, hex(0x0F172A, 0.8), 1.0);
+    dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+}
+
+#[inline]
+pub(crate) fn hit_in(x: f32, y: f32, r: [f32; 4]) -> bool {
+    x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3]
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SketchDockLayout {
+    pub dy1: f32,
+    pub dy2: f32,
+    pub color_toggle: [f32; 4],
+    pub recent_x0: f32,
+    pub recent_count: usize,
+    pub swatch_x0: f32,
+    pub swatch_count: usize,
+    pub spec_rect: [f32; 4],
+    pub tool_x0: f32,
+    pub tool_w: f32,
+    pub tool_step: f32,
+    pub size_slider: [f32; 4],
+    pub opacity_slider: [f32; 4],
+    pub snap_rect: [f32; 4],
+    pub paper_rect: [f32; 4],
+    pub undo_rect: [f32; 4],
+    pub redo_rect: [f32; 4],
+    pub del_sel_rect: Option<[f32; 4]>,
+    pub clear_rect: [f32; 4],
+    pub cancel_rect: [f32; 4],
+    pub insert_rect: [f32; 4],
+}
+
 struct ActionBtn {
     rect: [f32; 4],
     region: HitRegion,
@@ -358,10 +512,8 @@ pub(crate) fn chrome_tooltip(reg: HitRegion) -> Option<&'static str> {
         HitRegion::PdfTool(2) => "Highlighter Marker",
         HitRegion::PdfTool(3) => "Rectangle Highlight",
         HitRegion::PdfTool(4) => "Erase Annotations",
-        HitRegion::PdfSize(0) => "Fine Stroke",
-        HitRegion::PdfSize(1) => "Medium Stroke",
-        HitRegion::PdfSize(2) => "Thick Stroke",
-        HitRegion::PdfCustomColor => "Full Spectrum Color Picker",
+        HitRegion::PdfSizeSlider => "Brush Thickness Slider",
+        HitRegion::PdfCustomColor => "HSV Color & Opacity Studio",
         HitRegion::PdfShapeToggle => "Auto-Snap Shapes",
         HitRegion::PdfUndo => "Undo Page Annotation",
         HitRegion::PdfRedo => "Redo Page Annotation",
@@ -373,11 +525,16 @@ pub(crate) fn chrome_tooltip(reg: HitRegion) -> Option<&'static str> {
         HitRegion::PdfOcrPage => "Extract Text (OCR)",
         HitRegion::PdfSaveAnnotated => "Save PDF with Annotations",
         HitRegion::VaultInkTool(0) => "Monoline Pen",
-        HitRegion::VaultInkTool(1) => "Fountain Pen",
+        HitRegion::VaultInkTool(1) => "Fountain Calligraphy",
         HitRegion::VaultInkTool(2) => "Graphite Pencil",
-        HitRegion::VaultInkTool(3) => "Soft Brush",
+        HitRegion::VaultInkTool(3) => "Watercolor Brush",
         HitRegion::VaultInkTool(4) => "Highlighter",
-        HitRegion::VaultInkTool(5) => "Stroke Eraser",
+        HitRegion::VaultInkTool(5) => "Stroke Eraser (Splits Segments)",
+        HitRegion::VaultInkTool(6) => "Lasso Select & Move",
+        HitRegion::VaultInkSizeSlider => "Continuous Brush Size",
+        HitRegion::VaultInkOpacitySlider => "Stroke Opacity",
+        HitRegion::VaultInkColorToggle => "Open HSV Color Square",
+        HitRegion::VaultInkSelectionDelete => "Delete Selected Strokes (Del)",
         HitRegion::VaultInkSpectrum => "Click or drag to pick any color",
         _ => return None,
     })
@@ -701,6 +858,7 @@ impl ScreenPainter {
         brush: &ID2D1SolidColorBrush,
         rs: Option<&ID2D1StrokeStyle>,
         ui: &UiSnapshot,
+        pdf: Option<&crate::pdf_viewer::PdfTabState>,
         metrics: &LayoutMetrics,
     ) {
         let theme = self.theme;
@@ -1082,40 +1240,68 @@ impl ScreenPainter {
                 }
             }
             PopoverKind::PdfColorPicker => {
-                let [px, py, pw, ph] = Self::pdf_color_picker_bounds(metrics, ui.width);
+                let active_pdf = pdf;
+                let color_rgb = active_pdf.map(|p| p.color_rgb).unwrap_or(0xDC2626);
+                let hsv_h = active_pdf.map(|p| p.hsv_h).unwrap_or(0.0);
+                let hsv_s = active_pdf.map(|p| p.hsv_s).unwrap_or(0.85);
+                let hsv_v = active_pdf.map(|p| p.hsv_v).unwrap_or(0.86);
+                let opacity = active_pdf.map(|p| p.opacity).unwrap_or(1.0);
+                let recents = active_pdf.map(|p| p.recent_colors.as_slice()).unwrap_or(&[]);
+
+                let ([px, py, pw, ph], sv_rect, hue_rect, op_rect) =
+                    Self::pdf_picker_plane_rects(metrics, ui.width);
                 self.fill_rounded(dc, brush, px + 2.0, py + 8.0, pw, ph, 13.0, theme.shadow);
                 self.fill_rounded(dc, brush, px, py, pw, ph, 13.0, theme.overlay_bg);
                 self.stroke_rounded(dc, brush, px, py, pw, ph, 13.0, theme.overlay_border, 1.0);
-                self.draw_ui_text(dc, brush, ui_bold, "Ink Color", px + 14.0, py + 8.0, px + pw - 90.0, py + 28.0, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
+                self.draw_top_glass_rim(dc, brush, px, py, pw, 13.0);
 
-                // Visual curated palette (18 swatches in 6x3)
-                let gx0 = px + 18.0;
-                let gy0 = py + 36.0;
-                for (i, &rgb) in INK_PALETTE.iter().enumerate() {
-                    let c = i % 6;
-                    let r = i / 6;
-                    let cx = gx0 + c as f32 * 36.0 + 12.0;
-                    let cy = gy0 + r as f32 * 30.0 + 12.0;
-                    let hov = ui.hover_region == HitRegion::PdfPickerSwatch(i);
+                self.draw_ui_text(dc, brush, ui_bold, "Color & Opacity", px + 14.0, py + 8.0, px + pw - 96.0, py + 28.0, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
+                let readout = format!("#{:06X}  {}%", color_rgb, (opacity * 100.0).round() as i32);
+                self.draw_ui_text(dc, brush, ui_micro, &readout, px + pw - 108.0, py + 8.0, px + pw - 34.0, py + 28.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
+                dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                brush.SetColor(&hex(color_rgb, opacity));
+                dc.FillEllipse(&D2D1_ELLIPSE { point: pt(px + pw - 20.0, py + 18.0), radiusX: 8.5, radiusY: 8.5 }, brush);
+                brush.SetColor(&theme.border);
+                dc.DrawEllipse(&D2D1_ELLIPSE { point: pt(px + pw - 20.0, py + 18.0), radiusX: 8.5, radiusY: 8.5 }, brush, 0.9, None);
+                dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+
+                draw_hsv_color_plane(self, dc, brush, sv_rect, hue_rect, hsv_h, hsv_s, hsv_v, theme.border);
+                draw_opacity_slider(self, dc, brush, op_rect, color_rgb, opacity, theme.border, true);
+
+                self.draw_ui_text(dc, brush, ui_micro, "Recent", px + 14.0, py + 153.0, px + pw - 14.0, py + 167.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
+                for (i, &rgb) in recents.iter().take(6).enumerate() {
+                    let cx = px + 24.0 + i as f32 * 38.0;
+                    let cy = py + 178.0;
+                    let hov = ui.hover_region == HitRegion::PdfRecentColor(i);
+                    let active = color_rgb == rgb;
                     dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                    if hov {
-                        brush.SetColor(&theme.text);
-                        dc.DrawEllipse(&D2D1_ELLIPSE { point: pt(cx, cy), radiusX: 11.5, radiusY: 11.5 }, brush, 1.4, None);
+                    if active || hov {
+                        brush.SetColor(&if active { theme.text } else { theme.text_muted });
+                        dc.DrawEllipse(&D2D1_ELLIPSE { point: pt(cx, cy), radiusX: 10.2, radiusY: 10.2 }, brush, 1.4, None);
                     }
                     brush.SetColor(&hex(rgb, 1.0));
-                    dc.FillEllipse(&D2D1_ELLIPSE { point: pt(cx, cy), radiusX: 8.5, radiusY: 8.5 }, brush);
+                    dc.FillEllipse(&D2D1_ELLIPSE { point: pt(cx, cy), radiusX: 7.5, radiusY: 7.5 }, brush);
                     brush.SetColor(&theme.border);
-                    dc.DrawEllipse(&D2D1_ELLIPSE { point: pt(cx, cy), radiusX: 8.5, radiusY: 8.5 }, brush, 0.8, None);
+                    dc.DrawEllipse(&D2D1_ELLIPSE { point: pt(cx, cy), radiusX: 7.5, radiusY: 7.5 }, brush, 0.7, None);
                     dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
                 }
 
-                // Full continuous Rainbow + Grayscale Material Spectrum Bar
-                self.draw_ui_text(dc, brush, ui_micro, "Full Spectrum (Click or Drag)", px + 14.0, py + 126.0, px + pw - 14.0, py + 140.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
-                let sx = px + 14.0;
-                let sy = py + 142.0;
-                let sw = pw - 28.0;
-                let sh = 48.0;
-                draw_spectrum_bar(dc, brush, sx, sy, sw, sh, theme.border);
+                self.draw_ui_text(dc, brush, ui_micro, "Quick Swatches", px + 14.0, py + 194.0, px + pw - 14.0, py + 208.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
+                for (i, &rgb) in INK_PALETTE.iter().take(6).enumerate() {
+                    let cx = px + 24.0 + i as f32 * 38.0;
+                    let cy = py + 220.0;
+                    let hov = ui.hover_region == HitRegion::PdfPickerSwatch(i);
+                    dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    if hov || color_rgb == rgb {
+                        brush.SetColor(&theme.text);
+                        dc.DrawEllipse(&D2D1_ELLIPSE { point: pt(cx, cy), radiusX: 10.2, radiusY: 10.2 }, brush, 1.4, None);
+                    }
+                    brush.SetColor(&hex(rgb, 1.0));
+                    dc.FillEllipse(&D2D1_ELLIPSE { point: pt(cx, cy), radiusX: 7.5, radiusY: 7.5 }, brush);
+                    brush.SetColor(&theme.border);
+                    dc.DrawEllipse(&D2D1_ELLIPSE { point: pt(cx, cy), radiusX: 7.5, radiusY: 7.5 }, brush, 0.7, None);
+                    dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                }
             }
             PopoverKind::VertTabsMenu => {
                 // Edge-style v menu: Turn off vertical tabs, Search Tabs, Recently Closed
@@ -1230,11 +1416,20 @@ impl ScreenPainter {
     }
 
     pub(crate) fn pdf_color_picker_bounds(metrics: &LayoutMetrics, width: f32) -> [f32; 4] {
-        let pw = 248.0;
-        let ph = 204.0;
+        let pw = 256.0;
+        let ph = 248.0;
         let px = (metrics.primary.x + 280.0).clamp(12.0, (width - pw - 12.0).max(12.0));
         let py = metrics.editor_top + 46.0;
         [px, py, pw, ph]
+    }
+
+    pub(crate) fn pdf_picker_plane_rects(metrics: &LayoutMetrics, width: f32) -> ([f32; 4], [f32; 4], [f32; 4], [f32; 4]) {
+        let panel = Self::pdf_color_picker_bounds(metrics, width);
+        let [px, py, _, _] = panel;
+        let sv_rect = [px + 14.0, py + 34.0, 170.0, 114.0];
+        let hue_rect = [px + 192.0, py + 34.0, 20.0, 114.0];
+        let op_rect = [px + 220.0, py + 34.0, 20.0, 114.0];
+        (panel, sv_rect, hue_rect, op_rect)
     }
 
     pub(crate) fn sketch_modal_bounds(width: f32, height: f32) -> (f32, f32, f32, f32, f32, f32, f32, f32) {
@@ -1249,15 +1444,95 @@ impl ScreenPainter {
         (mx, my, mw, mh, cx, cy, cw, ch)
     }
 
-    /// Single shared dock layout for Sketch Studio rendering and hit-testing (zero drift!).
-    pub(crate) fn sketch_dock_geometry(mx: f32, mw: f32, my: f32, mh: f32) -> (f32, f32, usize, [f32; 4], f32) {
+    pub(crate) fn sketch_color_studio_rects(mx: f32, my: f32, mh: f32) -> ([f32; 4], [f32; 4], [f32; 4]) {
+        let dy1 = my + mh - 92.0;
+        let panel = [mx + 18.0, dy1 - 144.0, 224.0, 136.0];
+        let sv = [panel[0] + 12.0, panel[1] + 28.0, 172.0, 96.0];
+        let hue = [panel[0] + 192.0, panel[1] + 28.0, 20.0, 96.0];
+        (panel, sv, hue)
+    }
+
+    /// Single shared dock layout for Sketch Studio rendering, hit-testing, and slider drag math.
+    pub(crate) fn sketch_dock_geometry(
+        mx: f32,
+        mw: f32,
+        my: f32,
+        mh: f32,
+        recent_len: usize,
+        has_selection: bool,
+    ) -> SketchDockLayout {
         let dy1 = my + mh - 92.0;
         let dy2 = my + mh - 48.0;
-        let spec_w = (mw * 0.34).clamp(160.0, 260.0);
-        let max_dots_w = mw - 44.0 - spec_w;
-        let dot_count = ((max_dots_w / 22.0).floor() as usize).min(INK_PALETTE.len());
+        let color_toggle = [mx + 18.0, dy1 + 2.0, 26.0, 26.0];
+        let spec_w = (mw * 0.30).clamp(150.0, 240.0);
         let spec_rect = [mx + mw - 18.0 - spec_w, dy1 + 2.0, spec_w, 26.0];
-        (dy1, dy2, dot_count, spec_rect, mx + 18.0)
+        let recent_x0 = mx + 52.0;
+        let avail_dots_w = (spec_rect[0] - 10.0 - recent_x0).max(0.0);
+        let total_slots = (avail_dots_w / 22.0).floor() as usize;
+        let recent_count = recent_len.min(6).min(total_slots);
+        let swatch_x0 = recent_x0 + recent_count as f32 * 22.0 + if recent_count > 0 { 8.0 } else { 0.0 };
+        let rem_dots_w = (spec_rect[0] - 8.0 - swatch_x0).max(0.0);
+        let swatch_count = ((rem_dots_w / 22.0).floor() as usize).min(INK_PALETTE.len());
+
+        let compact = mw < 780.0;
+        let tool_x0 = mx + 18.0;
+        let tool_w = if compact { 24.0 } else { 27.0 };
+        let tool_step = if compact { 26.0 } else { 30.0 };
+        let mut bx = tool_x0 + 7.0 * tool_step + if compact { 4.0 } else { 6.0 };
+        let size_w = if compact { 60.0 } else { 88.0 };
+        let size_slider = [bx, dy2, size_w, 28.0];
+        bx += size_w + if compact { 4.0 } else { 6.0 };
+        let op_w = if compact { 40.0 } else { 54.0 };
+        let opacity_slider = [bx, dy2, op_w, 28.0];
+        bx += op_w + if compact { 5.0 } else { 8.0 };
+        let snap_w = if compact { 38.0 } else { 46.0 };
+        let snap_rect = [bx, dy2, snap_w, 28.0];
+        bx += snap_w + 4.0;
+        let paper_w = if compact { 42.0 } else { 52.0 };
+        let paper_rect = [bx, dy2, paper_w, 28.0];
+        bx += paper_w + 5.0;
+        let act_w = if compact { 22.0 } else { 28.0 };
+        let undo_rect = [bx, dy2, act_w, 28.0];
+        bx += act_w + 3.0;
+        let redo_rect = [bx, dy2, act_w, 28.0];
+        bx += act_w + 3.0;
+        let del_sel_rect = if has_selection {
+            let r = [bx, dy2, act_w, 28.0];
+            bx += act_w + 3.0;
+            Some(r)
+        } else {
+            None
+        };
+        let clear_rect = [bx, dy2, act_w, 28.0];
+
+        let ins_w = if compact { 66.0 } else { 82.0 };
+        let can_w = if compact { 48.0 } else { 56.0 };
+        let insert_rect = [mx + mw - 18.0 - ins_w, dy2, ins_w, 28.0];
+        let cancel_rect = [insert_rect[0] - 6.0 - can_w, dy2, can_w, 28.0];
+
+        SketchDockLayout {
+            dy1,
+            dy2,
+            color_toggle,
+            recent_x0,
+            recent_count,
+            swatch_x0,
+            swatch_count,
+            spec_rect,
+            tool_x0,
+            tool_w,
+            tool_step,
+            size_slider,
+            opacity_slider,
+            snap_rect,
+            paper_rect,
+            undo_rect,
+            redo_rect,
+            del_sel_rect,
+            clear_rect,
+            cancel_rect,
+            insert_rect,
+        }
     }
 
     pub(crate) unsafe fn draw_sketch_modal(
@@ -1277,6 +1552,7 @@ impl ScreenPainter {
         self.fill_rounded(dc, brush, mx + 2.0, my + 8.0, mw, mh, 16.0, theme.shadow);
         self.fill_rounded(dc, brush, mx, my, mw, mh, 16.0, theme.overlay_bg);
         self.stroke_rounded(dc, brush, mx, my, mw, mh, 16.0, theme.overlay_border, 1.0);
+        self.draw_top_glass_rim(dc, brush, mx, my, mw, 16.0);
 
         let Some(ref ui_card) = self.ui_card_title_fmt else { return };
         let Some(ref ui_small) = self.ui_small_fmt else { return };
@@ -1290,6 +1566,7 @@ impl ScreenPainter {
             crate::ink_store::InkTool::Brush => "Watercolor Brush",
             crate::ink_store::InkTool::Highlighter => "Highlighter",
             crate::ink_store::InkTool::Eraser => "Stroke Eraser",
+            crate::ink_store::InkTool::Lasso => "Lasso Select",
         };
         let paper_name = match ui.vault.ink.paper {
             PaperStyle::DotGrid => "Dot Grid",
@@ -1312,14 +1589,11 @@ impl ScreenPainter {
         if ui.vault.ink.tool == crate::ink_store::InkTool::Eraser {
             draw_icon(dc, brush, rs, IconKind::Eraser, prev_x + 18.0, prev_y + 14.0, 13.0, theme.text_muted, 1.4);
             self.draw_ui_text(dc, brush, ui_micro, "Eraser", prev_x + 30.0, prev_y, prev_x + prev_w - 8.0, prev_y + prev_h, theme.text_muted, DWRITE_TEXT_ALIGNMENT_CENTER);
+        } else if ui.vault.ink.tool == crate::ink_store::InkTool::Lasso {
+            draw_icon(dc, brush, rs, IconKind::Lasso, prev_x + 18.0, prev_y + 14.0, 13.0, theme.accent, 1.4);
+            self.draw_ui_text(dc, brush, ui_micro, "Select", prev_x + 30.0, prev_y, prev_x + prev_w - 8.0, prev_y + prev_h, theme.accent, DWRITE_TEXT_ALIGNMENT_CENTER);
         } else {
-            let (pw, pa) = match ui.vault.ink.tool {
-                crate::ink_store::InkTool::Pen => (match ui.vault.ink.stroke_size { 0 => 1.4, 1 => 2.2, 2 => 3.4, 3 => 4.8, _ => 6.4 }, 1.0),
-                crate::ink_store::InkTool::Fountain => (match ui.vault.ink.stroke_size { 0 => 2.0, 1 => 3.2, 2 => 4.8, 3 => 6.5, _ => 8.2 }, 0.96),
-                crate::ink_store::InkTool::Pencil => (match ui.vault.ink.stroke_size { 0 => 1.2, 1 => 2.0, 2 => 2.8, 3 => 4.0, _ => 5.6 }, 0.62),
-                crate::ink_store::InkTool::Brush => (match ui.vault.ink.stroke_size { 0 => 3.5, 1 => 5.8, 2 => 8.5, 3 => 11.0, _ => 13.5 }, 0.72),
-                _ => (match ui.vault.ink.stroke_size { 0 => 6.0, 1 => 8.0, 2 => 10.5, 3 => 13.0, _ => 15.0 }, 0.34),
-            };
+            let (pw, pa) = ui.vault.ink.effective_width_and_alpha();
             let pts = [
                 (prev_x + 14.0, prev_y + 17.0),
                 (prev_x + 36.0, prev_y + 9.0),
@@ -1327,15 +1601,33 @@ impl ScreenPainter {
                 (prev_x + 88.0, prev_y + 11.0),
                 (prev_x + 100.0, prev_y + 15.0),
             ];
+            let preview_stroke = slate_core::InkStroke {
+                color_rgb: ui.vault.ink.color_rgb,
+                width: pw.clamp(1.0, 12.0),
+                alpha: pa,
+                points: pts.to_vec(),
+                kind: ui.vault.ink.tool.as_u8(),
+                widths: vec![pw * 0.45, pw * 0.85, pw, pw * 0.72, pw * 0.3],
+            };
             dc.PushAxisAlignedClip(&D2D_RECT_F { left: prev_x + 4.0, top: prev_y + 2.0, right: prev_x + prev_w - 4.0, bottom: prev_y + prev_h - 2.0 }, D2D1_ANTIALIAS_MODE_ALIASED);
             dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            self.draw_ink_polyline(dc, brush, rs, &pts, 0.0, 0.0, 1.0, 1.0, hex(ui.vault.ink.color_rgb, pa), pw);
+            self.draw_ink_stroke(dc, brush, rs, &preview_stroke, 0.0, 0.0, 1.0, 1.0, false);
             dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
             dc.PopAxisAlignedClip();
         }
 
-        let hex_lbl = format!("#{:06X}", ui.vault.ink.color_rgb);
-        let subtitle = format!("{tool_name}  •  {hex_lbl}  •  {paper_name}  •  {} strokes", ui.vault.ink.strokes.len());
+        let sel_info = if ui.vault.ink.selected_strokes.is_empty() {
+            String::new()
+        } else {
+            format!("  •  {} selected", ui.vault.ink.selected_strokes.len())
+        };
+        let subtitle = format!(
+            "{tool_name}  •  #{:06X} ({:.1}px, {}%)  •  {paper_name}  •  {} strokes{sel_info}",
+            ui.vault.ink.color_rgb,
+            ui.vault.ink.size_px,
+            (ui.vault.ink.alpha_mul * 100.0).round() as i32,
+            ui.vault.ink.strokes.len(),
+        );
         self.draw_ui_text(dc, brush, ui_small, &subtitle, prev_x + prev_w + 10.0, my + 16.0, mx + mw - 22.0, my + 38.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
 
         self.fill_rounded(dc, brush, cx + 1.0, cy + 2.0, cw, ch, 10.0, theme.shadow);
@@ -1356,22 +1648,53 @@ impl ScreenPainter {
 
         dc.PushAxisAlignedClip(&D2D_RECT_F { left: cx + 2.0, top: cy + 2.0, right: cx + cw - 2.0, bottom: cy + ch - 2.0 }, D2D1_ANTIALIAS_MODE_ALIASED);
         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        for s in ui.vault.ink.strokes.iter().chain(ui.vault.ink.active_stroke.iter()) {
-            self.draw_ink_polyline(dc, brush, rs, &s.points, cx, cy, 1.0, 1.0, hex(s.color_rgb, s.alpha), s.width);
+        for (i, s) in ui.vault.ink.strokes.iter().enumerate() {
+            let selected = ui.vault.ink.selected_strokes.contains(&i);
+            self.draw_ink_stroke(dc, brush, rs, s, cx, cy, 1.0, 1.0, selected);
+        }
+        if let Some(ref s) = ui.vault.ink.active_stroke {
+            self.draw_ink_stroke(dc, brush, rs, s, cx, cy, 1.0, 1.0, false);
+        }
+        if ui.vault.ink.lasso_poly.len() >= 2 {
+            let lasso_col = D2D1_COLOR_F { a: 0.72, ..theme.accent };
+            self.draw_ink_polyline(dc, brush, rs, &ui.vault.ink.lasso_poly, cx, cy, 1.0, 1.0, lasso_col, 1.6);
+        }
+        if let Some([bx, by, bw, bh]) = ui.vault.ink.selection_bounds() {
+            self.stroke_rounded(dc, brush, cx + bx, cy + by, bw, bh, 8.0, theme.accent, 1.5);
         }
         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
         dc.PopAxisAlignedClip();
 
-        let (dy1, dy2, dot_count, spec_rect, mut bx) = Self::sketch_dock_geometry(mx, mw, my, mh);
+        let has_sel = !ui.vault.ink.selected_strokes.is_empty();
+        let dock = Self::sketch_dock_geometry(mx, mw, my, mh, ui.vault.ink.recent_colors.len(), has_sel);
 
-        // Row 1: Curated Studio Palette Dots + Unlimited Continuous Rainbow Spectrum Strip
-        let mut sx = mx + 18.0;
-        for &rgb in INK_PALETTE.iter().take(dot_count) {
+        // Row 1: Rainbow Color Studio Orb + Recent Colors + Curated Swatches + Full Spectrum Strip
+        let [tx, ty, tw, th] = dock.color_toggle;
+        let orb_active = ui.vault.ink.show_color_studio || ui.hover_region == HitRegion::VaultInkColorToggle;
+        self.fill_rounded(dc, brush, tx, ty, tw, th, 7.0, if ui.vault.ink.show_color_studio { theme.accent_soft } else { theme.input_bg });
+        if orb_active {
+            self.stroke_rounded(dc, brush, tx, ty, tw, th, 7.0, theme.accent, 1.1);
+        }
+        dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        let ocx = tx + tw * 0.5;
+        let ocy = ty + th * 0.5;
+        for seg in 0..6u32 {
+            let ang = (seg as f32) * std::f32::consts::TAU / 6.0;
+            let rgb = slate_core::hsv_to_rgb((seg as f32) * 60.0, 0.9, 0.98);
+            brush.SetColor(&hex(rgb, 0.95));
+            dc.FillEllipse(&D2D1_ELLIPSE { point: pt(ocx + ang.cos() * 6.0, ocy + ang.sin() * 6.0), radiusX: 3.1, radiusY: 3.1 }, brush);
+        }
+        brush.SetColor(&hex(ui.vault.ink.color_rgb, 1.0));
+        dc.FillEllipse(&D2D1_ELLIPSE { point: pt(ocx, ocy), radiusX: 4.5, radiusY: 4.5 }, brush);
+        dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+
+        for (i, &rgb) in ui.vault.ink.recent_colors.iter().take(dock.recent_count).enumerate() {
+            let cxd = dock.recent_x0 + i as f32 * 22.0 + 10.0;
+            let cyd = dock.dy1 + 15.0;
             let active = ui.vault.ink.color_rgb == rgb;
-            let cxd = sx + 10.0;
-            let cyd = dy1 + 15.0;
+            let hov = ui.hover_region == HitRegion::VaultInkRecentColor(i);
             dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            if active {
+            if active || hov {
                 brush.SetColor(&theme.text);
                 dc.DrawEllipse(&D2D1_ELLIPSE { point: pt(cxd, cyd), radiusX: 9.2, radiusY: 9.2 }, brush, 1.5, None);
             }
@@ -1380,11 +1703,29 @@ impl ScreenPainter {
             brush.SetColor(&theme.border);
             dc.DrawEllipse(&D2D1_ELLIPSE { point: pt(cxd, cyd), radiusX: 6.4, radiusY: 6.4 }, brush, 0.7, None);
             dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
-            sx += 22.0;
         }
-        draw_spectrum_bar(dc, brush, spec_rect[0], spec_rect[1], spec_rect[2], spec_rect[3], theme.border);
+        if dock.recent_count > 0 && dock.swatch_count > 0 {
+            self.fill_rect(dc, brush, dock.swatch_x0 - 4.5, dock.dy1 + 6.0, 1.0, 18.0, theme.border_subtle);
+        }
+        for (i, &rgb) in INK_PALETTE.iter().take(dock.swatch_count).enumerate() {
+            let cxd = dock.swatch_x0 + i as f32 * 22.0 + 10.0;
+            let cyd = dock.dy1 + 15.0;
+            let active = ui.vault.ink.color_rgb == rgb;
+            let hov = ui.hover_region == HitRegion::VaultInkColor(i);
+            dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            if active || hov {
+                brush.SetColor(&theme.text);
+                dc.DrawEllipse(&D2D1_ELLIPSE { point: pt(cxd, cyd), radiusX: 9.2, radiusY: 9.2 }, brush, 1.5, None);
+            }
+            brush.SetColor(&hex(rgb, 1.0));
+            dc.FillEllipse(&D2D1_ELLIPSE { point: pt(cxd, cyd), radiusX: 6.4, radiusY: 6.4 }, brush);
+            brush.SetColor(&theme.border);
+            dc.DrawEllipse(&D2D1_ELLIPSE { point: pt(cxd, cyd), radiusX: 6.4, radiusY: 6.4 }, brush, 0.7, None);
+            dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+        }
+        draw_spectrum_bar(dc, brush, dock.spec_rect[0], dock.spec_rect[1], dock.spec_rect[2], dock.spec_rect[3], theme.border);
 
-        // Row 2: Tools (real Highlighter icon!) + Proportional Brush Thickness Dots + Snap + Paper + History + Actions
+        // Row 2: 7 Tools (Pen, Fountain, Pencil, Brush, Highlighter, Eraser, Lasso) + Tapered Size Wedge + Opacity + Snap + Paper + History + Actions
         let tools = [
             (0u8, IconKind::Sketch),
             (1, IconKind::FountainPen),
@@ -1392,54 +1733,91 @@ impl ScreenPainter {
             (3, IconKind::PaintBrush),
             (4, IconKind::Highlighter),
             (5, IconKind::Eraser),
+            (6, IconKind::Lasso),
         ];
         for (idx, icon) in tools {
+            let tx = dock.tool_x0 + idx as f32 * dock.tool_step;
             let active = ui.vault.ink.tool as u8 == idx;
             let hov = ui.hover_region == HitRegion::VaultInkTool(idx);
-            self.fill_rounded(dc, brush, bx, dy2, 28.0, 28.0, 7.0, if active { theme.accent_soft } else if hov { theme.surface_hover } else { theme.input_bg });
+            self.fill_rounded(dc, brush, tx, dock.dy2, dock.tool_w, 28.0, 7.0, if active { theme.accent_soft } else if hov { theme.surface_hover } else { theme.input_bg });
             if active {
-                self.stroke_rounded(dc, brush, bx, dy2, 28.0, 28.0, 7.0, theme.accent, 1.1);
+                self.stroke_rounded(dc, brush, tx, dock.dy2, dock.tool_w, 28.0, 7.0, theme.accent, 1.1);
             }
-            draw_icon(dc, brush, rs, icon, bx + 14.0, dy2 + 14.0, 13.5, if active { theme.accent } else { theme.text_secondary }, 1.35);
-            bx += 31.0;
+            draw_icon(dc, brush, rs, icon, tx + dock.tool_w * 0.5, dock.dy2 + 14.0, 13.0, if active { theme.accent } else { theme.text_secondary }, 1.35);
         }
-        bx += 6.0;
-        // 5 Visual Brush-Tip Size Dots (NO cryptic XS/S/M/L/XL letters!)
-        for (sid, rad) in [(0u8, 1.8f32), (1, 3.0), (2, 4.4), (3, 5.8), (4, 7.4)] {
-            let active = ui.vault.ink.stroke_size == sid;
-            let hov = ui.hover_region == HitRegion::VaultInkSize(sid);
-            self.fill_rounded(dc, brush, bx, dy2, 24.0, 28.0, 6.0, if active { theme.accent_soft } else if hov { theme.surface_hover } else { theme.input_bg });
-            if active {
-                self.stroke_rounded(dc, brush, bx, dy2, 24.0, 28.0, 6.0, theme.accent, 1.1);
-            }
-            dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            brush.SetColor(&if active { hex(ui.vault.ink.color_rgb, 1.0) } else { theme.text_secondary });
-            dc.FillEllipse(&D2D1_ELLIPSE { point: pt(bx + 12.0, dy2 + 14.0), radiusX: rad, radiusY: rad }, brush);
-            dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
-            bx += 26.0;
-        }
-        bx += 8.0;
+
+        // Tapered Size Wedge Slider
+        self.fill_rounded(dc, brush, dock.size_slider[0], dock.size_slider[1], dock.size_slider[2], dock.size_slider[3], 7.0, theme.input_bg);
+        let size_ratio = ((ui.vault.ink.size_px - 1.0) / 27.0).clamp(0.0, 1.0);
+        self.draw_tapered_size_slider(
+            dc,
+            brush,
+            dock.size_slider[0] + 7.0,
+            dock.size_slider[1] + 4.0,
+            dock.size_slider[2] - 14.0,
+            dock.size_slider[3] - 8.0,
+            size_ratio,
+            ui.vault.ink.color_rgb,
+            theme.border,
+            hex(0xFFFFFF, 1.0),
+        );
+
+        // Opacity Bar Slider
+        self.fill_rounded(dc, brush, dock.opacity_slider[0], dock.opacity_slider[1], dock.opacity_slider[2], dock.opacity_slider[3], 7.0, theme.input_bg);
+        draw_opacity_slider(
+            self,
+            dc,
+            brush,
+            [
+                dock.opacity_slider[0] + 5.0,
+                dock.opacity_slider[1] + 6.0,
+                dock.opacity_slider[2] - 10.0,
+                dock.opacity_slider[3] - 12.0,
+            ],
+            ui.vault.ink.color_rgb,
+            ui.vault.ink.alpha_mul,
+            theme.border,
+            false,
+        );
+
         let snap_bg = if ui.vault.ink.auto_shape { theme.accent_soft } else { theme.input_bg };
         let snap_fg = if ui.vault.ink.auto_shape { theme.accent } else { theme.text_secondary };
-        self.fill_rounded(dc, brush, bx, dy2, 48.0, 28.0, 7.0, snap_bg);
-        self.draw_ui_text(dc, brush, ui_small, "Snap", bx, dy2, bx + 48.0, dy2 + 28.0, snap_fg, DWRITE_TEXT_ALIGNMENT_CENTER);
-        bx += 52.0;
-        self.fill_rounded(dc, brush, bx, dy2, 54.0, 28.0, 7.0, theme.input_bg);
-        self.draw_ui_text(dc, brush, ui_small, "Paper", bx, dy2, bx + 54.0, dy2 + 28.0, theme.text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER);
-        bx += 58.0;
+        self.fill_rounded(dc, brush, dock.snap_rect[0], dock.snap_rect[1], dock.snap_rect[2], dock.snap_rect[3], 7.0, snap_bg);
+        self.draw_ui_text(dc, brush, ui_small, "Snap", dock.snap_rect[0], dock.snap_rect[1], dock.snap_rect[0] + dock.snap_rect[2], dock.snap_rect[1] + 28.0, snap_fg, DWRITE_TEXT_ALIGNMENT_CENTER);
 
-        for (bw, ico) in [(28.0, IconKind::Undo), (28.0, IconKind::Redo), (28.0, IconKind::Trash)] {
-            self.fill_rounded(dc, brush, bx, dy2, bw, 28.0, 7.0, theme.input_bg);
-            draw_icon(dc, brush, rs, ico, bx + bw * 0.5, dy2 + 14.0, 12.5, theme.text_secondary, 1.35);
-            bx += bw + 4.0;
+        self.fill_rounded(dc, brush, dock.paper_rect[0], dock.paper_rect[1], dock.paper_rect[2], dock.paper_rect[3], 7.0, theme.input_bg);
+        self.draw_ui_text(dc, brush, ui_small, "Paper", dock.paper_rect[0], dock.paper_rect[1], dock.paper_rect[0] + dock.paper_rect[2], dock.paper_rect[1] + 28.0, theme.text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+        for (rect, ico, col) in [
+            (dock.undo_rect, IconKind::Undo, theme.text_secondary),
+            (dock.redo_rect, IconKind::Redo, theme.text_secondary),
+            (dock.clear_rect, IconKind::Trash, theme.text_secondary),
+        ] {
+            self.fill_rounded(dc, brush, rect[0], rect[1], rect[2], rect[3], 7.0, theme.input_bg);
+            draw_icon(dc, brush, rs, ico, rect[0] + rect[2] * 0.5, rect[1] + 14.0, 12.0, col, 1.35);
+        }
+        if let Some(drect) = dock.del_sel_rect {
+            self.fill_rounded(dc, brush, drect[0], drect[1], drect[2], drect[3], 7.0, D2D1_COLOR_F { a: 0.14, ..theme.danger });
+            self.stroke_rounded(dc, brush, drect[0], drect[1], drect[2], drect[3], 7.0, theme.danger, 1.0);
+            draw_icon(dc, brush, rs, IconKind::Close, drect[0] + drect[2] * 0.5, drect[1] + 14.0, 11.5, theme.danger, 1.5);
         }
 
-        let ins_x = mx + mw - 102.0;
-        let can_x = ins_x - 62.0;
-        self.fill_rounded(dc, brush, can_x, dy2, 56.0, 28.0, 7.0, theme.input_bg);
-        self.draw_ui_text(dc, brush, ui_small, "Cancel", can_x, dy2, can_x + 56.0, dy2 + 28.0, theme.text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER);
-        self.fill_rounded(dc, brush, ins_x, dy2, 84.0, 28.0, 14.0, theme.accent);
-        self.draw_ui_text(dc, brush, ui_small, "Insert", ins_x, dy2, ins_x + 84.0, dy2 + 28.0, hex(0xFFFFFF, 1.0), DWRITE_TEXT_ALIGNMENT_CENTER);
+        self.fill_rounded(dc, brush, dock.cancel_rect[0], dock.cancel_rect[1], dock.cancel_rect[2], dock.cancel_rect[3], 7.0, theme.input_bg);
+        self.draw_ui_text(dc, brush, ui_small, "Cancel", dock.cancel_rect[0], dock.cancel_rect[1], dock.cancel_rect[0] + dock.cancel_rect[2], dock.cancel_rect[1] + 28.0, theme.text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER);
+        self.fill_rounded(dc, brush, dock.insert_rect[0], dock.insert_rect[1], dock.insert_rect[2], dock.insert_rect[3], 14.0, theme.accent);
+        self.draw_ui_text(dc, brush, ui_small, "Insert", dock.insert_rect[0], dock.insert_rect[1], dock.insert_rect[0] + dock.insert_rect[2], dock.insert_rect[1] + 28.0, hex(0xFFFFFF, 1.0), DWRITE_TEXT_ALIGNMENT_CENTER);
+
+        // Floating SV + Hue Color Studio Popover above Dock when toggled
+        if ui.vault.ink.show_color_studio {
+            let (panel, sv_rect, hue_rect) = Self::sketch_color_studio_rects(mx, my, mh);
+            self.fill_rounded(dc, brush, panel[0] + 2.0, panel[1] + 6.0, panel[2], panel[3], 12.0, theme.shadow);
+            self.fill_rounded(dc, brush, panel[0], panel[1], panel[2], panel[3], 12.0, theme.overlay_bg);
+            self.stroke_rounded(dc, brush, panel[0], panel[1], panel[2], panel[3], 12.0, theme.overlay_border, 1.0);
+            self.draw_top_glass_rim(dc, brush, panel[0], panel[1], panel[2], 12.0);
+            let readout = format!("Custom Color  •  #{:06X}", ui.vault.ink.color_rgb);
+            self.draw_ui_text(dc, brush, ui_micro, &readout, panel[0] + 12.0, panel[1] + 6.0, panel[0] + panel[2] - 12.0, panel[1] + 24.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
+            draw_hsv_color_plane(self, dc, brush, sv_rect, hue_rect, ui.vault.ink.hsv_h, ui.vault.ink.hsv_s, ui.vault.ink.hsv_v, theme.border);
+        }
     }
 
     pub(crate) unsafe fn draw_image_lightbox_bitmap(
@@ -1681,60 +2059,78 @@ impl ScreenPainter {
 
         if ui.overlay == OverlayKind::SketchModal {
             let (mx, my, mw, mh, cx, cy, cw, ch) = Self::sketch_modal_bounds(width, height);
+            if ui.vault.ink.show_color_studio {
+                let (panel, sv_rect, hue_rect) = Self::sketch_color_studio_rects(mx, my, mh);
+                if hit_in(x, y, panel) {
+                    if hit_in(x, y, sv_rect) {
+                        return Some(HitRegion::VaultInkSvSquare);
+                    }
+                    if hit_in(x, y, hue_rect) {
+                        return Some(HitRegion::VaultInkHueBar);
+                    }
+                    return Some(HitRegion::OverlayBody);
+                }
+            }
             if x >= mx && x <= mx + mw && y >= my && y <= my + mh {
-                let (dy1, dy2, dot_count, spec_rect, mut bx) = Self::sketch_dock_geometry(mx, mw, my, mh);
-                if y >= dy1 && y <= dy1 + 30.0 {
-                    let mut sx = mx + 18.0;
-                    for ci in 0..dot_count {
+                let has_sel = !ui.vault.ink.selected_strokes.is_empty();
+                let dock = Self::sketch_dock_geometry(mx, mw, my, mh, ui.vault.ink.recent_colors.len(), has_sel);
+                if y >= dock.dy1 && y <= dock.dy1 + 30.0 {
+                    if hit_in(x, y, dock.color_toggle) {
+                        return Some(HitRegion::VaultInkColorToggle);
+                    }
+                    for ri in 0..dock.recent_count {
+                        let sx = dock.recent_x0 + ri as f32 * 22.0;
+                        if x >= sx && x <= sx + 21.0 {
+                            return Some(HitRegion::VaultInkRecentColor(ri));
+                        }
+                    }
+                    for ci in 0..dock.swatch_count {
+                        let sx = dock.swatch_x0 + ci as f32 * 22.0;
                         if x >= sx && x <= sx + 21.0 {
                             return Some(HitRegion::VaultInkColor(ci));
                         }
-                        sx += 22.0;
                     }
-                    if x >= spec_rect[0] && x <= spec_rect[0] + spec_rect[2] && y >= spec_rect[1] - 2.0 && y <= spec_rect[1] + spec_rect[3] + 2.0 {
+                    if x >= dock.spec_rect[0] && x <= dock.spec_rect[0] + dock.spec_rect[2] && y >= dock.spec_rect[1] - 2.0 && y <= dock.spec_rect[1] + dock.spec_rect[3] + 2.0 {
                         return Some(HitRegion::VaultInkSpectrum);
                     }
                 }
-                if y >= dy2 && y <= dy2 + 30.0 {
-                    let ins_x = mx + mw - 102.0;
-                    let can_x = ins_x - 62.0;
-                    if x >= ins_x && x <= ins_x + 84.0 {
+                if y >= dock.dy2 && y <= dock.dy2 + 30.0 {
+                    if hit_in(x, y, dock.insert_rect) {
                         return Some(HitRegion::VaultInkEmbed);
                     }
-                    if x >= can_x && x <= can_x + 56.0 {
+                    if hit_in(x, y, dock.cancel_rect) {
                         return Some(HitRegion::VaultInkCancel);
                     }
-                    for t in 0u8..6 {
-                        if x >= bx && x <= bx + 28.0 {
+                    for t in 0u8..7 {
+                        let tx = dock.tool_x0 + t as f32 * dock.tool_step;
+                        if x >= tx && x <= tx + dock.tool_w {
                             return Some(HitRegion::VaultInkTool(t));
                         }
-                        bx += 31.0;
                     }
-                    bx += 6.0;
-                    for s in 0u8..5 {
-                        if x >= bx && x <= bx + 24.0 {
-                            return Some(HitRegion::VaultInkSize(s));
-                        }
-                        bx += 26.0;
+                    if hit_in(x, y, dock.size_slider) {
+                        return Some(HitRegion::VaultInkSizeSlider);
                     }
-                    bx += 8.0;
-                    if x >= bx && x <= bx + 48.0 {
+                    if hit_in(x, y, dock.opacity_slider) {
+                        return Some(HitRegion::VaultInkOpacitySlider);
+                    }
+                    if hit_in(x, y, dock.snap_rect) {
                         return Some(HitRegion::VaultInkShapeToggle);
                     }
-                    bx += 52.0;
-                    if x >= bx && x <= bx + 54.0 {
+                    if hit_in(x, y, dock.paper_rect) {
                         return Some(HitRegion::VaultInkPaper);
                     }
-                    bx += 58.0;
-                    if x >= bx && x <= bx + 28.0 {
+                    if hit_in(x, y, dock.undo_rect) {
                         return Some(HitRegion::VaultInkUndo);
                     }
-                    bx += 32.0;
-                    if x >= bx && x <= bx + 28.0 {
+                    if hit_in(x, y, dock.redo_rect) {
                         return Some(HitRegion::VaultInkRedo);
                     }
-                    bx += 32.0;
-                    if x >= bx && x <= bx + 28.0 {
+                    if let Some(dr) = dock.del_sel_rect {
+                        if hit_in(x, y, dr) {
+                            return Some(HitRegion::VaultInkSelectionDelete);
+                        }
+                    }
+                    if hit_in(x, y, dock.clear_rect) {
                         return Some(HitRegion::VaultInkClear);
                     }
                 }
@@ -1930,26 +2326,33 @@ impl ScreenPainter {
                 }
             }
             PopoverKind::PdfColorPicker => {
-                let [px, py, pw, ph] = Self::pdf_color_picker_bounds(&m, width);
+                let ([px, py, pw, ph], sv_rect, hue_rect, op_rect) =
+                    Self::pdf_picker_plane_rects(&m, width);
                 if x >= px && x <= px + pw && y >= py && y <= py + ph {
-                    let gx0 = px + 18.0;
-                    let gy0 = py + 36.0;
-                    if x >= gx0 && x <= gx0 + 216.0 && y >= gy0 && y <= gy0 + 90.0 {
-                        let c = ((x - gx0) / 36.0).floor() as isize;
-                        let r = ((y - gy0) / 30.0).floor() as isize;
-                        if (0..6).contains(&c) && (0..3).contains(&r) {
-                            let idx = (r * 6 + c) as usize;
-                            if idx < INK_PALETTE.len() {
-                                return Some(HitRegion::PdfPickerSwatch(idx));
+                    if hit_in(x, y, sv_rect) {
+                        return Some(HitRegion::PdfSvSquare);
+                    }
+                    if hit_in(x, y, hue_rect) {
+                        return Some(HitRegion::PdfHueBar);
+                    }
+                    if hit_in(x, y, op_rect) {
+                        return Some(HitRegion::PdfOpacityBar);
+                    }
+                    if y >= py + 166.0 && y <= py + 190.0 {
+                        for i in 0..6 {
+                            let cx = px + 24.0 + i as f32 * 38.0;
+                            if (x - cx).abs() <= 13.0 {
+                                return Some(HitRegion::PdfRecentColor(i));
                             }
                         }
                     }
-                    let sx = px + 14.0;
-                    let sy = py + 142.0;
-                    let sw = pw - 28.0;
-                    let sh = 48.0;
-                    if x >= sx && x <= sx + sw && y >= sy && y <= sy + sh {
-                        return Some(HitRegion::PdfSpectrumPick);
+                    if y >= py + 208.0 && y <= py + 234.0 {
+                        for i in 0..6 {
+                            let cx = px + 24.0 + i as f32 * 38.0;
+                            if (x - cx).abs() <= 13.0 {
+                                return Some(HitRegion::PdfPickerSwatch(i));
+                            }
+                        }
                     }
                     return Some(HitRegion::OverlayBody);
                 }

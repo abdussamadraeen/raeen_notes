@@ -30,9 +30,12 @@ pub use diff_engine::{diff_engines, myers_line_diff, DiffKind, DiffRow};
 pub use display_map::{detect_fold_region, DisplayMap, FoldKind, FoldRegion};
 pub use history_tree::{CoalesceKind, HistoryEntry, HistoryNode, HistoryTree};
 pub use ink_model::{
-    catmull_rom_cubics, decode_ink_json, encode_ink_json, hsv_to_rgb, point_to_segment_dist_sq,
-    recognize_and_snap_shape, spectrum_bar_pick, stroke_hits_point, InkStroke, InkTool,
-    PaperStyle, StrokeInertia, INK_PALETTE_RGB,
+    catmull_rom_cubics, compute_velocity_widths, decode_ink_json, encode_ink_json,
+    erase_stroke_split, hsv_to_rgb, lasso_select_indices, optimize_stroke_with_widths,
+    pencil_grain_dots, point_to_segment_dist_sq, recognize_and_snap_shape, rgb_to_hsv,
+    spectrum_bar_pick, split_polyline_by_eraser, streamline_point, stroke_hits_point,
+    stroke_ribbon_polygon, sv_square_pick, InkStroke, InkTool, PaperStyle, Spring,
+    StrokeInertia, INK_PALETTE_RGB,
 };
 pub use json_mini::Json;
 pub use macro_recorder::{MacroOp, MacroRecorder};

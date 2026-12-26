@@ -67,14 +67,21 @@ pub struct PdfTabState {
     pub zoom: f32,
     pub tool: PdfTool,
     pub color_rgb: u32,
-    /// 0 = Fine, 1 = Medium, 2 = Thick (Samsung Notes / Paint-style stroke weight).
-    pub stroke_size: u8,
-    /// Xournal++ freehand shape snapping (lines, circles, rectangles).
+    pub hsv_h: f32,
+    pub hsv_s: f32,
+    pub hsv_v: f32,
+    pub recent_colors: Vec<u32>,
+    /// Continuous nib thickness in PDF points (`1.0..=18.0`).
+    pub size_pt: f32,
+    /// Continuous stroke/rect opacity multiplier (`0.15..=1.0`).
+    pub opacity: f32,
+    /// Xournal++ freehand shape snapping (lines, circles, rectangles, triangles).
     pub auto_shape: bool,
     /// Vector annotation layer indexed by 0-based page number.
     pub annots: HashMap<u32, Vec<PdfAnnot>>,
     pub redo_stack: HashMap<u32, Vec<PdfAnnot>>,
     pub active_annot: Option<(u32, PdfAnnot)>,
+    pub last_erase_pt: Option<(u32, f32, f32)>,
     pub current_page: u32,
     pub dirty_annots: bool,
 }
@@ -104,6 +111,8 @@ impl PdfTabState {
             page_sizes.push(sz);
         }
 
+        let col = 0xDC2626;
+        let (h, s, v) = slate_core::rgb_to_hsv(col);
         let mut st = Self {
             path: abs,
             doc_hash,
@@ -111,17 +120,43 @@ impl PdfTabState {
             page_sizes,
             zoom: 1.15,
             tool: PdfTool::Hand,
-            color_rgb: 0xDC2626,
-            stroke_size: 1,
+            color_rgb: col,
+            hsv_h: h,
+            hsv_s: s,
+            hsv_v: v,
+            recent_colors: vec![0xDC2626, 0x2563EB, 0x16A34A, 0xF59E0B, 0x9333EA, 0x18181B],
+            size_pt: 2.6,
+            opacity: 1.0,
             auto_shape: true,
             annots: HashMap::new(),
             redo_stack: HashMap::new(),
             active_annot: None,
+            last_erase_pt: None,
             current_page: 0,
             dirty_annots: false,
         };
         st.load_sidecar_annots();
         Ok(st)
+    }
+
+    pub fn set_color_rgb(&mut self, rgb: u32) {
+        self.color_rgb = rgb & 0x00FF_FFFF;
+        let (h, s, v) = slate_core::rgb_to_hsv(self.color_rgb);
+        if s > 0.02 && v > 0.02 {
+            self.hsv_h = h;
+        }
+        self.hsv_s = s;
+        self.hsv_v = v;
+        self.recent_colors.retain(|&c| c != self.color_rgb);
+        self.recent_colors.insert(0, self.color_rgb);
+        self.recent_colors.truncate(6);
+    }
+
+    pub fn set_hsv(&mut self, h: f32, s: f32, v: f32) {
+        self.hsv_h = h.rem_euclid(360.0);
+        self.hsv_s = s.clamp(0.0, 1.0);
+        self.hsv_v = v.clamp(0.0, 1.0);
+        self.color_rgb = slate_core::hsv_to_rgb(self.hsv_h, self.hsv_s, self.hsv_v);
     }
 
     pub fn annot_store_path(&self) -> PathBuf {
@@ -257,41 +292,45 @@ impl PdfTabState {
 
     pub fn begin_draw(&mut self, page_idx: u32, px_pt: f32, py_pt: f32) {
         self.current_page = page_idx;
+        let w_base = self.size_pt.clamp(1.0, 18.0);
+        let op = self.opacity.clamp(0.15, 1.0);
         match self.tool {
             PdfTool::Hand => {}
             PdfTool::Eraser => {
-                self.erase_near(page_idx, px_pt, py_pt);
+                self.last_erase_pt = Some((page_idx, px_pt, py_pt));
+                self.erase_segment(page_idx, px_pt, py_pt, px_pt, py_pt);
             }
             PdfTool::Pen => {
-                let w = match self.stroke_size { 0 => 1.4, 2 => 4.8, _ => 2.5 };
+                self.set_color_rgb(self.color_rgb);
                 self.active_annot = Some((
                     page_idx,
                     PdfAnnot::Stroke {
                         color_rgb: self.color_rgb,
-                        width_pt: w,
-                        alpha: 1.0,
+                        width_pt: w_base,
+                        alpha: op,
                         points: vec![(px_pt, py_pt)],
                     },
                 ));
             }
             PdfTool::Highlight => {
-                let w = match self.stroke_size { 0 => 10.0, 2 => 24.0, _ => 15.0 };
+                self.set_color_rgb(self.color_rgb);
                 self.active_annot = Some((
                     page_idx,
                     PdfAnnot::Stroke {
                         color_rgb: self.color_rgb,
-                        width_pt: w,
-                        alpha: 0.30,
+                        width_pt: (w_base * 4.5).clamp(8.0, 36.0),
+                        alpha: (0.30 * op).clamp(0.10, 0.70),
                         points: vec![(px_pt, py_pt)],
                     },
                 ));
             }
             PdfTool::Rect => {
+                self.set_color_rgb(self.color_rgb);
                 self.active_annot = Some((
                     page_idx,
                     PdfAnnot::Rect {
                         color_rgb: self.color_rgb,
-                        alpha: 0.25,
+                        alpha: (0.25 * op).clamp(0.08, 0.70),
                         filled: true,
                         x0: px_pt,
                         y0: py_pt,
@@ -305,7 +344,13 @@ impl PdfTabState {
 
     pub fn move_draw(&mut self, page_idx: u32, px_pt: f32, py_pt: f32) {
         if self.tool == PdfTool::Eraser {
-            self.erase_near(page_idx, px_pt, py_pt);
+            let (ax, ay) = self
+                .last_erase_pt
+                .filter(|&(p, _, _)| p == page_idx)
+                .map(|(_, x, y)| (x, y))
+                .unwrap_or((px_pt, py_pt));
+            self.erase_segment(page_idx, ax, ay, px_pt, py_pt);
+            self.last_erase_pt = Some((page_idx, px_pt, py_pt));
             return;
         }
         if let Some((ap, ref mut annot)) = self.active_annot {
@@ -316,11 +361,16 @@ impl PdfTabState {
                 PdfAnnot::Stroke { points, .. } => {
                     if let Some(&(lx, ly)) = points.last() {
                         let d2 = (px_pt - lx) * (px_pt - lx) + (py_pt - ly) * (py_pt - ly);
-                        if d2 < 2.2 * 2.2 {
+                        if d2 < 2.0 * 2.0 {
                             return;
                         }
                     }
-                    points.push((px_pt, py_pt));
+                    let stabilized = if let Some(&prev) = points.last() {
+                        slate_core::streamline_point(prev, (px_pt, py_pt), 0.35)
+                    } else {
+                        (px_pt, py_pt)
+                    };
+                    points.push(stabilized);
                 }
                 PdfAnnot::Rect { x1, y1, .. } => {
                     *x1 = px_pt;
@@ -331,6 +381,7 @@ impl PdfTabState {
     }
 
     pub fn end_draw(&mut self) {
+        self.last_erase_pt = None;
         if let Some((pg, mut annot)) = self.active_annot.take() {
             if let PdfAnnot::Stroke { ref mut points, .. } = annot {
                 if self.tool == PdfTool::Pen && self.auto_shape && points.len() >= 5 {
@@ -354,20 +405,39 @@ impl PdfTabState {
         }
     }
 
-    fn erase_near(&mut self, page_idx: u32, px_pt: f32, py_pt: f32) {
+    fn erase_segment(&mut self, page_idx: u32, ax: f32, ay: f32, bx: f32, by: f32) {
+        let base_r = (self.size_pt * 2.0).clamp(8.0, 24.0);
         if let Some(list) = self.annots.get_mut(&page_idx) {
-            let before = list.len();
-            list.retain(|a| match a {
-                PdfAnnot::Stroke { points, .. } => {
-                    !slate_core::stroke_hits_point(points, px_pt, py_pt, 12.0)
+            let mut changed = false;
+            let mut next = Vec::with_capacity(list.len());
+            for a in list.drain(..) {
+                match a {
+                    PdfAnnot::Stroke { color_rgb, width_pt, alpha, points } => {
+                        let r = base_r + width_pt * 0.45;
+                        if let Some(frags) = slate_core::split_polyline_by_eraser(&points, &[], ax, ay, bx, by, r) {
+                            changed = true;
+                            for (pts, _) in frags {
+                                next.push(PdfAnnot::Stroke { color_rgb, width_pt, alpha, points: pts });
+                            }
+                        } else if slate_core::stroke_hits_point(&points, bx, by, r) {
+                            changed = true;
+                        } else {
+                            next.push(PdfAnnot::Stroke { color_rgb, width_pt, alpha, points });
+                        }
+                    }
+                    PdfAnnot::Rect { color_rgb, alpha, filled, x0, y0, x1, y1 } => {
+                        let (minx, maxx) = (x0.min(x1) - 6.0, x0.max(x1) + 6.0);
+                        let (miny, maxy) = (y0.min(y1) - 6.0, y0.max(y1) + 6.0);
+                        if bx >= minx && bx <= maxx && by >= miny && by <= maxy {
+                            changed = true;
+                        } else {
+                            next.push(PdfAnnot::Rect { color_rgb, alpha, filled, x0, y0, x1, y1 });
+                        }
+                    }
                 }
-                PdfAnnot::Rect { x0, y0, x1, y1, .. } => {
-                    let (minx, maxx) = (x0.min(*x1) - 6.0, x0.max(*x1) + 6.0);
-                    let (miny, maxy) = (y0.min(*y1) - 6.0, y0.max(*y1) + 6.0);
-                    !(px_pt >= minx && px_pt <= maxx && py_pt >= miny && py_pt <= maxy)
-                }
-            });
-            if list.len() != before {
+            }
+            *list = next;
+            if changed {
                 self.dirty_annots = true;
                 self.save_sidecar_annots();
             }
