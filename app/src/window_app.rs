@@ -5638,14 +5638,10 @@ impl WindowState {
                     HitRegion::Tab(i) | HitRegion::TabClose(i) => Some(i),
                     _ => None,
                 };
-                let mut items = vec![
-                    ContextMenuItem { action_id: "new_tab", label: "New tab", shortcut: "Ctrl+N", danger: false },
-                    ContextMenuItem { action_id: "new_scratch", label: "New Jot tab (auto-saved)", shortcut: "Ctrl+Shift+N", danger: false },
-                    ContextMenuItem { action_id: "toggle_split", label: if self.ui.split_mode == SplitMode::None { "Split view" } else { "Close split view" }, shortcut: "Ctrl+Alt+S", danger: false },
-                ];
-                if let Some(ti) = tab_opt {
-                    items.push(ContextMenuItem { action_id: "---", label: "", shortcut: "", danger: false });
-                    items.push(ContextMenuItem { action_id: "close_tab", label: "Close tab", shortcut: "Ctrl+W", danger: false });
+                let items = if let Some(ti) = tab_opt {
+                    let mut items = vec![
+                        ContextMenuItem { action_id: "close_tab", label: "Close tab", shortcut: "Ctrl+W", danger: false },
+                    ];
                     if self.tabs.len() > 1 {
                         items.push(ContextMenuItem { action_id: "close_others", label: "Close other tabs", shortcut: "", danger: false });
                     }
@@ -5665,24 +5661,31 @@ impl WindowState {
                             danger: false,
                         });
                     }
-                }
-                items.push(ContextMenuItem { action_id: "---", label: "", shortcut: "", danger: false });
-                items.push(ContextMenuItem {
-                    action_id: "toggle_vtabs",
-                    label: if self.ui.vertical_tabs { "Turn off vertical tabs" } else { "Turn on vertical tabs" },
-                    shortcut: "Ctrl+Alt+V",
-                    danger: false,
-                });
-                items.push(ContextMenuItem {
-                    action_id: "toggle_vault",
-                    label: if self.ui.vault.open { "Hide folders sidebar" } else { "Show folders sidebar" },
-                    shortcut: "Ctrl+\\",
-                    danger: false,
-                });
-                items.push(ContextMenuItem { action_id: "---", label: "", shortcut: "", danger: false });
-                items.push(ContextMenuItem { action_id: "toggle_source", label: "Toggle Source / Clean", shortcut: "Ctrl+Alt+M", danger: false });
-                items.push(ContextMenuItem { action_id: "cycle_theme", label: "Switch Theme", shortcut: "Ctrl+Shift+T", danger: false });
-                items.push(ContextMenuItem { action_id: "save", label: "Save", shortcut: "Ctrl+S", danger: false });
+                    items
+                } else {
+                    vec![
+                        ContextMenuItem { action_id: "new_tab", label: "New tab", shortcut: "Ctrl+N", danger: false },
+                        ContextMenuItem { action_id: "new_scratch", label: "New Jot tab (auto-saved)", shortcut: "Ctrl+Shift+N", danger: false },
+                        ContextMenuItem { action_id: "toggle_split", label: if self.ui.split_mode == SplitMode::None { "Split view" } else { "Close split view" }, shortcut: "Ctrl+Alt+S", danger: false },
+                        ContextMenuItem { action_id: "---", label: "", shortcut: "", danger: false },
+                        ContextMenuItem {
+                            action_id: "toggle_vtabs",
+                            label: if self.ui.vertical_tabs { "Turn off vertical tabs" } else { "Turn on vertical tabs" },
+                            shortcut: "Ctrl+Alt+V",
+                            danger: false,
+                        },
+                        ContextMenuItem {
+                            action_id: "toggle_vault",
+                            label: if self.ui.vault.open { "Hide folders sidebar" } else { "Show folders sidebar" },
+                            shortcut: "Ctrl+\\",
+                            danger: false,
+                        },
+                        ContextMenuItem { action_id: "---", label: "", shortcut: "", danger: false },
+                        ContextMenuItem { action_id: "toggle_source", label: "Toggle Source / Clean", shortcut: "Ctrl+Alt+M", danger: false },
+                        ContextMenuItem { action_id: "cycle_theme", label: "Switch Theme", shortcut: "Ctrl+Shift+T", danger: false },
+                        ContextMenuItem { action_id: "save", label: "Save", shortcut: "Ctrl+S", danger: false },
+                    ]
+                };
                 self.ui.context_menu = ContextMenuState {
                     open: true,
                     x,
