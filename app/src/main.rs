@@ -50,6 +50,9 @@ fn ensure_console_if_needed() {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
+        if send_request(r#"{"cmd":"focus"}"#).is_ok() {
+            return;
+        }
         let _ = window_app::run_gui(Vec::new());
         return;
     }

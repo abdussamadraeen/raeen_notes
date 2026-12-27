@@ -246,6 +246,7 @@ pub const PALETTE_COMMANDS: &[PaletteItem] = &[
     PaletteItem { id: "zoom_out", label: "Zoom Out", shortcut: "Ctrl+-" },
     PaletteItem { id: "zoom_reset", label: "Reset Zoom", shortcut: "Ctrl+0" },
     PaletteItem { id: "shortcuts", label: "Keyboard Shortcuts", shortcut: "F1" },
+    PaletteItem { id: "exit_app", label: "Exit Raeen Notes (Close Stickies & Quit)", shortcut: "" },
 ];
 
 #[derive(Clone, Debug)]

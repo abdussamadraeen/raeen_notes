@@ -50,25 +50,29 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F3, VK_F5, VK_HOME, VK_LEFT,
     VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
-use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, ShellExecuteW, HDROP};
+use windows::Win32::UI::Shell::{
+    DragAcceptFiles, DragFinish, DragQueryFileW, ShellExecuteW, Shell_NotifyIconW, HDROP,
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement, IsZoomed, KillTimer, LoadCursorW,
-    LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage,
-    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
-    HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW,
-    IDC_HAND, IDC_IBEAM, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDNO, IDYES,
-    IMAGE_ICON, LR_SHARED, MB_ICONQUESTION,
-    MB_YESNOCANCEL, MSG, NCCALCSIZE_PARAMS, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SM_CXICON,
-    SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CXSMICON, SM_CYSIZEFRAME, SW_MAXIMIZE, SW_RESTORE,
-    SW_SHOW, SW_SHOWNORMAL,
-    WINDOWPLACEMENT,
-    WM_CHAR, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_HOTKEY,
-    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
-    WM_NCMOUSELEAVE, WM_NCRBUTTONUP, WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
+    GetWindowPlacement, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, LoadImageW,
+    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage,
+    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON, HTBOTTOM, HTBOTTOMLEFT,
+    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
+    IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDNO,
+    IDYES, IMAGE_ICON, LR_SHARED, MB_ICONQUESTION, MB_YESNOCANCEL, MF_SEPARATOR, MF_STRING, MSG,
+    NCCALCSIZE_PARAMS, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SM_CXICON, SM_CXPADDEDBORDER,
+    SM_CXSIZEFRAME, SM_CXSMICON, SM_CYSIZEFRAME, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW,
+    SW_SHOWMAXIMIZED, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    WINDOWPLACEMENT, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
+    WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_HOTKEY, WM_IME_COMPOSITION,
+    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE,
+    WM_NCRBUTTONUP, WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN,
     WM_TIMER, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX,
     WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_THICKFRAME,
 };
@@ -90,7 +94,10 @@ use crate::media_store::{
 use crate::note_chrome::{filter_slash_options, filter_wikilinks};
 use crate::pdf_export::export_note_to_pdf;
 use crate::screen_painter::{rich_link_at_line_byte, BlockKind, RichHitResult, ScreenPainter};
-use crate::sticky_win::{default_sticky_note_path, StickyWinManager, WM_APP_STICKY_SAVED};
+use crate::sticky_win::{
+    default_sticky_note_path, load_saved_stickies, save_saved_stickies, StickyWinManager,
+    WM_APP_STICKY_CHANGED, WM_APP_STICKY_CLOSED, WM_APP_STICKY_SAVED, WM_APP_TRAY,
+};
 use crate::storage_dir::{AppPaths, AppSettings, SessionState, SessionTab};
 use crate::theme::ThemeKind;
 use crate::vault_store::{local_now_parts, VaultStore};
@@ -173,6 +180,8 @@ struct WindowState {
     vault: VaultStore,
     voice: VoiceMemo,
     sticky_wins: StickyWinManager,
+    tray_icon: HICON,
+    tray_added: bool,
 }
 
 pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
@@ -360,10 +369,14 @@ pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
         vault,
         voice: VoiceMemo::new(),
         sticky_wins: StickyWinManager::new(),
+        tray_icon: icon_sm,
+        tray_added: false,
     });
 
     let had_cli_files = !initial_files.is_empty();
     state.restore_session();
+    state.restore_saved_stickies();
+    state.ensure_tray_icon();
     for path in initial_files {
         state.open_path(&path, true, None);
     }
@@ -623,6 +636,24 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_APP_IPC => { st.drain_ipc(); LRESULT(0) }
         WM_APP_INDEX_CHUNK => { st.drain_index_chunks(); LRESULT(0) }
         WM_APP_STICKY_SAVED => { st.on_sticky_saved(); LRESULT(0) }
+        WM_APP_STICKY_CHANGED => { st.persist_sticky_notes(); LRESULT(0) }
+        WM_APP_STICKY_CLOSED => {
+            st.sticky_wins.prune_closed();
+            st.persist_sticky_notes();
+            if !unsafe { IsWindowVisible(hwnd).as_bool() } && !st.sticky_wins.has_open() {
+                st.exit_entire_app();
+            }
+            LRESULT(0)
+        }
+        WM_APP_TRAY => {
+            let ev = lparam.0 as u32;
+            match ev {
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => st.show_and_focus_main_window(),
+                WM_RBUTTONUP | WM_CONTEXTMENU => st.show_tray_context_menu(),
+                _ => {}
+            }
+            LRESULT(0)
+        }
         WM_DROPFILES => {
             let hdrop = HDROP(wparam.0 as *mut _);
             let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
@@ -920,23 +951,27 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_CLOSE => {
-            if st.anim_running {
-                st.anim_running = false;
-                set_winmm_timer_period(false);
+            if st.sticky_wins.has_open() {
+                if st.anim_running {
+                    st.anim_running = false;
+                    set_winmm_timer_period(false);
+                }
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_CARET);
+                    let _ = KillTimer(Some(hwnd), TIMER_ANIM);
+                    let _ = ReleaseCapture();
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+                st.persist_all_before_exit();
+                st.persist_sticky_notes();
+                st.ensure_tray_icon();
+            } else {
+                st.exit_entire_app();
             }
-            unsafe {
-                let _ = KillTimer(Some(hwnd), TIMER_CARET);
-                let _ = KillTimer(Some(hwnd), TIMER_ANIM);
-                let _ = KillTimer(Some(hwnd), TIMER_WATCH);
-                let _ = KillTimer(Some(hwnd), TIMER_WAL);
-                let _ = ReleaseCapture();
-            }
-            st.sticky_wins.close_all();
-            st.persist_all_before_exit();
-            unsafe { let _ = DestroyWindow(hwnd); }
             LRESULT(0)
         }
         WM_DESTROY => {
+            st.remove_tray_icon();
             unsafe {
                 let _ = UnregisterHotKey(Some(hwnd), HOTKEY_QUICK_CAPTURE);
                 PostQuitMessage(0);
@@ -4383,10 +4418,18 @@ impl WindowState {
     }
 
     fn reload_tab_from_disk(&mut self, path: &Path) {
+        let target_idx = self
+            .tabs
+            .iter()
+            .position(|t| t.path.as_deref() == Some(path))
+            .unwrap_or_else(|| self.editing_tab_idx());
+        if target_idx >= self.tabs.len() {
+            return;
+        }
         if let Ok(loaded) = load_file(path) {
             let le = loaded.engine.detect_line_ending();
             let doc_id = {
-                let tab = self.active_tab_mut();
+                let tab = &mut self.tabs[target_idx];
                 let prev_cursor = tab.cursor.min(loaded.engine.len_bytes());
                 tab.engine = loaded.engine;
                 tab.history.reset(tab.engine.clone(), prev_cursor, "Reload");
@@ -5291,6 +5334,7 @@ impl WindowState {
             "zoom_out" => self.zoom_by(-1.0),
             "zoom_reset" => self.set_font_size(15.5),
             "shortcuts" => self.open_overlay(OverlayKind::Shortcuts),
+            "exit_app" => self.exit_entire_app(),
             "vault_toggle" => self.toggle_vault(),
             "vertical_tabs" => self.toggle_vertical_tabs(),
             "focus_mode" => {
@@ -5551,10 +5595,7 @@ impl WindowState {
         match cmd {
             "ping" => r#"{"ok":true,"app":"slate","version":"0.2.0"}"#.to_owned(),
             "focus" => {
-                unsafe {
-                    let _ = ShowWindow(self.hwnd, if IsZoomed(self.hwnd).as_bool() { SW_MAXIMIZE } else { SW_RESTORE });
-                    let _ = SetForegroundWindow(self.hwnd);
-                }
+                self.show_and_focus_main_window();
                 r#"{"ok":true}"#.to_owned()
             }
             "status" => {
@@ -5599,7 +5640,7 @@ impl WindowState {
                 let focus = v.get("focus").and_then(|x| x.as_bool()).unwrap_or(true);
                 let line = v.get("line").and_then(|x| x.as_u64()).map(|n| n as usize);
                 self.open_path(Path::new(path_s), focus, line);
-                if focus { unsafe { let _ = SetForegroundWindow(self.hwnd); } }
+                if focus { self.show_and_focus_main_window(); }
                 r#"{"ok":true}"#.to_owned()
             }
             "read" => {
@@ -5787,10 +5828,7 @@ impl WindowState {
     }
 
     fn open_quick_capture_from_hotkey(&mut self) {
-        unsafe {
-            let _ = ShowWindow(self.hwnd, if IsZoomed(self.hwnd).as_bool() { SW_MAXIMIZE } else { SW_RESTORE });
-            let _ = SetForegroundWindow(self.hwnd);
-        }
+        self.show_and_focus_main_window();
         self.ui.overlay = OverlayKind::QuickCapture;
         self.ui.overlay_input.clear();
         self.ui.vault.search_focused = false;
@@ -7285,9 +7323,14 @@ impl WindowState {
 
     fn open_desktop_sticky_for_active(&mut self) {
         let tab_idx = self.editing_tab_idx();
+        let len_bytes = self.tabs[tab_idx].engine.len_bytes();
+        if len_bytes > 2 * 1024 * 1024 {
+            self.show_toast("Note too large for desktop sticky (>2 MB)");
+            return;
+        }
         let (path_opt, title, body) = {
             let t = &self.tabs[tab_idx];
-            (t.path.clone(), t.title.clone(), t.engine.slice_to_string(0, t.engine.len_bytes().min(128 * 1024)))
+            (t.path.clone(), t.title.clone(), t.engine.slice_to_string(0, len_bytes))
         };
         if let Some(ref p) = path_opt {
             if self.tabs[tab_idx].is_dirty() {
@@ -7300,16 +7343,175 @@ impl WindowState {
     fn open_desktop_sticky_for_note(&mut self, abs_path: Option<PathBuf>, title: String, initial_body: String) {
         let file_path = abs_path.unwrap_or_else(|| {
             let p = default_sticky_note_path(&self.vault.vault_root);
-            let _ = std::fs::write(&p, initial_body.as_bytes());
+            let _ = slate_core::save_file_atomic(&p, &initial_body);
             p
         });
         let display_title = title.trim_end_matches(".md").trim_end_matches(".txt").to_owned();
         match self.sticky_wins.open_note(self.hwnd, file_path, display_title, initial_body) {
             Ok(_) => {
+                self.ensure_tray_icon();
+                self.persist_sticky_notes();
                 let _ = self.refresh_vault(false);
-                self.show_toast("Pinned desktop Sticky Note");
+                self.show_toast("Pinned to Desktop (stays open when window closes)");
             }
             Err(e) => self.show_toast(e),
+        }
+    }
+
+    fn create_new_desktop_sticky(&mut self) {
+        let p = default_sticky_note_path(&self.vault.vault_root);
+        let title = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Sticky Note")
+            .to_owned();
+        let _ = slate_core::save_file_atomic(&p, "");
+        self.open_desktop_sticky_for_note(Some(p), title, String::new());
+    }
+
+    fn restore_saved_stickies(&mut self) {
+        let items = load_saved_stickies(&self.paths.sticky_file);
+        for item in items {
+            let p = PathBuf::from(&item.file_path);
+            if !p.exists() {
+                continue;
+            }
+            let Ok(body) = std::fs::read_to_string(&p) else {
+                continue;
+            };
+            let _ = self.sticky_wins.open_note_with_opts(
+                self.hwnd,
+                p,
+                item.title.clone(),
+                body,
+                Some(&item),
+                false,
+            );
+        }
+    }
+
+    fn persist_sticky_notes(&mut self) {
+        let snap = self.sticky_wins.snapshot();
+        save_saved_stickies(&self.paths.sticky_file, &snap);
+    }
+
+    fn show_and_focus_main_window(&mut self) {
+        unsafe {
+            let cmd = if IsZoomed(self.hwnd).as_bool() {
+                SW_SHOWMAXIMIZED
+            } else if IsIconic(self.hwnd).as_bool() {
+                SW_RESTORE
+            } else {
+                SW_SHOWNORMAL
+            };
+            let _ = ShowWindow(self.hwnd, cmd);
+            let _ = SetForegroundWindow(self.hwnd);
+            SetTimer(Some(self.hwnd), TIMER_CARET, 530, None);
+            SetTimer(Some(self.hwnd), TIMER_WATCH, 2000, None);
+        }
+        self.ui.focused = true;
+        self.ui.caret_visible = true;
+        self.request_redraw();
+    }
+
+    fn ensure_tray_icon(&mut self) {
+        if self.tray_added {
+            return;
+        }
+        let mut nid = NOTIFYICONDATAW::default();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = self.hwnd;
+        nid.uID = 1;
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid.uCallbackMessage = WM_APP_TRAY;
+        nid.hIcon = self.tray_icon;
+        let tip = "Raeen Notes — Desktop Stickies";
+        for (i, ch) in tip.encode_utf16().take(nid.szTip.len() - 1).enumerate() {
+            nid.szTip[i] = ch;
+        }
+        if unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool() {
+            self.tray_added = true;
+        }
+    }
+
+    fn remove_tray_icon(&mut self) {
+        if !self.tray_added {
+            return;
+        }
+        let mut nid = NOTIFYICONDATAW::default();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = self.hwnd;
+        nid.uID = 1;
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
+        self.tray_added = false;
+    }
+
+    fn show_tray_context_menu(&mut self) {
+        let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
+            return;
+        };
+        let has_stickies = self.sticky_wins.has_open();
+        unsafe {
+            let _ = AppendMenuW(menu, MF_STRING, 1, w!("Open Raeen Notes"));
+            let _ = AppendMenuW(menu, MF_STRING, 2, w!("New Desktop Sticky Note"));
+            if has_stickies {
+                let _ = AppendMenuW(menu, MF_STRING, 3, w!("Pin All Stickies on Top"));
+                let _ = AppendMenuW(menu, MF_STRING, 4, w!("Send Stickies to Wallpaper"));
+            }
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(menu, MF_STRING, 5, w!("Exit Raeen Notes"));
+
+            let _ = SetForegroundWindow(self.hwnd);
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let cmd = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_NONOTIFY,
+                pt.x,
+                pt.y,
+                Some(0),
+                self.hwnd,
+                None,
+            );
+            let _ = DestroyMenu(menu);
+            let _ = PostMessageW(Some(self.hwnd), 0, WPARAM(0), LPARAM(0));
+            match cmd.0 {
+                1 => self.show_and_focus_main_window(),
+                2 => self.create_new_desktop_sticky(),
+                3 => {
+                    self.sticky_wins.set_all_topmost(true);
+                    self.persist_sticky_notes();
+                }
+                4 => {
+                    self.sticky_wins.set_all_topmost(false);
+                    self.persist_sticky_notes();
+                }
+                5 => self.exit_entire_app(),
+                _ => {}
+            }
+        }
+    }
+
+    fn exit_entire_app(&mut self) {
+        self.persist_sticky_notes();
+        if self.anim_running {
+            self.anim_running = false;
+            set_winmm_timer_period(false);
+        }
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_CARET);
+            let _ = KillTimer(Some(self.hwnd), TIMER_ANIM);
+            let _ = KillTimer(Some(self.hwnd), TIMER_WATCH);
+            let _ = KillTimer(Some(self.hwnd), TIMER_WAL);
+            let _ = ReleaseCapture();
+        }
+        self.sticky_wins.close_all();
+        self.persist_all_before_exit();
+        self.remove_tray_icon();
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
         }
     }
 
