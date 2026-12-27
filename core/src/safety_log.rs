@@ -94,6 +94,13 @@ impl SafetyLog {
             fs::create_dir_all(parent)?;
         }
         let existed = path.exists() && path.metadata().map(|m| m.len() >= 16).unwrap_or(false);
+        let next_seq = if existed {
+            Self::replay(path)
+                .map(|r| (r.records_replayed as u64) + 1)
+                .unwrap_or(1)
+        } else {
+            1
+        };
         let mut file = OpenOptions::new()
             .create(true)
             .read(true)
@@ -106,7 +113,7 @@ impl SafetyLog {
             file.write_all(&hdr)?;
             file.flush()?;
         }
-        Ok(Self { file, seq: 1 })
+        Ok(Self { file, seq: next_seq })
     }
 
     pub fn rewrite_snapshot(path: &Path, doc_path: Option<&str>, text: &TextEngine) -> io::Result<Self> {

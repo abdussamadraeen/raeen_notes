@@ -794,8 +794,14 @@ pub fn load_winrt_pdf(pdf_path: &Path) -> Result<PdfDocument, String> {
         .canonicalize()
         .unwrap_or_else(|_| pdf_path.to_path_buf());
     let clean = abs.to_string_lossy();
-    let clean = clean.strip_prefix(r"\\?\").unwrap_or(&clean);
-    let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(clean))
+    let owned_clean: String = if let Some(unc) = clean.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(local) = clean.strip_prefix(r"\\?\") {
+        local.to_owned()
+    } else {
+        clean.into_owned()
+    };
+    let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(owned_clean.as_str()))
         .map_err(|e| format!("open PDF failed: {e}"))?
         .join()
         .map_err(|e| format!("load PDF failed: {e}"))?;
@@ -939,15 +945,22 @@ pub fn save_annotated_pdf_incremental(
     let orig = fs::read(src_pdf).map_err(|e| format!("read source PDF failed: {e}"))?;
     let text = String::from_utf8_lossy(&orig);
 
-    // Locate previous startxref + classic trailer /Size & /Root
+    // Locate previous startxref + verify classic xref table (reject PDF 1.5+ /XRef streams!).
     let prev_xref = find_last_startxref(&text)
         .ok_or("PDF uses an unsupported xref layout; annotations remain safely saved in Slate.")?;
+    if !text.get(prev_xref..).map(|s| s.trim_start().starts_with("xref")).unwrap_or(false) {
+        return Err("PDF uses PDF 1.5+ xref streams; annotations remain safely saved in Slate.".to_owned());
+    }
     let trailer_pos = text
         .rfind("trailer")
         .ok_or("PDF uses PDF 1.5+ xref streams; annotations remain safely saved in Slate.")?;
     let trailer_slice = &text[trailer_pos..];
-    let orig_size = parse_dict_int(trailer_slice, "/Size")
-        .ok_or("Could not read PDF /Size")? as u32;
+    let orig_size_i64 = parse_dict_int(trailer_slice, "/Size")
+        .ok_or("Could not read PDF /Size")?;
+    if orig_size_i64 <= 0 || orig_size_i64 > 10_000_000 {
+        return Err("Unsupported PDF /Size in trailer.".to_owned());
+    }
+    let orig_size = orig_size_i64 as u32;
     let root_ref = parse_dict_ref(trailer_slice, "/Root")
         .ok_or("Could not read PDF /Root")?;
 
@@ -1008,7 +1021,7 @@ pub fn save_annotated_pdf_incremental(
         let Some(orig_page_dict) = extract_obj_dict(&text, page_obj_id) else {
             continue;
         };
-        let mut annot_refs_str = extract_existing_annots(&orig_page_dict);
+        let mut annot_refs_str = extract_existing_annots(&text, &orig_page_dict);
 
         for a in items {
             let (annot_obj_str, ap_stream_obj) = match a {
@@ -1258,14 +1271,23 @@ pub fn save_annotated_pdf_incremental(
     );
 
     let tmp = dst_pdf.with_extension("pdf.tmp");
-    fs::write(&tmp, &out).map_err(|e| format!("write temp PDF failed: {e}"))?;
-    fs::rename(&tmp, dst_pdf).map_err(|e| format!("finalize PDF failed: {e}"))?;
+    if let Err(e) = fs::write(&tmp, &out) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write temp PDF failed: {e}"));
+    }
+    fs::rename(&tmp, dst_pdf).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("finalize PDF failed: {e}")
+    })?;
     Ok(total_written)
 }
 
 fn json_num(j: &Json) -> Option<f32> {
     match j {
-        Json::Num(n) => Some(*n as f32),
+        Json::Num(n) => {
+            let v = *n as f32;
+            v.is_finite().then_some(v)
+        }
         Json::Int(i) => Some(*i as f32),
         _ => None,
     }
@@ -1285,13 +1307,82 @@ fn find_last_startxref(text: &str) -> Option<usize> {
     rest.split_whitespace().next()?.parse::<usize>().ok()
 }
 
+fn is_pdf_delim_or_ws(b: u8) -> bool {
+    b.is_ascii_whitespace()
+        || matches!(b, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%')
+}
+
+/// Finds `key` (e.g. `"/Rotate"`, `"/Annots"`) at PDF dictionary token boundary, skipping literal strings.
+fn find_pdf_key(s: &str, key: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let kb = key.as_bytes();
+    let mut i = 0usize;
+    let mut paren_depth = 0usize;
+    while i < b.len() {
+        if b[i] == b'\\' && paren_depth > 0 {
+            i = (i + 2).min(b.len());
+            continue;
+        }
+        if b[i] == b'(' {
+            paren_depth += 1;
+            i += 1;
+            continue;
+        }
+        if b[i] == b')' && paren_depth > 0 {
+            paren_depth -= 1;
+            i += 1;
+            continue;
+        }
+        if paren_depth == 0 && b[i..].starts_with(kb) {
+            let after_ok = i + kb.len() == b.len() || is_pdf_delim_or_ws(b[i + kb.len()]);
+            if after_ok {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_matching_bracket(s: &str, open_idx: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    if b.get(open_idx) != Some(&b'[') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut i = open_idx;
+    while i < b.len() {
+        if b[i] == b'\\' && paren_depth > 0 {
+            i = (i + 2).min(b.len());
+            continue;
+        }
+        if b[i] == b'(' {
+            paren_depth += 1;
+        } else if b[i] == b')' && paren_depth > 0 {
+            paren_depth -= 1;
+        } else if paren_depth == 0 {
+            if b[i] == b'[' {
+                depth += 1;
+            } else if b[i] == b']' {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 fn parse_dict_int(s: &str, key: &str) -> Option<i64> {
-    let i = s.find(key)?;
+    let i = find_pdf_key(s, key)?;
     s[i + key.len()..].split_whitespace().next()?.parse().ok()
 }
 
 fn parse_dict_ref(s: &str, key: &str) -> Option<(u32, u32)> {
-    let i = s.find(key)?;
+    let i = find_pdf_key(s, key)?;
     let mut it = s[i + key.len()..].split_whitespace();
     let id = it.next()?.parse::<u32>().ok()?;
     let gen_num = it.next()?.parse::<u32>().ok()?;
@@ -1358,10 +1449,11 @@ fn walk_pages_node(text: &str, node_id: u32, out: &mut Vec<(u32, u32)>, depth: u
     let Some(dict) = extract_obj_dict(text, node_id) else {
         return;
     };
-    if let Some(ks) = dict.find("/Kids") {
-        if let Some(lb) = dict[ks..].find('[') {
-            if let Some(rb) = dict[ks + lb..].find(']') {
-                let kids_s = &dict[ks + lb + 1..ks + lb + rb];
+    if let Some(ks) = find_pdf_key(&dict, "/Kids") {
+        if let Some(lb_rel) = dict[ks + 5..].find('[') {
+            let lb = ks + 5 + lb_rel;
+            if let Some(rb) = find_matching_bracket(&dict, lb) {
+                let kids_s = &dict[lb + 1..rb];
                 let toks: Vec<&str> = kids_s.split_whitespace().collect();
                 let mut i = 0;
                 while i + 2 < toks.len() {
@@ -1370,7 +1462,9 @@ fn walk_pages_node(text: &str, node_id: u32, out: &mut Vec<(u32, u32)>, depth: u
                             (toks[i].parse::<u32>(), toks[i + 1].parse::<u32>())
                         {
                             if let Some(child) = extract_obj_dict(text, id) {
-                                if child.contains("/Kids") && child.contains("/Type /Pages") {
+                                if find_pdf_key(&child, "/Kids").is_some()
+                                    && (child.contains("/Type /Pages") || child.contains("/Type/Pages"))
+                                {
                                     walk_pages_node(text, id, out, depth + 1);
                                 } else {
                                     out.push((id, gen_num));
@@ -1387,22 +1481,73 @@ fn walk_pages_node(text: &str, node_id: u32, out: &mut Vec<(u32, u32)>, depth: u
     }
 }
 
-fn extract_existing_annots(page_dict: &str) -> Vec<String> {
+fn extract_obj_body(text: &str, obj_id: u32) -> Option<String> {
+    let needle = format!("{obj_id} 0 obj");
+    let mut search_from = 0usize;
+    let mut found = None;
+    while let Some(pos) = text[search_from..].find(&needle) {
+        let abs = search_from + pos;
+        let ok_prev = abs == 0
+            || matches!(
+                text.as_bytes()[abs - 1],
+                b'\n' | b'\r' | b' ' | b'\t'
+            );
+        if ok_prev {
+            found = Some(abs);
+        }
+        search_from = abs + needle.len();
+    }
+    let start = found?;
+    let body = &text[start + needle.len()..];
+    let end = body.find("endobj")?;
+    Some(body[..end].trim().to_owned())
+}
+
+fn parse_indirect_ref_end(rest: &str) -> Option<(u32, usize)> {
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
+    let id_s = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() { i += 1; }
+    let id = rest[id_s..i].parse::<u32>().ok()?;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
+    let gen_s = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() { i += 1; }
+    let _gen = rest[gen_s..i].parse::<u32>().ok()?;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
+    if bytes.get(i) == Some(&b'R') && (i + 1 == bytes.len() || is_pdf_delim_or_ws(bytes[i + 1])) {
+        Some((id, i + 1))
+    } else {
+        None
+    }
+}
+
+fn extract_existing_annots(text: &str, page_dict: &str) -> Vec<String> {
     let mut refs = Vec::new();
-    if let Some(pos) = page_dict.find("/Annots") {
-        if let Some(lb) = page_dict[pos..].find('[') {
-            if let Some(rb) = page_dict[pos + lb..].find(']') {
-                let inner = &page_dict[pos + lb + 1..pos + lb + rb];
-                let toks: Vec<&str> = inner.split_whitespace().collect();
-                let mut i = 0;
-                while i + 2 < toks.len() {
-                    if toks[i + 2] == "R" {
-                        refs.push(format!("{} {} R", toks[i], toks[i + 1]));
-                        i += 3;
-                    } else {
-                        i += 1;
-                    }
-                }
+    let Some(pos) = find_pdf_key(page_dict, "/Annots") else {
+        return refs;
+    };
+    let rest = &page_dict[pos + 7..];
+    let trimmed = rest.trim_start();
+    let array_body = if let Some(lb_rel) = trimmed.starts_with('[').then_some(0) {
+        find_matching_bracket(trimmed, lb_rel).map(|rb| trimmed[1..rb].to_owned())
+    } else if let Some((id, _)) = parse_indirect_ref_end(rest) {
+        extract_obj_body(text, id).and_then(|body| {
+            let b = body.trim();
+            find_matching_bracket(b, 0).map(|rb| b[1..rb].to_owned())
+        })
+    } else {
+        None
+    };
+    if let Some(inner) = array_body {
+        let toks: Vec<&str> = inner.split_whitespace().collect();
+        let mut i = 0;
+        while i + 2 < toks.len() {
+            if toks[i + 2] == "R" {
+                refs.push(format!("{} {} R", toks[i], toks[i + 1]));
+                i += 3;
+            } else {
+                i += 1;
             }
         }
     }
@@ -1410,15 +1555,23 @@ fn extract_existing_annots(page_dict: &str) -> Vec<String> {
 }
 
 fn replace_or_insert_annots(page_dict: &str, refs_joined: &str) -> String {
-    if let Some(pos) = page_dict.find("/Annots") {
-        if let Some(lb) = page_dict[pos..].find('[') {
-            if let Some(rb) = page_dict[pos + lb..].find(']') {
+    if let Some(pos) = find_pdf_key(page_dict, "/Annots") {
+        let rest = &page_dict[pos + 7..];
+        let ws = rest.len() - rest.trim_start().len();
+        if rest[ws..].starts_with('[') {
+            if let Some(rb) = find_matching_bracket(page_dict, pos + 7 + ws) {
                 let mut s = String::new();
                 s.push_str(&page_dict[..pos]);
                 s.push_str(&format!("/Annots [{refs_joined}]"));
-                s.push_str(&page_dict[pos + lb + rb + 1..]);
+                s.push_str(&page_dict[rb + 1..]);
                 return s;
             }
+        } else if let Some((_, end_rel)) = parse_indirect_ref_end(rest) {
+            let mut s = String::new();
+            s.push_str(&page_dict[..pos]);
+            s.push_str(&format!("/Annots [{refs_joined}]"));
+            s.push_str(&page_dict[pos + 7 + end_rel..]);
+            return s;
         }
     }
     if let Some(end) = page_dict.rfind(">>") {
@@ -1431,23 +1584,27 @@ fn replace_or_insert_annots(page_dict: &str, refs_joined: &str) -> String {
 }
 
 fn replace_or_insert_rotate(page_dict: &str, rot: u16) -> String {
-    if let Some(pos) = page_dict.find("/Rotate") {
+    if let Some(pos) = find_pdf_key(page_dict, "/Rotate") {
         let rest = &page_dict[pos + 7..];
-        let mut end = pos + 7;
         let bytes = rest.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
+        let num_s = i;
         while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'-') {
             i += 1;
         }
-        end += i;
-        let mut s = String::new();
-        s.push_str(&page_dict[..pos]);
-        s.push_str(&format!("/Rotate {rot}"));
-        s.push_str(&page_dict[end..]);
-        return s;
+        if i > num_s {
+            let orig_deg = rest[num_s..i].parse::<i32>().unwrap_or(0);
+            let combined = (orig_deg + rot as i32).rem_euclid(360);
+            let end = pos + 7 + i;
+            let mut s = String::new();
+            s.push_str(&page_dict[..pos]);
+            s.push_str(&format!("/Rotate {combined}"));
+            s.push_str(&page_dict[end..]);
+            return s;
+        }
     }
     if let Some(end) = page_dict.rfind(">>") {
         let mut s = String::new();
@@ -1467,8 +1624,17 @@ fn pdf_escape_winansi(s: &str) -> String {
             ')' => out.push_str("\\)"),
             '\r' => {}
             '\n' => out.push_str("\\n"),
+            '\u{20AC}' => out.push_str("\\200"), // Euro
+            '\u{2013}' => out.push_str("\\226"), // en-dash
+            '\u{2014}' => out.push_str("\\227"), // em-dash
+            '\u{2018}' => out.push_str("\\221"),
+            '\u{2019}' => out.push_str("\\222"),
+            '\u{201C}' => out.push_str("\\223"),
+            '\u{201D}' => out.push_str("\\224"),
+            '\u{2022}' => out.push_str("\\225"), // bullet
+            '\u{2026}' => out.push_str("\\205"), // ellipsis
             c if (' '..='~').contains(&c) => out.push(c),
-            c if (c as u32) <= 0xFF => out.push_str(&format!("\\{:03o}", c as u32)),
+            c if (0xA0..=0xFF).contains(&(c as u32)) => out.push_str(&format!("\\{:03o}", c as u32)),
             _ => out.push('?'),
         }
     }
@@ -1510,8 +1676,9 @@ mod tests {
 
     #[test]
     fn incremental_pdf_save_preserves_original_bytes() {
-        let base_pdf = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\nxref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \ntrailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n190\n%%EOF\n";
+        let base_pdf = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\nxref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \ntrailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n186\n%%EOF\n";
         let dir = std::env::temp_dir().join(format!("slate_pdf_inc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
         let _ = fs::create_dir_all(&dir);
         let src = dir.join("orig.pdf");
         let dst = dir.join("out.pdf");
@@ -1548,14 +1715,14 @@ mod tests {
         assert!(saved_s.contains("/BM /Multiply"));
         assert!(saved_s.contains("/IT /HighlightInk"));
         assert!(saved_s.contains(" c\n"), "smooth Catmull-Rom cubic Bezier operator missing");
-        assert!(saved_s.contains("/Prev 190"));
+        assert!(saved_s.contains("/Prev 186"));
         assert!(saved_s.contains("/Annots [5 0 R 7 0 R]"));
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn incremental_pdf_save_writes_freetext_and_rotate() {
-        let base_pdf = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\nxref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \ntrailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n190\n%%EOF\n";
+        let base_pdf = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\nxref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \ntrailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n186\n%%EOF\n";
         let dir = std::env::temp_dir().join(format!("slate_pdf_ft_{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let src = dir.join("orig.pdf");
@@ -1592,6 +1759,72 @@ mod tests {
             let (rx, ry) = disp_to_unrot_pt(dx, dy, 612.0, 792.0, rot);
             assert!((rx - 123.5).abs() < 0.001 && (ry - 456.25).abs() < 0.001);
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incremental_pdf_save_preserves_indirect_annots_mediabox_and_rotates() {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let objs = [
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+            "3 0 obj\n<< /Type/Page /Parent 2 0 R /Annots 4 0 R /MediaBox [0 0 612 792] /Rotate 90 >>\nendobj\n",
+            "4 0 obj\n[99 0 R]\nendobj\n",
+        ];
+        let mut offsets = Vec::new();
+        for o in objs {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(o.as_bytes());
+        }
+        let xref_off = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+        for off in offsets {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n", objs.len() + 1).as_bytes());
+
+        let dir = std::env::temp_dir().join(format!("slate_pdf_ind_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let src = dir.join("orig.pdf");
+        let dst = dir.join("out.pdf");
+        fs::write(&src, &pdf).unwrap();
+
+        let mut annots = HashMap::new();
+        annots.insert(
+            0u32,
+            vec![PdfAnnot::Text {
+                color_rgb: 0x111111,
+                font_pt: 12.0,
+                alpha: 1.0,
+                x_pt: 50.0,
+                y_pt: 50.0,
+                w_pt: 150.0,
+                text: "Note \u{2014} \u{20AC}100".to_owned(),
+            }],
+        );
+        let mut rots = HashMap::new();
+        rots.insert(0u32, 90u16);
+        let n = save_annotated_pdf_incremental(&src, &dst, &[(612.0, 792.0)], &annots, &rots).unwrap();
+        assert_eq!(n, 1);
+
+        let saved = fs::read_to_string(&dst).unwrap();
+        assert!(saved.contains("/MediaBox [0 0 612 792]"), "indirect /Annots must not corrupt /MediaBox");
+        assert!(saved.contains("/Annots [99 0 R "), "existing indirect /Annots ref must be preserved");
+        assert!(saved.contains("/Rotate 180"), "90 + 90 should compose to /Rotate 180");
+
+        // Nested inline dict inside /Annots must keep trailing keys intact.
+        let nested_dict = "<< /Type /Page /Annots [<< /Subtype /Text /AP << /N 7 0 R >> >>] /MediaBox [0 0 612 792] >>";
+        let replaced = replace_or_insert_annots(nested_dict, "10 0 R");
+        assert!(replaced.contains("/MediaBox [0 0 612 792]"));
+        assert!(replaced.contains("/Annots [10 0 R]"));
+
+        // Reject PDF 1.5+ /XRef object cleanly instead of writing malformed xref.
+        let xref_stream_pdf = b"%PDF-1.5\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n10 0 obj\n<< /Type /XRef /Size 11 >>\nstream\n\nendstream\nendobj\nstartxref\n56\n%%EOF\n";
+        let xsrc = dir.join("xref_stream.pdf");
+        fs::write(&xsrc, xref_stream_pdf).unwrap();
+        assert!(save_annotated_pdf_incremental(&xsrc, &dst, &[(612.0, 792.0)], &annots, &HashMap::new()).is_err());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

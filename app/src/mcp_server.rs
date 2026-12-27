@@ -451,6 +451,9 @@ fn execute_tool(name: &str, args: Option<&Json>) -> Result<String, String> {
                 replace_all(&mut engine, &old, &text, SearchOptions::default())?
             } else if let Some(s1) = get_u64("start_line") {
                 let e1 = get_u64("end_line").unwrap_or(s1);
+                if e1 < s1 {
+                    return Err("start_line must be <= end_line".into());
+                }
                 let total = engine.line_count();
                 let s0 = (s1 as usize).saturating_sub(1).min(total.saturating_sub(1));
                 let e0 = (e1 as usize).saturating_sub(1).min(total.saturating_sub(1));
@@ -646,11 +649,12 @@ fn execute_tool(name: &str, args: Option<&Json>) -> Result<String, String> {
             let raw_p = get_str("path").ok_or("missing path")?;
             let line1 = get_u64("line").ok_or("missing 1-based line")? as usize;
             let (_, _, mut store) = VaultStore::open_configured();
-            let p = if Path::new(&raw_p).is_absolute() {
+            let cand = if Path::new(&raw_p).is_absolute() {
                 Path::new(&raw_p).to_path_buf()
             } else {
                 store.vault_root.join(&raw_p)
             };
+            let p = slate_core::verify_inside_vault(&store.vault_root, &cand)?;
             let done = store.toggle_task(&p, line1.saturating_sub(1))?;
             let mut m = Json::obj();
             m.insert("ok".into(), Json::Bool(true));

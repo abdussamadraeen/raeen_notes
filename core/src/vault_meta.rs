@@ -357,7 +357,9 @@ pub fn set_frontmatter_field(text: &str, key: &str, value: Option<&str>) -> Stri
         return format!("---{eol}{key}: {val}{eol}---{eol}{text}");
     }
 
-    let end_rel = lines.iter().skip(1).position(|l| l.trim() == "---").unwrap();
+    let Some(end_rel) = lines.iter().skip(1).position(|l| l.trim() == "---") else {
+        return text.to_owned();
+    };
     let fm_end = end_rel + 1;
     let mut fm_lines: Vec<String> = Vec::new();
     let mut replaced = false;

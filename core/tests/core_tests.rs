@@ -749,3 +749,76 @@ fn shared_themes_commands_ink_rich_doc_and_vault_fs() {
     assert_eq!(&exp_eng.to_string_full()[s3..e3], "(\"alpha\")");
 }
 
+#[test]
+fn security_and_robustness_regressions() {
+    // Path traversal, UNC, drive prefix, and reserved folder rejections
+    assert!(slate_core::sanitize_vault_rel("../etc", false).is_err());
+    assert!(slate_core::sanitize_vault_rel("a\\..\\b", false).is_err());
+    assert!(slate_core::sanitize_vault_rel("C:\\evil", false).is_err());
+    assert!(slate_core::sanitize_vault_rel("//server/share", false).is_err());
+    assert!(slate_core::sanitize_vault_rel("bad\nname", false).is_err());
+
+    let tmp_vault = std::env::temp_dir().join(format!("slate_sec_reg_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_vault);
+    std::fs::create_dir_all(tmp_vault.join("assets")).unwrap();
+    std::fs::write(tmp_vault.join("assets").join("ok.png"), b"OK").unwrap();
+
+    assert!(slate_core::create_folder_rel(&tmp_vault, "", ".trash").is_err());
+    assert!(slate_core::create_folder_rel(&tmp_vault, "", "assets").is_err());
+    assert!(slate_core::create_folder_rel(&tmp_vault, "../outside", "Dir").is_err());
+    assert!(slate_core::create_note_file(&tmp_vault, ".trash", "Hack", "hi").is_err());
+    assert!(slate_core::create_note_file(&tmp_vault, "assets", "Hack", "hi").is_err());
+    assert!(slate_core::create_note_file(&tmp_vault, "../outside", "Hack", "hi").is_err());
+
+    // resolve_note_asset blocks UNC, drive-absolute, root, and parent traversal
+    for bad in [
+        r"\\server\share\leak.png",
+        "//server/share/leak.png",
+        r"C:\Windows\win.ini",
+        "../../secret.png",
+    ] {
+        let res = slate_core::resolve_note_asset(None, &tmp_vault, bad);
+        assert!(res.ends_with(".invalid-asset"), "expected invalid asset for {bad}, got {res:?}");
+    }
+    let valid_asset = slate_core::resolve_note_asset(None, &tmp_vault, "assets/ok.png");
+    assert!(valid_asset.ends_with("ok.png"));
+
+    // delete_folder_rel moves folders into .trash preserving non-md assets & avoiding collisions
+    let f1 = slate_core::create_folder_rel(&tmp_vault, "", "Proj").unwrap();
+    std::fs::write(tmp_vault.join("Proj").join("diagram.bin"), b"BIN1").unwrap();
+    slate_core::delete_folder_rel(&tmp_vault, &f1).unwrap();
+    assert!(!tmp_vault.join("Proj").exists());
+    assert_eq!(std::fs::read(tmp_vault.join(".trash").join("Proj").join("diagram.bin")).unwrap(), b"BIN1");
+
+    let f2 = slate_core::create_folder_rel(&tmp_vault, "", "Proj").unwrap();
+    std::fs::write(tmp_vault.join("Proj").join("diagram.bin"), b"BIN2").unwrap();
+    slate_core::delete_folder_rel(&tmp_vault, &f2).unwrap();
+    assert!(tmp_vault.join(".trash").join("Proj 2").join("diagram.bin").exists());
+
+    // trash_note_file + restore_note_file preserve non-.md extensions (.txt)
+    let txt_note = tmp_vault.join("plain.txt");
+    std::fs::write(&txt_note, "plain text note").unwrap();
+    let trashed_txt = slate_core::trash_note_file(&tmp_vault, &txt_note).unwrap();
+    assert_eq!(trashed_txt.extension().and_then(|e| e.to_str()), Some("txt"));
+    let restored_txt = slate_core::restore_note_file(&tmp_vault, &trashed_txt).unwrap();
+    assert_eq!(restored_txt.extension().and_then(|e| e.to_str()), Some("txt"));
+    assert_eq!(std::fs::read_to_string(&restored_txt).unwrap(), "plain text note");
+    let _ = std::fs::remove_dir_all(&tmp_vault);
+
+    // json_mini recursion depth guard prevents stack overflow DoS
+    let deep_arr = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    assert!(slate_core::Json::parse(&deep_arr).is_err());
+    let deep_obj = format!("{}1{}", "{\"a\":".repeat(200), "}".repeat(200));
+    assert!(slate_core::Json::parse(&deep_obj).is_err());
+    let ok_nested = format!("{}42{}", "[".repeat(32), "]".repeat(32));
+    assert!(slate_core::Json::parse(&ok_nested).is_ok());
+
+    // rich_doc & vault_meta UTF-8 boundary and malformed frontmatter safety
+    let (_s, _e, rep, _, _) = slate_core::toggle_inline_wrap_text("😀**hi**", 1, 8, "**");
+    assert!(!rep.is_empty());
+    let tbl_doc = slate_core::parse_rich_doc("| 😀 | β |\n| --- | --- |\n| 1 | 2 |\n");
+    assert!(slate_core::rich_doc_to_json(&tbl_doc).contains("table_row"));
+    let unclosed = slate_core::set_frontmatter_field("---\nunclosed: true\nhello", "tag", Some("ok"));
+    assert!(unclosed.contains("hello"));
+}
+

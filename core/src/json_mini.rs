@@ -100,7 +100,7 @@ impl Json {
             bytes: input.as_bytes(),
             pos: 0,
         };
-        let v = p.parse_value()?;
+        let v = p.parse_value(0)?;
         p.skip_ws();
         if p.pos != p.bytes.len() {
             return Err("trailing characters in JSON".to_owned());
@@ -155,12 +155,17 @@ impl<'a> Parser<'a> {
         Some(b)
     }
 
-    fn parse_value(&mut self) -> Result<Json, String> {
+    const MAX_JSON_DEPTH: usize = 128;
+
+    fn parse_value(&mut self, depth: usize) -> Result<Json, String> {
+        if depth > Self::MAX_JSON_DEPTH {
+            return Err("JSON nesting depth exceeded".to_owned());
+        }
         self.skip_ws();
         match self.peek() {
             Some(b'"') => Ok(Json::Str(self.parse_string()?)),
-            Some(b'{') => self.parse_object(),
-            Some(b'[') => self.parse_array(),
+            Some(b'{') => self.parse_object(depth + 1),
+            Some(b'[') => self.parse_array(depth + 1),
             Some(b't') => {
                 self.expect(b"true")?;
                 Ok(Json::Bool(true))
@@ -254,7 +259,7 @@ impl<'a> Parser<'a> {
         u16::from_str_radix(s, 16).map_err(|_| "invalid hex escape".to_owned())
     }
 
-    fn parse_object(&mut self) -> Result<Json, String> {
+    fn parse_object(&mut self, depth: usize) -> Result<Json, String> {
         self.bump();
         let mut map = BTreeMap::new();
         self.skip_ws();
@@ -269,7 +274,7 @@ impl<'a> Parser<'a> {
             if self.bump() != Some(b':') {
                 return Err("expected ':' in JSON object".to_owned());
             }
-            let val = self.parse_value()?;
+            let val = self.parse_value(depth)?;
             map.insert(key, val);
             self.skip_ws();
             match self.bump() {
@@ -280,7 +285,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_array(&mut self) -> Result<Json, String> {
+    fn parse_array(&mut self, depth: usize) -> Result<Json, String> {
         self.bump();
         let mut items = Vec::new();
         self.skip_ws();
@@ -289,7 +294,7 @@ impl<'a> Parser<'a> {
             return Ok(Json::Arr(items));
         }
         loop {
-            items.push(self.parse_value()?);
+            items.push(self.parse_value(depth)?);
             self.skip_ws();
             match self.bump() {
                 Some(b',') => continue,

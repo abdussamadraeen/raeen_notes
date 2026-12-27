@@ -1,18 +1,17 @@
 pub mod jni_sys;
 
-use std::fs;
 use std::path::Path;
 
 use jni_sys::{jboolean, jbyteArray, jclass, jint, jstring, JNIEnv};
 use slate_core::{
     clean_markdown_text, commands_registry_json, create_folder_rel, create_note_file,
-    empty_trash_dir, find_all, format_media_embed, move_note_to_folder, parse_media_attrs,
-    parse_rich_doc, rename_folder_rel, resolve_wikilink, restore_note_file, rich_doc_to_json,
-    save_asset_dedup, save_file_atomic, scan_vault, seed_welcome_vault, set_frontmatter_field,
-    set_note_meta_in_file, slash_expansion, smart_enter_continuation, smart_format_note,
-    theme_tokens, toggle_inline_wrap_text, toggle_task_in_file, toggle_task_line,
-    trash_note_file, vault_snapshot_to_json, Json, MediaAlign, MediaAttrs, SearchOptions,
-    TextEngine, ThemeId,
+    delete_folder_rel, empty_trash_dir, find_all, format_media_embed, move_note_to_folder,
+    parse_media_attrs, parse_rich_doc, rename_folder_rel, resolve_wikilink, restore_note_file,
+    rich_doc_to_json, save_asset_dedup, save_file_atomic, scan_vault, seed_welcome_vault,
+    set_frontmatter_field, set_note_meta_in_file, slash_expansion, smart_enter_continuation,
+    smart_format_note, theme_tokens, toggle_inline_wrap_text, toggle_task_in_file,
+    toggle_task_line, trash_note_file, vault_snapshot_to_json, Json, MediaAlign, MediaAttrs,
+    SearchOptions, TextEngine, ThemeId,
 };
 
 fn ok_json(value: &str) -> String {
@@ -337,19 +336,7 @@ pub extern "C" fn Java_com_slate_notes_SlateCore_nativeVaultDeleteFolder(
 ) -> jstring {
     let vr = unsafe { env.read_jstring(vault_root) };
     let f = unsafe { env.read_jstring(folder_rel) };
-    let root = Path::new(&vr);
-    let src = root.join(f.replace('/', std::path::MAIN_SEPARATOR_STR));
-    let trash = root.join(".trash");
-    let res = (|| {
-        fs::create_dir_all(&trash).map_err(|e| format!("{e}"))?;
-        let name = src.file_name().ok_or_else(|| "invalid folder".to_owned())?;
-        let dst = trash.join(name);
-        if dst.exists() {
-            let _ = fs::remove_dir_all(&dst);
-        }
-        fs::rename(&src, &dst).map_err(|e| format!("delete folder failed: {e}"))?;
-        Ok(dst.to_string_lossy().into_owned())
-    })();
+    let res = delete_folder_rel(Path::new(&vr), &f);
     unsafe { env.new_jstring(&result_json(res)) }
 }
 

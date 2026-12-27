@@ -25,30 +25,30 @@ const SQLITE_TRANSIENT: isize = -1;
 
 const MAX_INDEX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
-type FnOpenV2 = unsafe extern "C" fn(*const u8, *mut *mut c_void, i32, *const u8) -> i32;
-type FnCloseV2 = unsafe extern "C" fn(*mut c_void) -> i32;
-type FnExec = unsafe extern "C" fn(
+type FnOpenV2 = unsafe extern "system" fn(*const u8, *mut *mut c_void, i32, *const u8) -> i32;
+type FnCloseV2 = unsafe extern "system" fn(*mut c_void) -> i32;
+type FnExec = unsafe extern "system" fn(
     *mut c_void,
     *const u8,
-    Option<unsafe extern "C" fn(*mut c_void, i32, *mut *mut u8, *mut *mut u8) -> i32>,
+    Option<unsafe extern "system" fn(*mut c_void, i32, *mut *mut u8, *mut *mut u8) -> i32>,
     *mut c_void,
     *mut *mut u8,
 ) -> i32;
-type FnFree = unsafe extern "C" fn(*mut c_void);
+type FnFree = unsafe extern "system" fn(*mut c_void);
 type FnPrepareV2 =
-    unsafe extern "C" fn(*mut c_void, *const u8, i32, *mut *mut c_void, *mut *const u8) -> i32;
-type FnStep = unsafe extern "C" fn(*mut c_void) -> i32;
-type FnReset = unsafe extern "C" fn(*mut c_void) -> i32;
-type FnFinalize = unsafe extern "C" fn(*mut c_void) -> i32;
-type FnBindText = unsafe extern "C" fn(*mut c_void, i32, *const u8, i32, isize) -> i32;
-type FnBindInt64 = unsafe extern "C" fn(*mut c_void, i32, i64) -> i32;
-type FnBindBlob = unsafe extern "C" fn(*mut c_void, i32, *const u8, i32, isize) -> i32;
-type FnColText = unsafe extern "C" fn(*mut c_void, i32) -> *const u8;
-type FnColInt64 = unsafe extern "C" fn(*mut c_void, i32) -> i64;
-type FnColBlob = unsafe extern "C" fn(*mut c_void, i32) -> *const u8;
-type FnColBytes = unsafe extern "C" fn(*mut c_void, i32) -> i32;
-type FnColDouble = unsafe extern "C" fn(*mut c_void, i32) -> f64;
-type FnErrmsg = unsafe extern "C" fn(*mut c_void) -> *const u8;
+    unsafe extern "system" fn(*mut c_void, *const u8, i32, *mut *mut c_void, *mut *const u8) -> i32;
+type FnStep = unsafe extern "system" fn(*mut c_void) -> i32;
+type FnReset = unsafe extern "system" fn(*mut c_void) -> i32;
+type FnFinalize = unsafe extern "system" fn(*mut c_void) -> i32;
+type FnBindText = unsafe extern "system" fn(*mut c_void, i32, *const u8, i32, isize) -> i32;
+type FnBindInt64 = unsafe extern "system" fn(*mut c_void, i32, i64) -> i32;
+type FnBindBlob = unsafe extern "system" fn(*mut c_void, i32, *const u8, i32, isize) -> i32;
+type FnColText = unsafe extern "system" fn(*mut c_void, i32) -> *const u8;
+type FnColInt64 = unsafe extern "system" fn(*mut c_void, i32) -> i64;
+type FnColBlob = unsafe extern "system" fn(*mut c_void, i32) -> *const u8;
+type FnColBytes = unsafe extern "system" fn(*mut c_void, i32) -> i32;
+type FnColDouble = unsafe extern "system" fn(*mut c_void, i32) -> f64;
+type FnErrmsg = unsafe extern "system" fn(*mut c_void) -> *const u8;
 
 struct SqliteApi {
     module: HMODULE,
@@ -351,9 +351,9 @@ impl SqliteDb {
 
     fn init_schema(&self) -> Result<(), String> {
         self.exec(
-            "PRAGMA journal_mode=WAL;
+            "PRAGMA busy_timeout=1500;
+             PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
-             PRAGMA busy_timeout=1500;
              PRAGMA temp_store=MEMORY;
              CREATE TABLE IF NOT EXISTS notes (
                rel_path TEXT PRIMARY KEY,
@@ -954,33 +954,57 @@ impl VaultStore {
     }
 
     pub fn create_folder(&mut self, parent_rel: Option<&str>, name: &str) -> Result<String, String> {
-        let clean = sanitize_filename(name.trim());
-        if clean.is_empty() {
-            return Err("empty folder name".to_owned());
+        let raw_trim = name.trim();
+        let clean = sanitize_filename(raw_trim);
+        if clean.is_empty()
+            || raw_trim.eq_ignore_ascii_case(".trash")
+            || raw_trim.eq_ignore_ascii_case("assets")
+            || clean.eq_ignore_ascii_case(".trash")
+            || clean.eq_ignore_ascii_case("assets")
+        {
+            return Err("invalid or reserved folder name".to_owned());
         }
-        let rel = match parent_rel.map(|s| s.trim_matches('/')).filter(|s| !s.is_empty()) {
-            Some(p) => format!("{p}/{clean}"),
+        let rel = match parent_rel {
+            Some(p) => {
+                let p_clean = slate_core::sanitize_vault_rel(p, true)?;
+                if p_clean.is_empty() {
+                    clean
+                } else {
+                    let top = p_clean.split('/').next().unwrap_or("");
+                    if top.eq_ignore_ascii_case(".trash") || top.eq_ignore_ascii_case("assets") {
+                        return Err("reserved folder".to_owned());
+                    }
+                    format!("{p_clean}/{clean}")
+                }
+            }
             None => clean,
         };
-        let target = self.vault_root.join(rel.replace('/', "\\"));
+        let target = slate_core::verify_inside_vault(
+            &self.vault_root,
+            &self.vault_root.join(rel.replace('/', "\\")),
+        )?;
         fs::create_dir_all(&target).map_err(|e| format!("create folder failed: {e}"))?;
         Ok(rel)
     }
 
     pub fn rename_folder(&mut self, rel_path: &str, new_name: &str) -> Result<String, String> {
-        let rel_norm = rel_path.trim_matches('/');
-        if rel_norm.is_empty() {
-            return Err("cannot rename root folder".to_owned());
+        let rel_norm = slate_core::sanitize_vault_rel(rel_path, false)?;
+        let top = rel_norm.split('/').next().unwrap_or("");
+        if top.eq_ignore_ascii_case(".trash") || top.eq_ignore_ascii_case("assets") {
+            return Err("cannot rename reserved folder".to_owned());
         }
         let clean = sanitize_filename(new_name.trim());
-        if clean.is_empty() {
-            return Err("empty folder name".to_owned());
+        if clean.is_empty() || clean.eq_ignore_ascii_case(".trash") || clean.eq_ignore_ascii_case("assets") {
+            return Err("invalid or reserved folder name".to_owned());
         }
-        let old_dir = self.vault_root.join(rel_norm.replace('/', "\\"));
+        let old_dir = slate_core::verify_inside_vault(
+            &self.vault_root,
+            &self.vault_root.join(rel_norm.replace('/', "\\")),
+        )?;
         if !old_dir.exists() {
             return Err("folder not found".to_owned());
         }
-        let parent = Path::new(rel_norm)
+        let parent = Path::new(&rel_norm)
             .parent()
             .and_then(|p| p.to_str())
             .filter(|s| !s.is_empty())
@@ -989,7 +1013,10 @@ impl VaultStore {
             Some(p) => format!("{p}/{clean}"),
             None => clean,
         };
-        let new_dir = self.vault_root.join(new_rel.replace('/', "\\"));
+        let new_dir = slate_core::verify_inside_vault(
+            &self.vault_root,
+            &self.vault_root.join(new_rel.replace('/', "\\")),
+        )?;
         if new_dir.exists() && new_dir != old_dir {
             return Err("a folder with that name already exists".to_owned());
         }
@@ -999,62 +1026,76 @@ impl VaultStore {
     }
 
     pub fn delete_folder(&mut self, rel_path: &str) -> Result<(), String> {
-        let rel_norm = rel_path.trim_matches('/');
-        if rel_norm.is_empty() {
-            return Err("cannot delete root".to_owned());
+        let rel_norm = slate_core::sanitize_vault_rel(rel_path, false)?;
+        let top = rel_norm.split('/').next().unwrap_or("");
+        if top.eq_ignore_ascii_case(".trash") || top.eq_ignore_ascii_case("assets") {
+            return Err("cannot delete reserved folder".to_owned());
         }
-        let dir = self.vault_root.join(rel_norm.replace('/', "\\"));
+        let dir = slate_core::verify_inside_vault(
+            &self.vault_root,
+            &self.vault_root.join(rel_norm.replace('/', "\\")),
+        )?;
         if !dir.exists() {
             return Ok(());
         }
-        // Move any notes inside safely to Trash rather than wiping user writing!
-        let mut files = Vec::new();
-        collect_note_files(&self.vault_root, &dir, &mut files);
-        for (_, abs, trashed, _, _) in files {
-            if !trashed {
-                let _ = self.trash_note(&abs);
-            }
-        }
-        let _ = fs::remove_dir_all(&dir);
+        // Move the entire folder atomically to `.trash/` so notes AND PDFs/images/audio survive recovery!
+        let _ = slate_core::delete_folder_rel(&self.vault_root, &rel_norm)?;
         let _ = self.sync_vault(false);
         Ok(())
     }
 
     pub fn move_note_to_folder(&mut self, note_path: &Path, target_folder_rel: &str) -> Result<PathBuf, String> {
-        let clean_rel = target_folder_rel.trim_matches('/');
+        let src = slate_core::verify_inside_vault(&self.vault_root, note_path)?;
+        let clean_rel = slate_core::sanitize_vault_rel(target_folder_rel, true)?;
         let dest_dir = if clean_rel.is_empty() {
             self.vault_root.clone()
         } else {
+            let top = clean_rel.split('/').next().unwrap_or("");
+            if top.eq_ignore_ascii_case(".trash") || top.eq_ignore_ascii_case("assets") {
+                return Err("cannot move note to reserved folder".to_owned());
+            }
             self.vault_root.join(clean_rel.replace('/', "\\"))
         };
+        let dest_dir = slate_core::verify_inside_vault(&self.vault_root, &dest_dir)?;
         fs::create_dir_all(&dest_dir).map_err(|e| format!("create target folder failed: {e}"))?;
-        let fname = note_path
+        let fname = src
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or("invalid note path")?;
-        if note_path.parent() == Some(dest_dir.as_path()) {
-            return Ok(note_path.to_path_buf());
+        if src.parent() == Some(dest_dir.as_path()) {
+            return Ok(src);
         }
         let dst = unique_dest_path(dest_dir.join(fname), "");
-        if let Err(e) = fs::rename(note_path, &dst) {
-            fs::copy(note_path, &dst).map_err(|ce| format!("move note failed: {e} / {ce}"))?;
-            let _ = fs::remove_file(note_path);
+        if let Err(e) = fs::rename(&src, &dst) {
+            fs::copy(&src, &dst).map_err(|ce| format!("move note failed: {e} / {ce}"))?;
+            let _ = fs::remove_file(&src);
         }
         let _ = self.sync_vault(false);
         Ok(dst)
     }
 
     pub fn empty_trash(&mut self) -> Result<usize, String> {
-        let trashed = self.list_notes(true, None, 2000);
-        let mut removed = 0usize;
-        for n in trashed {
-            if n.abs_path.exists() && fs::remove_file(&n.abs_path).is_ok() {
-                removed += 1;
-            }
-        }
         let trash_dir = self.vault_root.join(".trash");
-        if trash_dir.exists() {
-            let _ = fs::remove_dir_all(&trash_dir);
+        if !trash_dir.exists() {
+            return Ok(0);
+        }
+        let canon_trash = fs::canonicalize(&trash_dir).unwrap_or_else(|_| trash_dir.clone());
+        let mut removed = 0usize;
+        if let Ok(rd) = fs::read_dir(&trash_dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                let canon_p = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+                if !canon_p.starts_with(&canon_trash) {
+                    continue;
+                }
+                if p.is_file() {
+                    if fs::remove_file(&p).is_ok() {
+                        removed += 1;
+                    }
+                } else if p.is_dir() && fs::remove_dir_all(&p).is_ok() {
+                    removed += 1;
+                }
+            }
         }
         let _ = self.sync_vault(false);
         Ok(removed)
@@ -1150,8 +1191,22 @@ impl VaultStore {
         color: CardColor,
         tags: &[String],
     ) -> Result<PathBuf, String> {
-        let target_dir = match folder_rel.map(|s| s.trim_matches('/')).filter(|s| !s.is_empty()) {
-            Some(rel) => self.vault_root.join(rel.replace('/', "\\")),
+        let target_dir = match folder_rel {
+            Some(p) => {
+                let clean = slate_core::sanitize_vault_rel(p, true)?;
+                if clean.is_empty() {
+                    self.vault_root.clone()
+                } else {
+                    let top = clean.split('/').next().unwrap_or("");
+                    if top.eq_ignore_ascii_case(".trash") || top.eq_ignore_ascii_case("assets") {
+                        return Err("cannot create note in reserved folder".to_owned());
+                    }
+                    slate_core::verify_inside_vault(
+                        &self.vault_root,
+                        &self.vault_root.join(clean.replace('/', "\\")),
+                    )?
+                }
+            }
             None => self.vault_root.clone(),
         };
         fs::create_dir_all(&target_dir)
@@ -1510,7 +1565,7 @@ fn read_summary_row(stmt: &Stmt<'_>) -> VaultNoteSummary {
     let rel_path = stmt.col_str(0);
     let tags_csv = stmt.col_str(4);
     let excerpt = stmt.col_str(3);
-    let encrypted = excerpt.starts_with("Encrypted note");
+    let encrypted = excerpt.starts_with("SLATE-ENC-V1:") || excerpt.starts_with("Encrypted note");
     let first_raw = stmt.col_str(15);
     VaultNoteSummary {
         folder_rel: folder_of_rel(&rel_path),

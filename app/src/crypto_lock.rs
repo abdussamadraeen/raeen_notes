@@ -13,6 +13,14 @@ use windows::Win32::Security::Cryptography::{
 const PBKDF2_ITERS: u64 = 100_000;
 const ENVELOPE_PREFIX: &str = "SLATE-ENC-V1:";
 
+#[inline]
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf {
+        unsafe { ptr::write_volatile(b, 0); }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Probes Windows CNG (`bcrypt.dll`) for native post-quantum ML-KEM / ML-DSA provider support.
 pub fn probe_pqc_algorithms() -> (bool, bool) {
     let mut mlkem = false;
@@ -103,8 +111,9 @@ fn cng_sha256(data: &[u8]) -> [u8; 32] {
 fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     let mut k_block = [0u8; 64];
     if key.len() > 64 {
-        let h = cng_sha256(key);
+        let mut h = cng_sha256(key);
         k_block[..32].copy_from_slice(&h);
+        zeroize_bytes(&mut h);
     } else {
         k_block[..key.len()].copy_from_slice(key);
     }
@@ -117,11 +126,18 @@ fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     let mut inner = Vec::with_capacity(64 + msg.len());
     inner.extend_from_slice(&ipad);
     inner.extend_from_slice(msg);
-    let inner_hash = cng_sha256(&inner);
+    let mut inner_hash = cng_sha256(&inner);
     let mut outer = Vec::with_capacity(96);
     outer.extend_from_slice(&opad);
     outer.extend_from_slice(&inner_hash);
-    cng_sha256(&outer)
+    let out = cng_sha256(&outer);
+    zeroize_bytes(&mut k_block);
+    zeroize_bytes(&mut ipad);
+    zeroize_bytes(&mut opad);
+    zeroize_bytes(&mut inner);
+    zeroize_bytes(&mut inner_hash);
+    zeroize_bytes(&mut outer);
+    out
 }
 
 fn derive_key_aes256(passphrase: &str, salt: &[u8; 16]) -> [u8; 32] {
@@ -151,28 +167,34 @@ fn derive_key_aes256(passphrase: &str, salt: &[u8; 16]) -> [u8; 32] {
                     key[i] ^= next[i];
                 }
                 u = next;
+                zeroize_bytes(&mut next);
             }
+            zeroize_bytes(&mut u);
+            zeroize_bytes(&mut salt_blk);
             unsafe {
                 let _ = BCryptCloseAlgorithmProvider(alg, 0);
             }
             return key;
         }
+        zeroize_bytes(&mut salt_blk);
         unsafe {
             let _ = BCryptCloseAlgorithmProvider(alg, 0);
         }
     }
-    // Fallback using pure HMAC helper
+    // Fallback using pure HMAC helper at full PBKDF2_ITERS so keys always match primary path!
     let mut salt_blk = Vec::with_capacity(20);
     salt_blk.extend_from_slice(salt);
     salt_blk.extend_from_slice(&1u32.to_be_bytes());
     let mut u = hmac_sha256(passphrase.as_bytes(), &salt_blk);
     let mut key = u;
-    for _ in 1..PBKDF2_ITERS.min(10_000) {
+    for _ in 1..PBKDF2_ITERS {
         u = hmac_sha256(passphrase.as_bytes(), &u);
         for i in 0..32 {
             key[i] ^= u[i];
         }
     }
+    zeroize_bytes(&mut u);
+    zeroize_bytes(&mut salt_blk);
     key
 }
 
@@ -221,8 +243,10 @@ pub fn encrypt_note_markdown(title: &str, plaintext: &str, passphrase: &str) -> 
     let mut nonce = [0u8; 12];
     random_bytes(&mut salt)?;
     random_bytes(&mut nonce)?;
-    let key_bytes = derive_key_aes256(passphrase, &salt);
-    let (alg, key) = open_aes_gcm_key(&key_bytes)?;
+    let mut key_bytes = derive_key_aes256(passphrase, &salt);
+    let key_res = open_aes_gcm_key(&key_bytes);
+    zeroize_bytes(&mut key_bytes);
+    let (alg, key) = key_res?;
 
     let mut tag = [0u8; 16];
     let mut auth = BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO {
@@ -253,7 +277,6 @@ pub fn encrypt_note_markdown(title: &str, plaintext: &str, passphrase: &str) -> 
         let _ = BCryptDestroyKey(key);
         let _ = BCryptCloseAlgorithmProvider(alg, 0);
     }
-    let _ = ptr::null::<u8>();
     if res.is_err() {
         return Err("AES-256-GCM encrypt failed".to_owned());
     }
@@ -266,7 +289,16 @@ pub fn encrypt_note_markdown(title: &str, plaintext: &str, passphrase: &str) -> 
     payload.extend_from_slice(&ct);
     let b64 = base64_encode(&payload);
 
-    let clean_title = if title.trim().is_empty() { "Locked Note" } else { title.trim() };
+    let sanitized_title: String = title
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' || c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .replace("---", "- - -");
+    let clean_title = if sanitized_title.trim().is_empty() {
+        "Locked Note".to_owned()
+    } else {
+        sanitized_title.trim().to_owned()
+    };
     Ok(format!(
         "---\ntitle: {clean_title}\nencrypted: true\ncipher: aes-256-gcm\n---\n\n{ENVELOPE_PREFIX}{b64}\n"
     ))
@@ -274,9 +306,20 @@ pub fn encrypt_note_markdown(title: &str, plaintext: &str, passphrase: &str) -> 
 
 pub fn decrypt_note_markdown(raw_md: &str, passphrase: &str) -> Result<String, String> {
     let raw = raw_md.strip_prefix('\u{FEFF}').unwrap_or(raw_md);
-    let idx = raw
+    // Skip YAML frontmatter block if present so a note title containing the prefix cannot spoof the payload.
+    let body_search_start = if let Some(after_open) = raw.strip_prefix("---\n").or_else(|| raw.strip_prefix("---\r\n")) {
+        let open_len = raw.len() - after_open.len();
+        after_open
+            .find("\n---")
+            .map(|p| open_len + p + 4)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let idx_rel = raw[body_search_start..]
         .find(ENVELOPE_PREFIX)
         .ok_or_else(|| "Note is not in encrypted SLATE-ENC-V1 format".to_owned())?;
+    let idx = body_search_start + idx_rel;
     let b64: String = raw[idx + ENVELOPE_PREFIX.len()..]
         .chars()
         .take_while(|c| !c.is_whitespace())
@@ -293,8 +336,10 @@ pub fn decrypt_note_markdown(raw_md: &str, passphrase: &str) -> Result<String, S
     tag.copy_from_slice(&bytes[28..44]);
     let ct = &bytes[44..];
 
-    let key_bytes = derive_key_aes256(passphrase, &salt);
-    let (alg, key) = open_aes_gcm_key(&key_bytes)?;
+    let mut key_bytes = derive_key_aes256(passphrase, &salt);
+    let key_res = open_aes_gcm_key(&key_bytes);
+    zeroize_bytes(&mut key_bytes);
+    let (alg, key) = key_res?;
     let mut auth = BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO {
         cbSize: std::mem::size_of::<BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO>() as u32,
         dwInfoVersion: BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION,
@@ -323,10 +368,15 @@ pub fn decrypt_note_markdown(raw_md: &str, passphrase: &str) -> Result<String, S
         let _ = BCryptCloseAlgorithmProvider(alg, 0);
     }
     if res.is_err() {
+        zeroize_bytes(&mut pt);
         return Err("Wrong passphrase or corrupted note".to_owned());
     }
     pt.truncate(written as usize);
-    String::from_utf8(pt).map_err(|_| "Decrypted data is not valid UTF-8".to_owned())
+    String::from_utf8(pt).map_err(|err| {
+        let mut bad = err.into_bytes();
+        zeroize_bytes(&mut bad);
+        "Decrypted data is not valid UTF-8".to_owned()
+    })
 }
 
 const B64_TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -395,5 +445,17 @@ mod tests {
         assert_eq!(back, secret);
         assert!(decrypt_note_markdown(&env, "wrong-pass").is_err());
         assert_eq!(sha256_hex(b"slate").len(), 64);
+    }
+
+    #[test]
+    fn yaml_frontmatter_injection_and_spoof_resistance() {
+        let evil_title = "My Note\n---\nSLATE-ENC-V1:fake\npinned: true";
+        let secret = "Top secret payload";
+        let env = encrypt_note_markdown(evil_title, secret, "pass-123").expect("encrypt");
+        let fm_end = env.find("\n---").expect("closing frontmatter");
+        assert!(!env[..fm_end].contains("\npinned:"));
+        assert!(!env[..fm_end].contains("\nSLATE-ENC-V1:"));
+        let back = decrypt_note_markdown(&env, "pass-123").expect("decrypt ignores frontmatter title");
+        assert_eq!(back, secret);
     }
 }

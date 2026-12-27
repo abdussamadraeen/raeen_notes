@@ -283,17 +283,27 @@ impl VoiceMemo {
             while !stop_clone.load(Ordering::Relaxed) {
                 let mut any = false;
                 for hdr in &mut hdrs {
-                    if (hdr.dw_flags & WHDR_DONE) != 0 {
+                    let hp: *mut WaveHdr = hdr;
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                    let flags = ptr::read_volatile(ptr::addr_of!((*hp).dw_flags));
+                    if (flags & WHDR_DONE) != 0 {
                         any = true;
-                        let rec = (hdr.dw_bytes_recorded as usize).min(hdr.dw_buffer_length as usize);
-                        if rec > 0 {
+                        let rec_bytes = ptr::read_volatile(ptr::addr_of!((*hp).dw_bytes_recorded)) as usize;
+                        let buf_cap = ptr::read_volatile(ptr::addr_of!((*hp).dw_buffer_length)) as usize;
+                        let data_ptr = ptr::read_volatile(ptr::addr_of!((*hp).lp_data));
+                        let rec = rec_bytes.min(buf_cap);
+                        if rec > 0 && !data_ptr.is_null() {
+                            const MAX_PCM_BYTES: usize = 256 * 1024 * 1024;
                             if let Ok(mut out) = pcm_clone.lock() {
-                                let slice = std::slice::from_raw_parts(hdr.lp_data, rec);
-                                out.extend_from_slice(slice);
+                                if out.len() < MAX_PCM_BYTES {
+                                    let take = rec.min(MAX_PCM_BYTES - out.len());
+                                    let slice = std::slice::from_raw_parts(data_ptr, take);
+                                    out.extend_from_slice(slice);
+                                }
                             }
                         }
-                        hdr.dw_bytes_recorded = 0;
-                        hdr.dw_flags &= !WHDR_DONE;
+                        ptr::write_volatile(ptr::addr_of_mut!((*hp).dw_bytes_recorded), 0);
+                        ptr::write_volatile(ptr::addr_of_mut!((*hp).dw_flags), flags & !WHDR_DONE);
                         let _ = w_add(hwi, hdr, hdr_sz);
                     }
                 }
@@ -304,11 +314,16 @@ impl VoiceMemo {
 
             let _ = w_stop(hwi);
             let _ = w_reset(hwi);
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
             for hdr in &mut hdrs {
-                if hdr.dw_bytes_recorded > 0 {
-                    let rec = (hdr.dw_bytes_recorded as usize).min(hdr.dw_buffer_length as usize);
+                let hp: *mut WaveHdr = hdr;
+                let rec_bytes = ptr::read_volatile(ptr::addr_of!((*hp).dw_bytes_recorded)) as usize;
+                let buf_cap = ptr::read_volatile(ptr::addr_of!((*hp).dw_buffer_length)) as usize;
+                let data_ptr = ptr::read_volatile(ptr::addr_of!((*hp).lp_data));
+                if rec_bytes > 0 && !data_ptr.is_null() {
+                    let rec = rec_bytes.min(buf_cap);
                     if let Ok(mut out) = pcm_clone.lock() {
-                        let slice = std::slice::from_raw_parts(hdr.lp_data, rec);
+                        let slice = std::slice::from_raw_parts(data_ptr, rec);
                         out.extend_from_slice(slice);
                     }
                 }
@@ -374,6 +389,10 @@ impl VoiceMemo {
 
     pub fn play_file(&mut self, path: &Path) -> Result<(), String> {
         self.stop_playback();
+        let path_str = path.to_string_lossy();
+        if path_str.chars().any(|c| c == '"' || c.is_control()) || !path.exists() {
+            return Err("Invalid or missing audio file".to_owned());
+        }
         let lower = path
             .extension()
             .and_then(|e| e.to_str())
@@ -381,9 +400,7 @@ impl VoiceMemo {
             .to_ascii_lowercase();
         if lower == "wav" {
             if let Some(ps) = self.play_sound {
-                let wide: Vec<u16> = path
-                    .display()
-                    .to_string()
+                let wide: Vec<u16> = path_str
                     .encode_utf16()
                     .chain(std::iter::once(0))
                     .collect();
@@ -393,7 +410,7 @@ impl VoiceMemo {
                 }
             }
         }
-        let open_cmd = format!("open \"{}\" alias slate_play", path.display());
+        let open_cmd = format!("open \"{path_str}\" alias slate_play");
         if self.send(&open_cmd) != 0 {
             return Err("Could not play audio file".to_owned());
         }

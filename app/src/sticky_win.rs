@@ -14,13 +14,14 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::EM_SETMARGINS;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW,
-    GetWindowTextLengthW, GetWindowTextW, PostMessageW, RegisterClassExW, SendMessageW,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, CREATESTRUCTW, CS_HREDRAW,
-    CS_VREDRAW, EN_CHANGE, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN, GWLP_USERDATA, HTCAPTION,
-    HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_LBUTTONDOWN, WM_NCHITTEST, WM_NCDESTROY, WM_PAINT,
-    WM_SETFONT, WM_SIZE, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP, WS_THICKFRAME, WS_VISIBLE, WS_VSCROLL,
+    GetWindowTextLengthW, GetWindowTextW, IsWindow, PostMessageW, RegisterClassExW, SendMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, EN_CHANGE, ES_AUTOVSCROLL, ES_MULTILINE,
+    ES_WANTRETURN, GWLP_USERDATA, HTCAPTION, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE,
+    SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY,
+    WM_LBUTTONDOWN, WM_NCHITTEST, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_SIZE, WNDCLASSEXW,
+    WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
+    WS_VISIBLE, WS_VSCROLL,
 };
 
 pub const WM_APP_STICKY_SAVED: u32 = WM_APP + 42;
@@ -83,6 +84,10 @@ pub struct StickyWinManager {
     windows: Vec<HWND>,
 }
 
+struct StickyCreateParam {
+    state: Option<Box<StickyState>>,
+}
+
 impl StickyWinManager {
     pub fn new() -> Self {
         Self { windows: Vec::new() }
@@ -95,6 +100,20 @@ impl StickyWinManager {
         title: String,
         initial_body: String,
     ) -> Result<(), String> {
+        self.windows.retain(|&h| unsafe { IsWindow(Some(h)).as_bool() });
+        for &existing in &self.windows {
+            let ptr = unsafe { GetWindowLongPtrW(existing, GWLP_USERDATA) as *mut StickyState };
+            if !ptr.is_null() {
+                let st = unsafe { &*ptr };
+                if st.file_path == file_path {
+                    unsafe {
+                        let _ = ShowWindow(existing, SW_SHOW);
+                        let _ = SetForegroundWindow(existing);
+                    }
+                    return Ok(());
+                }
+            }
+        }
         static REG_ONCE: Once = Once::new();
         let hinst = unsafe { GetModuleHandleW(None).map_err(|e| format!("{e}"))? };
         let cls = w!("RaeenStickyNoteClass");
@@ -117,17 +136,18 @@ impl StickyWinManager {
         let h = 320;
         let pal = STICKY_COLORS[0];
         let body_brush = unsafe { CreateSolidBrush(colorref(pal.body_rgb)) };
-        let st = Box::new(StickyState {
-            owner,
-            file_path,
-            title: title.clone(),
-            color_idx: 0,
-            topmost: true,
-            edit_hwnd: HWND::default(),
-            edit_font: HGDIOBJ::default(),
-            body_brush,
-        });
-        let raw = Box::into_raw(st);
+        let mut param = StickyCreateParam {
+            state: Some(Box::new(StickyState {
+                owner,
+                file_path,
+                title: title.clone(),
+                color_idx: 0,
+                topmost: true,
+                edit_hwnd: HWND::default(),
+                edit_font: HGDIOBJ::default(),
+                body_brush,
+            })),
+        };
         let wtitle = to_wide(&format!("{title} — Sticky Note"));
         let hwnd = unsafe {
             CreateWindowExW(
@@ -142,19 +162,20 @@ impl StickyWinManager {
                 Some(owner),
                 None,
                 Some(hinst.into()),
-                Some(raw as *const _),
+                Some((&mut param as *mut StickyCreateParam) as *const _),
             )
-            .map_err(|e| {
-                drop(Box::from_raw(raw));
-                format!("Create sticky window failed: {e}")
-            })?
+            .map_err(|e| format!("Create sticky window failed: {e}"))?
         };
+        let _ = param.state.take();
 
         unsafe {
-            let st_ref = &mut *(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut StickyState);
-            let win_text = initial_body.replace("\r\n", "\n").replace('\n', "\r\n");
-            let wide_body = to_wide(&win_text);
-            let _ = SetWindowTextW(st_ref.edit_hwnd, PCWSTR(wide_body.as_ptr()));
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut StickyState;
+            if !ptr.is_null() && !(*ptr).edit_hwnd.0.is_null() {
+                let st_ref = &mut *ptr;
+                let win_text = initial_body.replace("\r\n", "\n").replace('\n', "\r\n");
+                let wide_body = to_wide(&win_text);
+                let _ = SetWindowTextW(st_ref.edit_hwnd, PCWSTR(wide_body.as_ptr()));
+            }
             let _ = ShowWindow(hwnd, SW_SHOW);
         }
         self.windows.push(hwnd);
@@ -164,7 +185,9 @@ impl StickyWinManager {
     pub fn close_all(&mut self) {
         for hwnd in self.windows.drain(..) {
             unsafe {
-                let _ = DestroyWindow(hwnd);
+                if IsWindow(Some(hwnd)).as_bool() {
+                    let _ = DestroyWindow(hwnd);
+                }
             }
         }
     }
@@ -174,16 +197,25 @@ pub fn default_sticky_note_path(vault_root: &Path) -> PathBuf {
     let dir = vault_root.join("Sticky Notes");
     let _ = fs::create_dir_all(&dir);
     let ts = slate_core::history_tree::now_ms();
-    dir.join(format!("Sticky-{ts}.md"))
+    let mut cand = dir.join(format!("Sticky-{ts}.md"));
+    let mut n = 2usize;
+    while cand.exists() {
+        cand = dir.join(format!("Sticky-{ts}-{n}.md"));
+        n += 1;
+    }
+    cand
 }
 
 unsafe fn save_sticky_contents(st: &StickyState) {
+    if st.edit_hwnd.0.is_null() {
+        return;
+    }
     unsafe {
-        let len = GetWindowTextLengthW(st.edit_hwnd);
+        let len = GetWindowTextLengthW(st.edit_hwnd).max(0);
         let mut buf = vec![0u16; (len + 1) as usize];
         let read_len = GetWindowTextW(st.edit_hwnd, &mut buf) as usize;
-        let body = String::from_utf16_lossy(&buf[..read_len]).replace("\r\n", "\n");
-        let _ = fs::write(&st.file_path, body.as_bytes());
+        let body = String::from_utf16_lossy(&buf[..read_len.min(buf.len())]).replace("\r\n", "\n");
+        let _ = slate_core::save_file_atomic(&st.file_path, &body);
         if !st.owner.0.is_null() {
             let _ = PostMessageW(Some(st.owner), WM_APP_STICKY_SAVED, WPARAM(0), LPARAM(0));
         }
@@ -199,10 +231,8 @@ unsafe extern "system" fn sticky_wnd_proc(
     unsafe { match msg {
         WM_CREATE => {
             let cs = &*(lparam.0 as *const CREATESTRUCTW);
-            let raw = cs.lpCreateParams as *mut StickyState;
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
-            let st = &mut *raw;
-            let edit = CreateWindowExW(
+            let param = &mut *(cs.lpCreateParams as *mut StickyCreateParam);
+            let Ok(edit) = CreateWindowExW(
                 Default::default(),
                 w!("EDIT"),
                 w!(""),
@@ -215,8 +245,16 @@ unsafe extern "system" fn sticky_wnd_proc(
                 Some(windows::Win32::UI::WindowsAndMessaging::HMENU(ID_EDIT as _)),
                 Some(cs.hInstance),
                 None,
-            )
-            .unwrap_or_default();
+            ) else {
+                return LRESULT(-1);
+            };
+            let Some(mut st) = param.state.take() else {
+                return LRESULT(-1);
+            };
+            st.edit_hwnd = edit;
+            let raw = Box::into_raw(st);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
+            let st = &mut *raw;
             let font_face = to_wide("Segoe UI");
             let hfont = CreateFontW(
                 -19,

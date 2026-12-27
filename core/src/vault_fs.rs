@@ -93,20 +93,34 @@ fn sanitize_filename(name: &str) -> String {
 }
 
 pub fn save_file_atomic(path: &Path, content: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
-    }
-    let tmp = path.with_extension("slate-tmp");
-    {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("note");
+    let pid = std::process::id();
+    let tmp = parent.join(format!(".{fname}.{pid}.slate-tmp"));
+    let write_res = (|| -> Result<(), String> {
         let mut f = fs::File::create(&tmp).map_err(|e| format!("create temp failed: {e}"))?;
         f.write_all(content.as_bytes())
             .map_err(|e| format!("write failed: {e}"))?;
         let _ = f.sync_all();
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
-    fs::rename(&tmp, path).or_else(|_| {
-        let _ = fs::remove_file(path);
-        fs::rename(&tmp, path).map_err(|e| format!("atomic rename failed: {e}"))
-    })
+    fs::rename(&tmp, path)
+        .or_else(|_| {
+            let _ = fs::remove_file(path);
+            fs::rename(&tmp, path).map_err(|e| format!("atomic rename failed: {e}"))
+        })
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            e
+        })
 }
 
 pub fn seed_welcome_vault(vault_root: &Path) -> Result<(), String> {
@@ -348,17 +362,95 @@ pub fn filter_notes<'a>(
     out
 }
 
+/// Validates and normalizes a vault-relative subpath, rejecting `..`, drive prefixes,
+/// UNC/root prefixes, and control characters.
+pub fn sanitize_vault_rel(rel: &str, allow_empty: bool) -> Result<String, String> {
+    let normalized = rel.trim().replace('\\', "/");
+    let trimmed = normalized.trim_matches('/');
+    if trimmed.is_empty() {
+        return if allow_empty {
+            Ok(String::new())
+        } else {
+            Err("empty relative path".to_owned())
+        };
+    }
+    if normalized.starts_with("//") || normalized.contains(':') {
+        return Err("invalid path prefix".to_owned());
+    }
+    let mut parts = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err("path traversal is not allowed".to_owned());
+        }
+        if seg.chars().any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*')) {
+            return Err("invalid path character".to_owned());
+        }
+        parts.push(seg);
+    }
+    Ok(parts.join("/"))
+}
+
+fn canonicalize_best_effort(path: &Path) -> Result<PathBuf, String> {
+    let abs = if path.is_relative() {
+        std::env::current_dir()
+            .map_err(|e| format!("cwd failed: {e}"))?
+            .join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut existing = abs;
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name().map(|n| n.to_os_string()) else {
+            return Err("path outside vault".to_owned());
+        };
+        if name == "." || name == ".." {
+            return Err("path traversal is not allowed".to_owned());
+        }
+        tail.push(name);
+        if !existing.pop() {
+            return Err("path outside vault".to_owned());
+        }
+    }
+    let mut resolved = fs::canonicalize(&existing).map_err(|e| format!("canonicalize failed: {e}"))?;
+    for seg in tail.into_iter().rev() {
+        resolved.push(seg);
+    }
+    Ok(resolved)
+}
+
+/// Ensures `candidate` (whether existing or to-be-created) resolves inside `vault_root`
+/// after canonicalizing existing path components (defeating symlink/junction/.. escapes).
+pub fn verify_inside_vault(vault_root: &Path, candidate: &Path) -> Result<PathBuf, String> {
+    let canon_root = canonicalize_best_effort(vault_root)?;
+    let canon_cand = canonicalize_best_effort(candidate)?;
+    let rel = canon_cand
+        .strip_prefix(&canon_root)
+        .map_err(|_| "path escapes vault root".to_owned())?;
+    if rel.as_os_str().is_empty() {
+        Ok(vault_root.to_path_buf())
+    } else {
+        Ok(vault_root.join(rel))
+    }
+}
+
 pub fn create_note_file(
     vault_root: &Path,
     folder_rel: &str,
     title: &str,
     body: &str,
 ) -> Result<PathBuf, String> {
-    let dir = if folder_rel.trim().is_empty() {
+    let clean_rel = sanitize_vault_rel(folder_rel, true)?;
+    let dir = if clean_rel.is_empty() {
         vault_root.to_path_buf()
     } else {
-        vault_root.join(folder_rel.replace('/', std::path::MAIN_SEPARATOR_STR))
+        let first = clean_rel.split('/').next().unwrap_or("");
+        if first.eq_ignore_ascii_case(".trash") || first.eq_ignore_ascii_case("assets") {
+            return Err("cannot create notes inside reserved folder".to_owned());
+        }
+        vault_root.join(clean_rel.replace('/', std::path::MAIN_SEPARATOR_STR))
     };
+    let dir = verify_inside_vault(vault_root, &dir)?;
     fs::create_dir_all(&dir).map_err(|e| format!("create dir failed: {e}"))?;
     let base = sanitize_filename(title);
     let mut cand = dir.join(format!("{base}.md"));
@@ -377,27 +469,92 @@ pub fn create_note_file(
 }
 
 pub fn create_folder_rel(vault_root: &Path, parent_rel: &str, name: &str) -> Result<String, String> {
-    let clean = sanitize_filename(name);
-    let dir = if parent_rel.trim().is_empty() {
+    let parent_clean = sanitize_vault_rel(parent_rel, true)?;
+    let parent_top = parent_clean.split('/').next().unwrap_or("");
+    if parent_top.eq_ignore_ascii_case(".trash") || parent_top.eq_ignore_ascii_case("assets") {
+        return Err("reserved folder name".to_owned());
+    }
+    let raw_trim = name.trim();
+    let clean = sanitize_filename(raw_trim);
+    if raw_trim.eq_ignore_ascii_case(".trash")
+        || raw_trim.eq_ignore_ascii_case("assets")
+        || clean.eq_ignore_ascii_case(".trash")
+        || clean.eq_ignore_ascii_case("assets")
+    {
+        return Err("reserved folder name".to_owned());
+    }
+    let dir = if parent_clean.is_empty() {
         vault_root.join(&clean)
     } else {
         vault_root
-            .join(parent_rel.replace('/', std::path::MAIN_SEPARATOR_STR))
+            .join(parent_clean.replace('/', std::path::MAIN_SEPARATOR_STR))
             .join(&clean)
     };
+    let dir = verify_inside_vault(vault_root, &dir)?;
     fs::create_dir_all(&dir).map_err(|e| format!("create folder failed: {e}"))?;
-    Ok(rel_slash(vault_root, &dir))
+    Ok(if parent_clean.is_empty() {
+        clean
+    } else {
+        format!("{parent_clean}/{clean}")
+    })
 }
 
 pub fn rename_folder_rel(vault_root: &Path, old_rel: &str, new_name: &str) -> Result<String, String> {
-    let old_path = vault_root.join(old_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let old_clean = sanitize_vault_rel(old_rel, false)?;
+    let top = old_clean.split('/').next().unwrap_or("");
+    if top.eq_ignore_ascii_case(".trash") || top.eq_ignore_ascii_case("assets") {
+        return Err("cannot rename reserved folder".to_owned());
+    }
+    let old_path = verify_inside_vault(
+        vault_root,
+        &vault_root.join(old_clean.replace('/', std::path::MAIN_SEPARATOR_STR)),
+    )?;
     let parent = old_path.parent().unwrap_or(vault_root);
-    let new_path = parent.join(sanitize_filename(new_name));
+    let new_trim = new_name.trim();
+    let clean_new = sanitize_filename(new_trim);
+    if new_trim.eq_ignore_ascii_case(".trash")
+        || new_trim.eq_ignore_ascii_case("assets")
+        || clean_new.eq_ignore_ascii_case(".trash")
+        || clean_new.eq_ignore_ascii_case("assets")
+    {
+        return Err("reserved folder name".to_owned());
+    }
+    let new_path = verify_inside_vault(vault_root, &parent.join(&clean_new))?;
     if new_path.exists() && new_path != old_path {
         return Err("A folder with that name already exists".to_owned());
     }
     fs::rename(&old_path, &new_path).map_err(|e| format!("rename folder failed: {e}"))?;
-    Ok(rel_slash(vault_root, &new_path))
+    Ok(match old_clean.rsplit_once('/') {
+        Some((p, _)) => format!("{p}/{clean_new}"),
+        None => clean_new,
+    })
+}
+
+pub fn delete_folder_rel(vault_root: &Path, folder_rel: &str) -> Result<String, String> {
+    let clean = sanitize_vault_rel(folder_rel, false)?;
+    let top = clean.split('/').next().unwrap_or("");
+    if top.eq_ignore_ascii_case(".trash") || top.eq_ignore_ascii_case("assets") {
+        return Err("cannot delete reserved folder".to_owned());
+    }
+    let src = verify_inside_vault(
+        vault_root,
+        &vault_root.join(clean.replace('/', std::path::MAIN_SEPARATOR_STR)),
+    )?;
+    if !src.is_dir() {
+        return Err("folder not found".to_owned());
+    }
+    let trash = vault_root.join(".trash");
+    fs::create_dir_all(&trash).map_err(|e| format!("{e}"))?;
+    let name = src.file_name().ok_or_else(|| "invalid folder".to_owned())?;
+    let base_name = name.to_string_lossy();
+    let mut dst = trash.join(name);
+    let mut n = 2usize;
+    while dst.exists() {
+        dst = trash.join(format!("{base_name} {n}"));
+        n += 1;
+    }
+    fs::rename(&src, &dst).map_err(|e| format!("delete folder failed: {e}"))?;
+    Ok(dst.to_string_lossy().into_owned())
 }
 
 pub fn move_note_to_folder(
@@ -405,50 +562,69 @@ pub fn move_note_to_folder(
     note_path: &Path,
     folder_rel: &str,
 ) -> Result<PathBuf, String> {
-    let dir = if folder_rel.trim().is_empty() {
+    let src = verify_inside_vault(vault_root, note_path)?;
+    let clean_rel = sanitize_vault_rel(folder_rel, true)?;
+    let dir = if clean_rel.is_empty() {
         vault_root.to_path_buf()
     } else {
-        vault_root.join(folder_rel.replace('/', std::path::MAIN_SEPARATOR_STR))
+        let top = clean_rel.split('/').next().unwrap_or("");
+        if top.eq_ignore_ascii_case(".trash") || top.eq_ignore_ascii_case("assets") {
+            return Err("cannot move notes into reserved folder".to_owned());
+        }
+        vault_root.join(clean_rel.replace('/', std::path::MAIN_SEPARATOR_STR))
     };
+    let dir = verify_inside_vault(vault_root, &dir)?;
     fs::create_dir_all(&dir).map_err(|e| format!("{e}"))?;
-    let fname = note_path.file_name().ok_or_else(|| "invalid note name".to_owned())?;
+    let fname = src.file_name().ok_or_else(|| "invalid note name".to_owned())?;
     let mut dst = dir.join(fname);
-    if dst == note_path {
+    if dst == src {
         return Ok(dst);
     }
     if dst.exists() {
-        let stem = note_path.file_stem().and_then(|s| s.to_str()).unwrap_or("note");
-        dst = dir.join(format!("{stem}-moved.md"));
+        let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("note");
+        let ext = src.extension().and_then(|s| s.to_str()).unwrap_or("md");
+        let mut n = 2usize;
+        loop {
+            dst = dir.join(format!("{stem} {n}.{ext}"));
+            if !dst.exists() {
+                break;
+            }
+            n += 1;
+        }
     }
-    fs::rename(note_path, &dst).map_err(|e| format!("move note failed: {e}"))?;
+    fs::rename(&src, &dst).map_err(|e| format!("move note failed: {e}"))?;
     Ok(dst)
 }
 
 pub fn trash_note_file(vault_root: &Path, note_path: &Path) -> Result<PathBuf, String> {
+    let src = verify_inside_vault(vault_root, note_path)?;
     let trash = vault_root.join(".trash");
     fs::create_dir_all(&trash).map_err(|e| format!("{e}"))?;
-    let fname = note_path.file_name().ok_or_else(|| "invalid note name".to_owned())?;
+    let fname = src.file_name().ok_or_else(|| "invalid note name".to_owned())?;
     let mut dst = trash.join(fname);
     let mut n = 2usize;
+    let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("note");
+    let ext = src.extension().and_then(|s| s.to_str()).unwrap_or("md");
     while dst.exists() {
-        let stem = note_path.file_stem().and_then(|s| s.to_str()).unwrap_or("note");
-        dst = trash.join(format!("{stem} {n}.md"));
+        dst = trash.join(format!("{stem} {n}.{ext}"));
         n += 1;
     }
-    fs::rename(note_path, &dst).map_err(|e| format!("trash failed: {e}"))?;
+    fs::rename(&src, &dst).map_err(|e| format!("trash failed: {e}"))?;
     Ok(dst)
 }
 
 pub fn restore_note_file(vault_root: &Path, note_path: &Path) -> Result<PathBuf, String> {
-    let fname = note_path.file_name().ok_or_else(|| "invalid note name".to_owned())?;
+    let src = verify_inside_vault(vault_root, note_path)?;
+    let fname = src.file_name().ok_or_else(|| "invalid note name".to_owned())?;
     let mut dst = vault_root.join(fname);
     let mut n = 2usize;
+    let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("note");
+    let ext = src.extension().and_then(|s| s.to_str()).unwrap_or("md");
     while dst.exists() {
-        let stem = note_path.file_stem().and_then(|s| s.to_str()).unwrap_or("note");
-        dst = vault_root.join(format!("{stem} {n}.md"));
+        dst = vault_root.join(format!("{stem} {n}.{ext}"));
         n += 1;
     }
-    fs::rename(note_path, &dst).map_err(|e| format!("restore failed: {e}"))?;
+    fs::rename(&src, &dst).map_err(|e| format!("restore failed: {e}"))?;
     Ok(dst)
 }
 
@@ -492,24 +668,46 @@ pub fn set_note_meta_in_file(
 }
 
 pub fn resolve_note_asset(note_path: Option<&Path>, vault_root: &Path, target: &str) -> PathBuf {
-    let clean = target.trim().replace('/', std::path::MAIN_SEPARATOR_STR);
-    let rel = PathBuf::from(&clean);
-    if rel.is_absolute() && rel.exists() {
-        return rel;
+    let raw = target.trim();
+    if raw.is_empty() || raw.starts_with("\\\\") || raw.starts_with("//") {
+        return vault_root.join(".invalid-asset");
+    }
+    let clean = raw.replace('/', std::path::MAIN_SEPARATOR_STR);
+    let rel = Path::new(&clean);
+    let has_unsafe_component = rel.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::Prefix(_)
+                | std::path::Component::RootDir
+                | std::path::Component::ParentDir
+        )
+    });
+    if has_unsafe_component {
+        return vault_root.join(".invalid-asset");
     }
     if let Some(np) = note_path {
         if let Some(dir) = np.parent() {
-            let cand = dir.join(&rel);
+            let cand = dir.join(rel);
             if cand.exists() {
-                return cand;
+                if let Ok(safe) = verify_inside_vault(vault_root, &cand) {
+                    return safe;
+                }
             }
         }
     }
-    let root_cand = vault_root.join(&rel);
+    let root_cand = vault_root.join(rel);
     if root_cand.exists() {
-        return root_cand;
+        if let Ok(safe) = verify_inside_vault(vault_root, &root_cand) {
+            return safe;
+        }
     }
-    vault_root.join("assets").join(rel.file_name().unwrap_or_default())
+    if let Some(fname) = rel.file_name() {
+        let assets_cand = vault_root.join("assets").join(fname);
+        if let Ok(safe) = verify_inside_vault(vault_root, &assets_cand) {
+            return safe;
+        }
+    }
+    vault_root.join(".invalid-asset")
 }
 
 pub fn resolve_wikilink(snap: &VaultSnapshot, target: &str) -> Option<String> {

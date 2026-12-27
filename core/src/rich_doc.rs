@@ -138,7 +138,11 @@ pub fn split_table_cell_ranges(raw: &str) -> Vec<(usize, usize)> {
         if inner_s <= inner_e && raw.is_char_boundary(inner_s) && raw.is_char_boundary(inner_e) {
             let sub = &raw[inner_s..inner_e];
             if sub.trim().is_empty() {
-                let mid = inner_s + usize::from(inner_e > inner_s);
+                let mid = if inner_e > inner_s && raw.is_char_boundary(inner_s + 1) {
+                    inner_s + 1
+                } else {
+                    inner_s
+                };
                 out.push((mid, mid));
             } else {
                 let trim_l = sub.len() - sub.trim_start().len();
@@ -228,11 +232,19 @@ pub fn strip_inline_rich(raw: &str, trim_prefix_bytes: usize) -> StrippedRichTex
                      r2d: &mut Vec<u16>,
                      d2r: &mut Vec<u16>| {
         let len_u16 = ch.len_utf16();
-        r2d[*raw_pos] = *disp_pos as u16;
-        d2r.push(*raw_pos as u16);
+        let d_clamped = (*disp_pos).min(u16::MAX as usize) as u16;
+        let r_clamped = (*raw_pos).min(u16::MAX as usize) as u16;
+        if *raw_pos < r2d.len() {
+            r2d[*raw_pos] = d_clamped;
+        }
+        d2r.push(r_clamped);
         if len_u16 == 2 {
-            r2d[*raw_pos + 1] = (*disp_pos + 1) as u16;
-            d2r.push((*raw_pos + 1) as u16);
+            let d1_clamped = (*disp_pos + 1).min(u16::MAX as usize) as u16;
+            let r1_clamped = (*raw_pos + 1).min(u16::MAX as usize) as u16;
+            if *raw_pos + 1 < r2d.len() {
+                r2d[*raw_pos + 1] = d1_clamped;
+            }
+            d2r.push(r1_clamped);
         }
         d_str.push(ch);
         *raw_pos += len_u16;
@@ -240,9 +252,10 @@ pub fn strip_inline_rich(raw: &str, trim_prefix_bytes: usize) -> StrippedRichTex
     };
 
     let skip_u16 = |count: usize, raw_pos: &mut usize, disp_pos: usize, r2d: &mut Vec<u16>| {
+        let d_clamped = disp_pos.min(u16::MAX as usize) as u16;
         for _ in 0..count {
             if *raw_pos < r2d.len() {
-                r2d[*raw_pos] = disp_pos as u16;
+                r2d[*raw_pos] = d_clamped;
                 *raw_pos += 1;
             }
         }
@@ -794,8 +807,14 @@ pub fn toggle_inline_wrap_text(
     sel_end_b: usize,
     marker: &str,
 ) -> (usize, usize, String, usize, usize) {
-    let s = sel_start_b.min(sel_end_b).min(full_text.len());
-    let e = sel_start_b.max(sel_end_b).min(full_text.len());
+    let mut s = sel_start_b.min(sel_end_b).min(full_text.len());
+    let mut e = sel_start_b.max(sel_end_b).min(full_text.len());
+    while s > 0 && !full_text.is_char_boundary(s) {
+        s -= 1;
+    }
+    while e < full_text.len() && !full_text.is_char_boundary(e) {
+        e += 1;
+    }
     let mlen = marker.len();
     if s == e {
         return (s, s, format!("{marker}{marker}"), s + mlen, s + mlen);

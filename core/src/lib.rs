@@ -69,11 +69,12 @@ pub use text_finder::{
 };
 pub use theme_tokens::{theme_tokens, Rgba, ThemeId, ThemeTokens};
 pub use vault_fs::{
-    asset_hash_hex, create_folder_rel, create_note_file, empty_trash_dir, filter_notes,
-    move_note_to_folder, rename_folder_rel, resolve_note_asset, resolve_wikilink,
-    restore_note_file, save_asset_dedup, save_file_atomic, scan_vault, seed_welcome_vault,
-    set_note_meta_in_file, toggle_task_in_file, trash_note_file, vault_snapshot_to_json,
-    VaultFolderInfo, VaultNoteInfo, VaultSnapshot, VaultTaskInfo,
+    asset_hash_hex, create_folder_rel, create_note_file, delete_folder_rel, empty_trash_dir,
+    filter_notes, move_note_to_folder, rename_folder_rel, resolve_note_asset, resolve_wikilink,
+    restore_note_file, save_asset_dedup, save_file_atomic, sanitize_vault_rel, scan_vault,
+    seed_welcome_vault, set_note_meta_in_file, toggle_task_in_file, trash_note_file,
+    vault_snapshot_to_json, verify_inside_vault, VaultFolderInfo, VaultNoteInfo, VaultSnapshot,
+    VaultTaskInfo,
 };
 pub use vault_meta::{
     format_media_embed, frontmatter_body_start_line, parse_media_attrs, parse_media_embed,

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use slate_core::{parse_media_attrs, parse_media_embed, parse_note_metadata, MediaAlign};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
 };
@@ -52,17 +52,7 @@ pub fn is_supported_image_ext(ext: &str) -> bool {
 }
 
 pub fn resolve_note_asset(note_path: Option<&Path>, vault_root: &Path, target: &str) -> PathBuf {
-    let p = Path::new(target);
-    if p.is_absolute() {
-        return p.to_path_buf();
-    }
-    if let Some(parent) = note_path.and_then(|np| np.parent()) {
-        let rel = parent.join(target);
-        if rel.exists() {
-            return rel;
-        }
-    }
-    vault_root.join(target)
+    slate_core::resolve_note_asset(note_path, vault_root, target)
 }
 
 /// Content-addressed copy of an image file into `<vault>/assets/<sha256_16>.<ext>`.
@@ -111,10 +101,14 @@ pub(crate) unsafe fn wic_factory() -> Result<IWICImagingFactory, String> {
 }
 
 unsafe fn global_alloc_copy(bytes: &[u8]) -> Result<HGLOBAL, String> {
+    if bytes.is_empty() {
+        return Err("empty clipboard buffer".to_owned());
+    }
     unsafe {
         let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes.len()).map_err(|e| format!("{e}"))?;
         let ptr = GlobalLock(hmem) as *mut u8;
         if ptr.is_null() {
+            let _ = GlobalFree(Some(hmem));
             return Err("GlobalLock failed".to_owned());
         }
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
@@ -158,6 +152,9 @@ unsafe fn encode_wic_source_with_format(
         let sz = GlobalSize(hmem);
         let ptr = GlobalLock(hmem) as *const u8;
         if ptr.is_null() || sz == 0 {
+            if !ptr.is_null() {
+                let _ = GlobalUnlock(hmem);
+            }
             return Err("empty encoded image output".to_owned());
         }
         let vec = std::slice::from_raw_parts(ptr, sz).to_vec();
@@ -216,10 +213,11 @@ unsafe fn wic_decode_source_pbgra(
         if w == 0 || h == 0 || w > 16384 || h > 16384 {
             return Err("invalid image dimensions".to_owned());
         }
-        let stride = w * 4;
-        let mut buf = vec![0u8; (stride * h) as usize];
+        let stride = (w as usize).checked_mul(4).ok_or("stride overflow")?;
+        let buf_len = stride.checked_mul(h as usize).ok_or("pixel buffer overflow")?;
+        let mut buf = vec![0u8; buf_len];
         converter
-            .CopyPixels(std::ptr::null(), stride, &mut buf)
+            .CopyPixels(std::ptr::null(), stride as u32, &mut buf)
             .map_err(|e| format!("CopyPixels failed: {e}"))?;
         Ok((buf, w, h))
     }
@@ -286,31 +284,49 @@ pub fn save_image_as_png(src: &Path, dst: &Path) -> Result<(), String> {
 }
 
 unsafe fn read_dib_to_png_bytes(dib: &[u8]) -> Result<Vec<u8>, String> {
-    if dib.len() < std::mem::size_of::<BITMAPINFOHEADER>() {
+    const MAX_DIB_BYTES: usize = 64 * 1024 * 1024;
+    const BI_ALPHABITFIELDS: u32 = 6;
+    if dib.len() < 12 || dib.len() > MAX_DIB_BYTES {
         return Err("invalid DIB size".to_owned());
     }
-    let bih = unsafe { std::ptr::read_unaligned(dib.as_ptr() as *const BITMAPINFOHEADER) };
-    let mut header_bytes = bih.biSize as usize;
-    if header_bytes < 40 || header_bytes > dib.len() {
-        header_bytes = 40;
-    }
-    let colors_used = if bih.biClrUsed != 0 {
-        bih.biClrUsed as usize
-    } else if bih.biBitCount <= 8 {
-        1usize << bih.biBitCount
+    let header_sz = u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]) as usize;
+    let offset = if header_sz == 12 {
+        // OS/2 BITMAPCOREHEADER: 12-byte header, 3-byte RGBTRIPLE palette entries
+        let bpp = u16::from_le_bytes([dib[10], dib[11]]);
+        let pal_entries = if bpp <= 8 && bpp > 0 { 1usize << bpp } else { 0 };
+        let avail_pal = dib.len().saturating_sub(12) / 3;
+        14 + 12 + pal_entries.min(avail_pal) * 3
     } else {
-        0
+        if dib.len() < std::mem::size_of::<BITMAPINFOHEADER>() || header_sz < 40 || header_sz > dib.len() {
+            return Err("invalid DIB header size".to_owned());
+        }
+        let bih = unsafe { std::ptr::read_unaligned(dib.as_ptr() as *const BITMAPINFOHEADER) };
+        let colors_used = if bih.biClrUsed != 0 {
+            bih.biClrUsed as usize
+        } else if bih.biBitCount > 0 && bih.biBitCount <= 8 {
+            1usize << bih.biBitCount
+        } else {
+            0
+        };
+        let bitfields_bytes = if header_sz == 40 {
+            if bih.biCompression == BI_BITFIELDS.0 {
+                12
+            } else if bih.biCompression == BI_ALPHABITFIELDS {
+                16
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let max_pal = dib.len().saturating_sub(header_sz + bitfields_bytes) / 4;
+        14 + header_sz + bitfields_bytes + colors_used.min(max_pal) * 4
     };
-    let bitfields_bytes = if bih.biSize == 40 && bih.biCompression == BI_BITFIELDS.0 {
-        12
-    } else {
-        0
-    };
-    let offset = 14 + header_bytes + colors_used * 4 + bitfields_bytes;
-    let total_sz = 14 + dib.len();
+    let total_sz = 14usize.checked_add(dib.len()).ok_or("DIB size overflow")?;
+    let total_u32 = u32::try_from(total_sz).map_err(|_| "DIB exceeds 4 GB")?;
     let bfh = BITMAPFILEHEADER {
         bfType: 0x4D42, // 'BM'
-        bfSize: total_sz as u32,
+        bfSize: total_u32,
         bfReserved1: 0,
         bfReserved2: 0,
         bfOffBits: offset.min(total_sz) as u32,
@@ -328,7 +344,13 @@ unsafe fn read_dib_to_png_bytes(dib: &[u8]) -> Result<Vec<u8>, String> {
     unsafe {
         let wic = wic_factory()?;
         let hmem = global_alloc_copy(&bmp_bytes)?;
-        let stream = CreateStreamOnHGlobal(hmem, true).map_err(|e| format!("{e}"))?;
+        let stream = match CreateStreamOnHGlobal(hmem, true) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = GlobalFree(Some(hmem));
+                return Err(format!("{e}"));
+            }
+        };
         let decoder = wic
             .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
             .map_err(|e| format!("{e}"))?;
@@ -356,6 +378,7 @@ pub fn clipboard_paste_image_to_vault(hwnd: HWND, vault_root: &Path) -> Option<(
         }
         let mut result: Option<(PathBuf, String)> = None;
 
+        const MAX_CLIP_BYTES: usize = 64 * 1024 * 1024;
         // 1. Registered "PNG" format (browsers, Snipping Tool Win+Shift+S, etc.)
         let cf_png = RegisterClipboardFormatW(w!("PNG"));
         if cf_png != 0 {
@@ -363,7 +386,7 @@ pub fn clipboard_paste_image_to_vault(hwnd: HWND, vault_root: &Path) -> Option<(
                 let hmem = HGLOBAL(h.0);
                 let sz = GlobalSize(hmem);
                 let ptr = GlobalLock(hmem) as *const u8;
-                if !ptr.is_null() && sz >= 8 {
+                if !ptr.is_null() && sz >= 8 && sz <= MAX_CLIP_BYTES {
                     let bytes = std::slice::from_raw_parts(ptr, sz).to_vec();
                     let _ = GlobalUnlock(hmem);
                     if let Ok(saved) = import_image_bytes_dedup(vault_root, &bytes, "png") {
@@ -382,7 +405,7 @@ pub fn clipboard_paste_image_to_vault(hwnd: HWND, vault_root: &Path) -> Option<(
                     let hmem = HGLOBAL(h.0);
                     let sz = GlobalSize(hmem);
                     let ptr = GlobalLock(hmem) as *const u8;
-                    if !ptr.is_null() && sz >= 40 {
+                    if !ptr.is_null() && sz >= 40 && sz <= MAX_CLIP_BYTES {
                         let dib = std::slice::from_raw_parts(ptr, sz).to_vec();
                         let _ = GlobalUnlock(hmem);
                         if let Ok(png) = read_dib_to_png_bytes(&dib) {
@@ -434,7 +457,13 @@ pub fn clipboard_write_pbgra_and_png(
     png_bytes: &[u8],
 ) -> Result<(), String> {
     const CF_DIB: u32 = 8;
-    if w == 0 || h == 0 || pbgra.len() < (w * h * 4) as usize {
+    if w == 0 || h == 0 || w > i32::MAX as u32 || h > i32::MAX as u32 {
+        return Err("invalid image dimensions".to_owned());
+    }
+    let row_bytes = (w as usize).checked_mul(4).ok_or("row overflow")?;
+    let pixel_bytes = row_bytes.checked_mul(h as usize).ok_or("image buffer overflow")?;
+    let img_sz_u32 = u32::try_from(pixel_bytes).map_err(|_| "DIB exceeds 4 GB")?;
+    if pbgra.len() < pixel_bytes {
         return Err("invalid pixel buffer".to_owned());
     }
     let bih = BITMAPINFOHEADER {
@@ -444,15 +473,14 @@ pub fn clipboard_write_pbgra_and_png(
         biPlanes: 1,
         biBitCount: 32,
         biCompression: BI_RGB.0,
-        biSizeImage: w * h * 4,
+        biSizeImage: img_sz_u32,
         ..Default::default()
     };
-    let mut dib = Vec::with_capacity(40 + (w * h * 4) as usize);
+    let mut dib = Vec::with_capacity(40usize.saturating_add(pixel_bytes));
     let bih_slice = unsafe {
         std::slice::from_raw_parts((&bih as *const BITMAPINFOHEADER) as *const u8, 40)
     };
     dib.extend_from_slice(bih_slice);
-    let row_bytes = (w * 4) as usize;
     for y in (0..h as usize).rev() {
         let row = &pbgra[y * row_bytes..(y + 1) * row_bytes];
         for px in row.chunks_exact(4) {
@@ -469,11 +497,15 @@ pub fn clipboard_write_pbgra_and_png(
         let cf_png = RegisterClipboardFormatW(w!("PNG"));
         if cf_png != 0 && !png_bytes.is_empty() {
             if let Ok(hmem) = global_alloc_copy(png_bytes) {
-                let _ = SetClipboardData(cf_png, Some(HANDLE(hmem.0)));
+                if SetClipboardData(cf_png, Some(HANDLE(hmem.0))).is_err() {
+                    let _ = GlobalFree(Some(hmem));
+                }
             }
         }
         if let Ok(hdib) = global_alloc_copy(&dib) {
-            let _ = SetClipboardData(CF_DIB, Some(HANDLE(hdib.0)));
+            if SetClipboardData(CF_DIB, Some(HANDLE(hdib.0))).is_err() {
+                let _ = GlobalFree(Some(hdib));
+            }
         }
         let _ = CloseClipboard();
     }

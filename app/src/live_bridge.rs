@@ -109,6 +109,7 @@ pub fn start_server(hwnd_raw: isize, tx: mpsc::Sender<IpcRequest>) {
         .name("slate-ipc".to_owned())
         .spawn(move || {
             let wide = to_wide_str(&name);
+            let mut pipe_errs = 0u8;
             loop {
                 let pipe: HANDLE = unsafe {
                     CreateNamedPipeW(
@@ -126,8 +127,14 @@ pub fn start_server(hwnd_raw: isize, tx: mpsc::Sender<IpcRequest>) {
                     )
                 };
                 if pipe == INVALID_HANDLE_VALUE {
-                    break;
+                    pipe_errs += 1;
+                    if pipe_errs >= 8 {
+                        break;
+                    }
+                    thread::sleep(std::time::Duration::from_millis(200));
+                    continue;
                 }
+                pipe_errs = 0;
 
                 // Blocks in kernel until a client connects (0% CPU).
                 let connected = unsafe { ConnectNamedPipe(pipe, None) }.is_ok();
@@ -144,6 +151,7 @@ pub fn start_server(hwnd_raw: isize, tx: mpsc::Sender<IpcRequest>) {
 
                 let mut req_bytes = Vec::with_capacity(1024);
                 let mut buf = [0u8; 4096];
+                let mut too_large = false;
                 loop {
                     let mut read = 0u32;
                     let ok = unsafe { ReadFile(pipe, Some(&mut buf), Some(&mut read), None) };
@@ -156,12 +164,19 @@ pub fn start_server(hwnd_raw: isize, tx: mpsc::Sender<IpcRequest>) {
                     }
                     req_bytes.extend_from_slice(&buf[..read as usize]);
                     if req_bytes.len() > 8 * 1024 * 1024 {
+                        too_large = true;
                         break;
                     }
                 }
 
-                let payload = String::from_utf8_lossy(&req_bytes).trim().to_owned();
-                let resp = if payload.is_empty() {
+                let payload = if too_large {
+                    String::new()
+                } else {
+                    String::from_utf8_lossy(&req_bytes).trim().to_owned()
+                };
+                let resp = if too_large {
+                    r#"{"ok":false,"error":"request exceeds 8 MB limit"}"#.to_owned()
+                } else if payload.is_empty() {
                     r#"{"ok":false,"error":"empty request"}"#.to_owned()
                 } else {
                     let (reply_tx, reply_rx) = mpsc::channel();

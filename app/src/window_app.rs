@@ -64,7 +64,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CXSMICON, SM_CYSIZEFRAME, SW_MAXIMIZE, SW_RESTORE,
     SW_SHOW, SW_SHOWNORMAL,
     WINDOWPLACEMENT,
-    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_HOTKEY,
+    WM_CHAR, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_HOTKEY,
     WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
@@ -573,6 +573,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_KILLFOCUS => {
             st.ui.focused = false;
             unsafe { let _ = KillTimer(Some(hwnd), TIMER_CARET); }
+            st.request_redraw();
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            st.dragging_sel = false;
+            st.ui.selecting = false;
+            st.ui.dragging_scroll = false;
+            st.dragging_splitter = false;
+            st.ink_drag_mode = 0;
+            st.pdf_drag_mode = 0;
+            st.dragging_pdf_pan = None;
+            st.ui.image_resize = None;
             st.request_redraw();
             LRESULT(0)
         }
@@ -2529,10 +2541,12 @@ impl WindowState {
                 let (l, col_b) = tab.engine.byte_to_line_col(tab.cursor);
                 let lt = tab.engine.line_text(l);
                 if col_b <= lt.len() && lt.is_char_boundary(col_b) && should_delete_empty_pair(&lt[..col_b], &lt[col_b..]) {
-                    let prev_c = lt[..col_b].chars().next_back().unwrap();
-                    let next_c = lt[col_b..].chars().next().unwrap();
-                    let ls = tab.engine.line_start_byte(l);
-                    Some((ls + col_b - prev_c.len_utf8(), ls + col_b + next_c.len_utf8()))
+                    if let (Some(prev_c), Some(next_c)) = (lt[..col_b].chars().next_back(), lt[col_b..].chars().next()) {
+                        let ls = tab.engine.line_start_byte(l);
+                        Some((ls + col_b - prev_c.len_utf8(), ls + col_b + next_c.len_utf8()))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -2664,8 +2678,7 @@ impl WindowState {
                 } else {
                     (eol, EnterPlan::ExitList(line))
                 }
-            } else if !in_code && tab.is_markdown && parse_numbered_prefix(after).is_some() {
-                let (num, rest) = parse_numbered_prefix(after).unwrap();
+            } else if let Some((num, rest)) = if !in_code && tab.is_markdown { parse_numbered_prefix(after) } else { None } {
                 if rest.trim().is_empty() {
                     if !trimmed_ws.is_empty() {
                         let drop_b = if trimmed_ws.starts_with('\t') { 1 } else { trimmed_ws.len().min(2) };
@@ -5611,6 +5624,9 @@ impl WindowState {
             "insert" => {
                 let Some(text) = v.get("text").and_then(|x| x.as_str()) else { return r#"{"ok":false}"#.to_owned(); };
                 let Some(t) = self.tabs.get_mut(tab_idx) else { return r#"{"ok":false}"#.to_owned(); };
+                if t.ephemeral || t.read_only || t.pdf.is_some() {
+                    return r#"{"ok":false,"error":"tab is protected or read-only"}"#.to_owned();
+                }
                 let pos = t.cursor.min(t.engine.len_bytes());
                 let actual = t.engine.insert(pos, text);
                 t.cursor = actual + text.len();
@@ -5624,6 +5640,9 @@ impl WindowState {
             "append" => {
                 let Some(text) = v.get("text").and_then(|x| x.as_str()) else { return r#"{"ok":false}"#.to_owned(); };
                 let Some(t) = self.tabs.get_mut(tab_idx) else { return r#"{"ok":false}"#.to_owned(); };
+                if t.ephemeral || t.read_only || t.pdf.is_some() {
+                    return r#"{"ok":false,"error":"tab is protected or read-only"}"#.to_owned();
+                }
                 let end = t.engine.len_bytes();
                 t.engine.insert(end, text);
                 t.cursor = t.engine.len_bytes();
@@ -5638,7 +5657,13 @@ impl WindowState {
                 let Some(text) = v.get("text").and_then(|x| x.as_str()) else { return r#"{"ok":false}"#.to_owned(); };
                 let Some(s1) = v.get("start_line").and_then(|x| x.as_u64()) else { return r#"{"ok":false}"#.to_owned(); };
                 let e1 = v.get("end_line").and_then(|x| x.as_u64()).unwrap_or(s1);
+                if e1 < s1 {
+                    return r#"{"ok":false,"error":"start_line must be <= end_line"}"#.to_owned();
+                }
                 let Some(t) = self.tabs.get_mut(tab_idx) else { return r#"{"ok":false}"#.to_owned(); };
+                if t.ephemeral || t.read_only || t.pdf.is_some() {
+                    return r#"{"ok":false,"error":"tab is protected or read-only"}"#.to_owned();
+                }
                 let total = t.engine.line_count();
                 let s0 = (s1 as usize).saturating_sub(1).min(total.saturating_sub(1));
                 let e0 = (e1 as usize).saturating_sub(1).min(total.saturating_sub(1));
@@ -6436,8 +6461,12 @@ impl WindowState {
         if !tab.is_markdown { return false; }
         let (line_idx, col_b) = tab.engine.byte_to_line_col(pos);
         let lt = tab.engine.line_text(line_idx);
-        let before = &lt[..col_b.min(lt.len())];
-        let after = &lt[col_b.min(lt.len())..];
+        let mut c_col = col_b.min(lt.len());
+        while c_col > 0 && !lt.is_char_boundary(c_col) {
+            c_col -= 1;
+        }
+        let before = &lt[..c_col];
+        let after = &lt[c_col..];
         let Some(open_rel) = before.rfind("[[") else { return false };
         if before[open_rel + 2..].contains("]]") { return false; }
         let Some(close_rel) = after.find("]]") else { return false };

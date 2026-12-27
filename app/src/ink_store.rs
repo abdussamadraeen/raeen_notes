@@ -98,6 +98,9 @@ impl InkCanvasState {
     }
 
     pub fn set_hsv(&mut self, h: f32, s: f32, v: f32) {
+        if !h.is_finite() || !s.is_finite() || !v.is_finite() {
+            return;
+        }
         self.hsv_h = h.rem_euclid(360.0);
         self.hsv_s = s.clamp(0.0, 1.0);
         self.hsv_v = v.clamp(0.0, 1.0);
@@ -190,7 +193,7 @@ impl InkCanvasState {
     }
 
     pub fn push_point(&mut self, nx: f32, ny: f32) {
-        if !self.drawing {
+        if !self.drawing || !nx.is_finite() || !ny.is_finite() {
             return;
         }
         if self.tool == InkTool::Eraser {
@@ -324,6 +327,10 @@ impl InkCanvasState {
     }
 
     pub fn undo(&mut self) {
+        self.drawing = false;
+        self.active_stroke = None;
+        self.lasso_drag = None;
+        self.last_erase_pt = None;
         self.selected_strokes.clear();
         if let Some(prev) = self.undo_stack.pop() {
             self.redo_stack.push(self.strokes.clone());
@@ -332,6 +339,10 @@ impl InkCanvasState {
     }
 
     pub fn redo(&mut self) {
+        self.drawing = false;
+        self.active_stroke = None;
+        self.lasso_drag = None;
+        self.last_erase_pt = None;
         self.selected_strokes.clear();
         if let Some(next) = self.redo_stack.pop() {
             self.undo_stack.push(self.strokes.clone());
@@ -340,6 +351,9 @@ impl InkCanvasState {
     }
 
     pub fn clear(&mut self) {
+        self.drawing = false;
+        self.lasso_drag = None;
+        self.last_erase_pt = None;
         if !self.strokes.is_empty() {
             self.snapshot_undo();
             self.strokes.clear();
@@ -353,9 +367,15 @@ impl InkCanvasState {
         let assets = vault_root.join("assets");
         fs::create_dir_all(&assets).map_err(|e| format!("create assets dir failed: {e}"))?;
         let (y, m, d, hh, mm) = local_now_parts();
-        let ts = slate_core::history_tree::now_ms() % 1000;
-        let fname = format!("sketch-{y:04}{m:02}{d:02}-{hh:02}{mm:02}-{ts:03}.ink.json");
-        let path = assets.join(&fname);
+        let ts = slate_core::history_tree::now_ms() % 100_000;
+        let mut fname = format!("sketch-{y:04}{m:02}{d:02}-{hh:02}{mm:02}-{ts:05}.ink.json");
+        let mut path = assets.join(&fname);
+        let mut seq = 2usize;
+        while path.exists() {
+            fname = format!("sketch-{y:04}{m:02}{d:02}-{hh:02}{mm:02}-{ts:05}-{seq}.ink.json");
+            path = assets.join(&fname);
+            seq += 1;
+        }
         fs::write(&path, encode_ink_json(&self.strokes).as_bytes())
             .map_err(|e| format!("write sketch failed: {e}"))?;
         Ok((path, format!("assets/{fname}")))
