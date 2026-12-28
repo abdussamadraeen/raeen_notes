@@ -262,6 +262,34 @@ pub fn strip_inline_rich(raw: &str, trim_prefix_bytes: usize) -> StrippedRichTex
     };
 
     while i < raw_bytes.len() {
+        // ***bold italic***
+        if raw_bytes[i..].starts_with(b"***") {
+            if let Some(rel_end) = raw[i + 3..].find("***") {
+                if rel_end > 0 {
+                    skip_u16(3, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
+                    let start_d = disp_u16_idx as u32;
+                    for ch in raw[i + 3..i + 3 + rel_end].chars() {
+                        push_char(ch, &mut raw_u16_idx, &mut disp_u16_idx, &mut display, &mut raw_to_disp_u16, &mut disp_to_raw_u16);
+                    }
+                    let len_d = (disp_u16_idx as u32).saturating_sub(start_d);
+                    spans.push(RichSpan {
+                        start_u16: start_d,
+                        len_u16: len_d,
+                        style: RichSpanStyle::Bold,
+                        target: None,
+                    });
+                    spans.push(RichSpan {
+                        start_u16: start_d,
+                        len_u16: len_d,
+                        style: RichSpanStyle::Italic,
+                        target: None,
+                    });
+                    skip_u16(3, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
+                    i += 3 + rel_end + 3;
+                    continue;
+                }
+            }
+        }
         // **bold**
         if raw_bytes[i..].starts_with(b"**") {
             if let Some(rel_end) = raw[i + 2..].find("**") {
@@ -658,6 +686,15 @@ pub fn parse_rich_doc(markdown: &str) -> RichDocument {
         }
 
         if trimmed.starts_with('|') && trimmed.matches('|').count() >= 2 {
+            let neighbor_is_pipe = lines
+                .get(line_idx.saturating_sub(1))
+                .filter(|_| line_idx > 0)
+                .map(|l| l.trim_start().starts_with('|') && l.matches('|').count() >= 2)
+                .unwrap_or(false)
+                || lines
+                    .get(line_idx + 1)
+                    .map(|l| l.trim_start().starts_with('|') && l.matches('|').count() >= 2)
+                    .unwrap_or(false);
             if is_table_separator(trimmed) {
                 blocks.push(RichBlock {
                     line_idx,
@@ -668,35 +705,37 @@ pub fn parse_rich_doc(markdown: &str) -> RichDocument {
                 });
                 continue;
             }
-            let next_is_sep = lines
-                .get(line_idx + 1)
-                .map(|l| is_table_separator(l))
-                .unwrap_or(false);
-            let ranges = split_table_cell_ranges(raw);
-            if !ranges.is_empty() {
-                let cells = ranges
-                    .into_iter()
-                    .map(|(cs, ce)| {
-                        let stripped = strip_inline_rich(&raw[cs..ce], 0);
-                        word_count += stripped.display.split_whitespace().count();
-                        RichTableCell {
-                            raw_start_b: cs,
-                            raw_end_b: ce,
-                            text: stripped,
-                        }
-                    })
-                    .collect();
-                blocks.push(RichBlock {
-                    line_idx,
-                    raw: raw.to_owned(),
-                    trim_prefix_bytes: 0,
-                    kind: RichBlockKind::TableRow {
-                        is_header: next_is_sep,
-                        cells,
-                    },
-                    text: empty_text(raw_u16_len),
-                });
-                continue;
+            if neighbor_is_pipe {
+                let next_is_sep = lines
+                    .get(line_idx + 1)
+                    .map(|l| is_table_separator(l))
+                    .unwrap_or(false);
+                let ranges = split_table_cell_ranges(raw);
+                if !ranges.is_empty() {
+                    let cells = ranges
+                        .into_iter()
+                        .map(|(cs, ce)| {
+                            let stripped = strip_inline_rich(&raw[cs..ce], 0);
+                            word_count += stripped.display.split_whitespace().count();
+                            RichTableCell {
+                                raw_start_b: cs,
+                                raw_end_b: ce,
+                                text: stripped,
+                            }
+                        })
+                        .collect();
+                    blocks.push(RichBlock {
+                        line_idx,
+                        raw: raw.to_owned(),
+                        trim_prefix_bytes: 0,
+                        kind: RichBlockKind::TableRow {
+                            is_header: next_is_sep,
+                            cells,
+                        },
+                        text: empty_text(raw_u16_len),
+                    });
+                    continue;
+                }
             }
         }
 
@@ -766,6 +805,8 @@ pub fn parse_rich_doc(markdown: &str) -> RichDocument {
         } else if let Some(after_q) = after.strip_prefix("> ") {
             let (qk, extra) = if after_q.starts_with("[!WARNING] ") || after_q.starts_with("[!CAUTION] ") {
                 (2, 11)
+            } else if after_q.starts_with("[!STICKY] ") {
+                (3, 10)
             } else if after_q.starts_with("[!NOTE] ") {
                 (1, 8)
             } else if after_q.starts_with("[!TIP] ") {
@@ -845,7 +886,11 @@ pub fn toggle_inline_wrap_text(
 pub fn smart_enter_continuation(line: &str) -> Option<String> {
     let ws: String = line.chars().take_while(|&c| c == ' ' || c == '\t').collect();
     let after = &line[ws.len()..];
-    if after == "- [ ] " || after == "- [ ]" || after == "- [x] " || after == "- " || after == "* " || after == "> " {
+    let after_trim = after.trim_end();
+    if matches!(
+        after_trim,
+        "- [ ]" | "- [x]" | "- [X]" | "* [ ]" | "* [x]" | "* [X]" | "-" | "*" | ">"
+    ) {
         return None;
     }
     if let Some((num, rest)) = parse_numbered_prefix(after) {
@@ -857,6 +902,9 @@ pub fn smart_enter_continuation(line: &str) -> Option<String> {
     }
     if after.starts_with("- [ ] ") || after.starts_with("- [x] ") || after.starts_with("- [X] ") {
         return Some(format!("{ws}- [ ] "));
+    }
+    if after.starts_with("* [ ] ") || after.starts_with("* [x] ") || after.starts_with("* [X] ") {
+        return Some(format!("{ws}* [ ] "));
     }
     if after.starts_with("- ") {
         return Some(format!("{ws}- "));
@@ -870,46 +918,74 @@ pub fn smart_enter_continuation(line: &str) -> Option<String> {
     Some(ws)
 }
 
+/// If `col_b` lies inside a balanced inline span (`**bold**`, `*italic*`, `==mark==`, `~~strike~~`,
+/// `` `code` ``), returns the outer byte range `(span_start_b, span_end_b)` on `line`.
+pub fn enclosing_inline_span(line: &str, col_b: usize, marker: &str) -> Option<(usize, usize)> {
+    let c = col_b.min(line.len());
+    let mlen = marker.len();
+    if mlen == 0 {
+        return None;
+    }
+    let bytes = line.as_bytes();
+    let mbytes = marker.as_bytes();
+    let mut i = 0usize;
+    while i + mlen <= bytes.len() {
+        let matches_marker = bytes[i..].starts_with(mbytes)
+            && (marker != "*"
+                || (!bytes[i..].starts_with(b"**") && (i == 0 || bytes[i - 1] != b'*')));
+        if matches_marker {
+            let inner_start = i + mlen;
+            if let Some(rel) = line[inner_start..].find(marker) {
+                let close_start = inner_start + rel;
+                let valid_close = marker != "*"
+                    || (!bytes[close_start..].starts_with(b"**")
+                        && (close_start == 0 || bytes[close_start - 1] != b'*'));
+                if valid_close {
+                    let close_end = close_start + mlen;
+                    if c >= inner_start && c <= close_start {
+                        return Some((i, close_end));
+                    }
+                    i = close_end;
+                    continue;
+                }
+            }
+        }
+        if let Some(ch) = line[i..].chars().next() {
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    None
+}
+
 /// Detects whether `col_b` sits inside balanced `**bold**`, `*italic*`, or `==highlight==`
 /// (including empty `**|**`, `*|*`, or `==|==` immediately after toggling formatting).
 pub fn inline_styles_at_cursor(line: &str, col_b: usize) -> (bool, bool, bool) {
-    let c = col_b.min(line.len());
-    let has_enclosing = |marker: &str| -> bool {
-        let mlen = marker.len();
-        let bytes = line.as_bytes();
-        let mbytes = marker.as_bytes();
-        let mut i = 0usize;
-        while i + mlen <= bytes.len() {
-            let matches_marker = bytes[i..].starts_with(mbytes)
-                && (marker != "*"
-                    || (!bytes[i..].starts_with(b"**")
-                        && (i == 0 || bytes[i - 1] != b'*')));
-            if matches_marker {
-                let inner_start = i + mlen;
-                if let Some(rel) = line[inner_start..].find(marker) {
-                    let close_start = inner_start + rel;
-                    let valid_close = marker != "*"
-                        || (!bytes[close_start..].starts_with(b"**")
-                            && (close_start == 0 || bytes[close_start - 1] != b'*'));
-                    if valid_close {
-                        let close_end = close_start + mlen;
-                        if c >= inner_start && c <= close_start {
-                            return true;
-                        }
-                        i = close_end;
-                        continue;
-                    }
-                }
-            }
-            if let Some(ch) = line[i..].chars().next() {
-                i += ch.len_utf8();
-            } else {
-                break;
-            }
+    (
+        enclosing_inline_span(line, col_b, "**").is_some(),
+        enclosing_inline_span(line, col_b, "*").is_some(),
+        enclosing_inline_span(line, col_b, "==").is_some(),
+    )
+}
+
+fn count_unmatched_marker(before: &str, marker: &str) -> usize {
+    let bytes = before.as_bytes();
+    let mbytes = marker.as_bytes();
+    let mut i = 0usize;
+    let mut count = 0usize;
+    while i + mbytes.len() <= bytes.len() {
+        if bytes[i..].starts_with(mbytes)
+            && (marker != "*"
+                || (!bytes[i..].starts_with(b"**") && (i == 0 || bytes[i - 1] != b'*')))
+        {
+            count += 1;
+            i += mbytes.len();
+        } else {
+            i += 1;
         }
-        false
-    };
-    (has_enclosing("**"), has_enclosing("*"), has_enclosing("=="))
+    }
+    count
 }
 
 /// When pressing Enter right before closing inline markers (`**`, `==`, `~~`, `*`, `` ` ``),
@@ -920,18 +996,18 @@ pub fn inline_close_advance(line: &str, col_b: usize) -> usize {
     for _ in 0..4 {
         let rest = &line[cur..];
         let before = &line[..cur];
-        if rest.starts_with("**") && before.contains("**") {
+        if rest.starts_with("**") && count_unmatched_marker(before, "**") % 2 == 1 {
             cur += 2;
-        } else if rest.starts_with("==") && before.contains("==") {
+        } else if rest.starts_with("==") && count_unmatched_marker(before, "==") % 2 == 1 {
             cur += 2;
-        } else if rest.starts_with("~~") && before.contains("~~") {
+        } else if rest.starts_with("~~") && count_unmatched_marker(before, "~~") % 2 == 1 {
             cur += 2;
         } else if rest.starts_with('*')
             && !rest.starts_with("**")
-            && before.bytes().any(|b| b == b'*')
+            && count_unmatched_marker(before, "*") % 2 == 1
         {
             cur += 1;
-        } else if rest.starts_with('`') && before.contains('`') {
+        } else if rest.starts_with('`') && count_unmatched_marker(before, "`") % 2 == 1 {
             cur += 1;
         } else {
             break;
@@ -1084,7 +1160,10 @@ pub fn table_modify_row_col(
             rows.insert(insert_at, vec![String::new(); col_count]);
         }
         "del_row" => {
-            if rows.len() <= 2 || (rel == 1 && is_table_separator(&all_lines[target_line])) {
+            if rows.len() <= 2
+                || (rel == 1 && is_table_separator(&all_lines[target_line]))
+                || (rel == 0 && rows.len() >= 2 && is_table_separator(&all_lines[start + 1]))
+            {
                 return None;
             }
             rows.remove(rel);

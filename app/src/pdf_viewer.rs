@@ -101,7 +101,9 @@ pub struct PdfTabState {
     pub auto_shape: bool,
     /// Vector annotation layer indexed by 0-based page number.
     pub annots: HashMap<u32, Vec<PdfAnnot>>,
-    pub redo_stack: HashMap<u32, Vec<PdfAnnot>>,
+    pub undo_snapshots: HashMap<u32, Vec<Vec<PdfAnnot>>>,
+    pub redo_snapshots: HashMap<u32, Vec<Vec<PdfAnnot>>>,
+    pub erased_in_drag: bool,
     pub active_annot: Option<(u32, PdfAnnot)>,
     pub active_stroke_started: std::time::Instant,
     pub active_times_ms: Vec<f64>,
@@ -114,6 +116,7 @@ pub struct PdfTabState {
     pub active_text_box: Option<(u32, f32, f32, f32, String)>,
     /// Whether the left miniature page thumbnail rail is visible.
     pub show_thumbs: bool,
+    pub thumb_scroll_y: f32,
     /// Inline PDF text search bar state (powered by in-memory Windows OCR word boxes).
     pub search_open: bool,
     pub search_query: String,
@@ -165,7 +168,9 @@ impl PdfTabState {
             opacity: 1.0,
             auto_shape: true,
             annots: HashMap::new(),
-            redo_stack: HashMap::new(),
+            undo_snapshots: HashMap::new(),
+            redo_snapshots: HashMap::new(),
+            erased_in_drag: false,
             active_annot: None,
             active_stroke_started: std::time::Instant::now(),
             active_times_ms: Vec::new(),
@@ -175,6 +180,7 @@ impl PdfTabState {
             page_rotations: HashMap::new(),
             active_text_box: None,
             show_thumbs: false,
+            thumb_scroll_y: 0.0,
             search_open: false,
             search_query: String::new(),
             search_hits: Vec::new(),
@@ -410,6 +416,16 @@ impl PdfTabState {
         }
     }
 
+    fn snapshot_page_undo(&mut self, page_idx: u32) {
+        self.redo_snapshots.remove(&page_idx);
+        let snap = self.annots.get(&page_idx).cloned().unwrap_or_default();
+        let stack = self.undo_snapshots.entry(page_idx).or_default();
+        if stack.len() >= 48 {
+            stack.remove(0);
+        }
+        stack.push(snap);
+    }
+
     pub fn begin_draw(&mut self, page_idx: u32, px_pt: f32, py_pt: f32) {
         self.current_page = page_idx;
         let w_base = self.size_pt.clamp(1.0, 18.0);
@@ -417,6 +433,7 @@ impl PdfTabState {
         match self.tool {
             PdfTool::Hand => {}
             PdfTool::Eraser => {
+                self.erased_in_drag = false;
                 self.last_erase_pt = Some((page_idx, px_pt, py_pt));
                 self.erase_segment(page_idx, px_pt, py_pt, px_pt, py_pt);
             }
@@ -528,6 +545,7 @@ impl PdfTabState {
 
     pub fn end_draw(&mut self) {
         self.last_erase_pt = None;
+        self.erased_in_drag = false;
         if let Some((pg, mut annot)) = self.active_annot.take() {
             if let PdfAnnot::Stroke {
                 ref mut points,
@@ -550,7 +568,7 @@ impl PdfTabState {
                 PdfAnnot::Text { text, .. } => !text.trim().is_empty(),
             };
             if valid {
-                self.redo_stack.remove(&pg);
+                self.snapshot_page_undo(pg);
                 self.annots.entry(pg).or_default().push(annot);
                 self.dirty_annots = true;
                 self.save_sidecar_annots();
@@ -568,7 +586,7 @@ impl PdfTabState {
         }
         let (pw, _ph) = self.page_sizes.get(pg as usize).copied().unwrap_or((612.0, 792.0));
         let w_pt = (pw - x_pt - 18.0).clamp(140.0, 260.0);
-        self.redo_stack.remove(&pg);
+        self.snapshot_page_undo(pg);
         self.annots.entry(pg).or_default().push(PdfAnnot::Text {
             color_rgb: self.color_rgb,
             font_pt,
@@ -714,75 +732,93 @@ impl PdfTabState {
 
     fn erase_segment(&mut self, page_idx: u32, ax: f32, ay: f32, bx: f32, by: f32) {
         let base_r = (self.size_pt * 2.0).clamp(8.0, 24.0);
-        if let Some(list) = self.annots.get_mut(&page_idx) {
-            let mut changed = false;
-            let mut next = Vec::with_capacity(list.len());
-            for a in list.drain(..) {
-                match a {
-                    PdfAnnot::Stroke { color_rgb, width_pt, alpha, points, widths } => {
-                        let r = base_r + width_pt * 0.45;
-                        if let Some(frags) = slate_core::split_polyline_by_eraser(&points, &widths, ax, ay, bx, by, r) {
-                            changed = true;
-                            for (pts, ws) in frags {
-                                next.push(PdfAnnot::Stroke { color_rgb, width_pt, alpha, points: pts, widths: ws });
-                            }
-                        } else if slate_core::stroke_hits_point(&points, bx, by, r) {
-                            changed = true;
-                        } else {
-                            next.push(PdfAnnot::Stroke { color_rgb, width_pt, alpha, points, widths });
+        let Some(orig_list) = self.annots.get(&page_idx) else {
+            return;
+        };
+        let mut changed = false;
+        let mut next = Vec::with_capacity(orig_list.len());
+        for a in orig_list {
+            match a {
+                PdfAnnot::Stroke { color_rgb, width_pt, alpha, points, widths } => {
+                    let r = base_r + width_pt * 0.45;
+                    if let Some(frags) = slate_core::split_polyline_by_eraser(points, widths, ax, ay, bx, by, r) {
+                        changed = true;
+                        for (pts, ws) in frags {
+                            next.push(PdfAnnot::Stroke { color_rgb: *color_rgb, width_pt: *width_pt, alpha: *alpha, points: pts, widths: ws });
                         }
+                    } else if slate_core::stroke_hits_point(points, bx, by, r) {
+                        changed = true;
+                    } else {
+                        next.push(a.clone());
                     }
-                    PdfAnnot::Rect { color_rgb, alpha, filled, x0, y0, x1, y1 } => {
-                        let (minx, maxx) = (x0.min(x1) - 6.0, x0.max(x1) + 6.0);
-                        let (miny, maxy) = (y0.min(y1) - 6.0, y0.max(y1) + 6.0);
-                        if bx >= minx && bx <= maxx && by >= miny && by <= maxy {
-                            changed = true;
-                        } else {
-                            next.push(PdfAnnot::Rect { color_rgb, alpha, filled, x0, y0, x1, y1 });
-                        }
+                }
+                PdfAnnot::Rect { x0, y0, x1, y1, .. } => {
+                    let (minx, maxx) = (x0.min(*x1) - 6.0, x0.max(*x1) + 6.0);
+                    let (miny, maxy) = (y0.min(*y1) - 6.0, y0.max(*y1) + 6.0);
+                    if bx >= minx && bx <= maxx && by >= miny && by <= maxy {
+                        changed = true;
+                    } else {
+                        next.push(a.clone());
                     }
-                    PdfAnnot::Text { color_rgb, font_pt, alpha, x_pt, y_pt, w_pt, text } => {
-                        let lines = text.lines().count().max(1) as f32;
-                        let h = lines * font_pt * 1.42 + 8.0;
-                        if bx >= x_pt - 6.0 && bx <= x_pt + w_pt + 6.0 && by >= y_pt - 6.0 && by <= y_pt + h {
-                            changed = true;
-                        } else {
-                            next.push(PdfAnnot::Text { color_rgb, font_pt, alpha, x_pt, y_pt, w_pt, text });
-                        }
+                }
+                PdfAnnot::Text { font_pt, x_pt, y_pt, w_pt, text, .. } => {
+                    let lines = text.lines().count().max(1) as f32;
+                    let h = lines * font_pt * 1.42 + 8.0;
+                    if bx >= x_pt - 6.0 && bx <= x_pt + w_pt + 6.0 && by >= y_pt - 6.0 && by <= y_pt + h {
+                        changed = true;
+                    } else {
+                        next.push(a.clone());
                     }
                 }
             }
-            *list = next;
-            if changed {
-                self.dirty_annots = true;
-                self.save_sidecar_annots();
+        }
+        if changed {
+            if !self.erased_in_drag {
+                self.snapshot_page_undo(page_idx);
+                self.erased_in_drag = true;
             }
+            if next.is_empty() {
+                self.annots.remove(&page_idx);
+            } else {
+                self.annots.insert(page_idx, next);
+            }
+            self.dirty_annots = true;
+            self.save_sidecar_annots();
         }
     }
 
     pub fn undo_page(&mut self, page_idx: u32) {
-        if let Some(list) = self.annots.get_mut(&page_idx) {
-            if let Some(popped) = list.pop() {
-                self.redo_stack.entry(page_idx).or_default().push(popped);
-                self.dirty_annots = true;
-                self.save_sidecar_annots();
+        if let Some(prev) = self.undo_snapshots.get_mut(&page_idx).and_then(|s| s.pop()) {
+            let cur = self.annots.get(&page_idx).cloned().unwrap_or_default();
+            self.redo_snapshots.entry(page_idx).or_default().push(cur);
+            if prev.is_empty() {
+                self.annots.remove(&page_idx);
+            } else {
+                self.annots.insert(page_idx, prev);
             }
+            self.dirty_annots = true;
+            self.save_sidecar_annots();
         }
     }
 
     pub fn redo_page(&mut self, page_idx: u32) {
-        if let Some(stack) = self.redo_stack.get_mut(&page_idx) {
-            if let Some(item) = stack.pop() {
-                self.annots.entry(page_idx).or_default().push(item);
-                self.dirty_annots = true;
-                self.save_sidecar_annots();
+        if let Some(next) = self.redo_snapshots.get_mut(&page_idx).and_then(|s| s.pop()) {
+            let cur = self.annots.get(&page_idx).cloned().unwrap_or_default();
+            self.undo_snapshots.entry(page_idx).or_default().push(cur);
+            if next.is_empty() {
+                self.annots.remove(&page_idx);
+            } else {
+                self.annots.insert(page_idx, next);
             }
+            self.dirty_annots = true;
+            self.save_sidecar_annots();
         }
     }
 
     pub fn clear_page(&mut self, page_idx: u32) {
-        self.redo_stack.remove(&page_idx);
-        if self.annots.remove(&page_idx).is_some() {
+        if self.annots.get(&page_idx).is_some_and(|v| !v.is_empty()) {
+            self.snapshot_page_undo(page_idx);
+            self.annots.remove(&page_idx);
             self.dirty_annots = true;
             self.save_sidecar_annots();
         }
@@ -943,7 +979,13 @@ pub fn save_annotated_pdf_incremental(
     rotations: &HashMap<u32, u16>,
 ) -> Result<usize, String> {
     let orig = fs::read(src_pdf).map_err(|e| format!("read source PDF failed: {e}"))?;
-    let text = String::from_utf8_lossy(&orig);
+    // Map every raw byte 1:1 to a single ASCII byte so binary streams before startxref
+    // never expand to 3-byte U+FFFD replacement sequences and shift startxref byte offsets.
+    let scan_bytes: Vec<u8> = orig
+        .iter()
+        .map(|&b| if b < 0x80 { b } else { b'?' })
+        .collect();
+    let text = String::from_utf8(scan_bytes).unwrap_or_default();
 
     // Locate previous startxref + verify classic xref table (reject PDF 1.5+ /XRef streams!).
     let prev_xref = find_last_startxref(&text)
@@ -1018,7 +1060,7 @@ pub fn save_annotated_pdf_incremental(
         };
         let &(_pw, ph) = page_sizes.get(pg_idx as usize).unwrap_or(&(612.0, 792.0));
 
-        let Some(orig_page_dict) = extract_obj_dict(&text, page_obj_id) else {
+        let Some(orig_page_dict) = extract_obj_dict_gen(&text, page_obj_id, page_obj_gen) else {
             continue;
         };
         let mut annot_refs_str = extract_existing_annots(&text, &orig_page_dict);
@@ -1394,7 +1436,11 @@ fn parse_dict_ref(s: &str, key: &str) -> Option<(u32, u32)> {
 }
 
 fn extract_obj_dict(text: &str, obj_id: u32) -> Option<String> {
-    let needle = format!("{obj_id} 0 obj");
+    extract_obj_dict_gen(text, obj_id, 0)
+}
+
+fn extract_obj_dict_gen(text: &str, obj_id: u32, obj_gen: u32) -> Option<String> {
+    let needle = format!("{obj_id} {obj_gen} obj");
     let mut search_from = 0usize;
     let mut found = None;
     while let Some(pos) = text[search_from..].find(&needle) {

@@ -39,6 +39,7 @@ pub struct InkCanvasState {
     pub lasso_poly: Vec<(f32, f32)>,
     pub lasso_drag: Option<(f32, f32)>,
     pub show_color_studio: bool,
+    pub recolor_snapshotted: bool,
 }
 
 impl Default for InkCanvasState {
@@ -70,11 +71,32 @@ impl Default for InkCanvasState {
             lasso_poly: Vec::new(),
             lasso_drag: None,
             show_color_studio: false,
+            recolor_snapshotted: false,
         }
     }
 }
 
 impl InkCanvasState {
+    pub fn load_fresh(&mut self, strokes: Vec<InkStroke>, paper: PaperStyle) {
+        self.drawing = false;
+        self.active_stroke = None;
+        self.active_raw_pts.clear();
+        self.active_times_ms.clear();
+        self.lasso_drag = None;
+        self.last_erase_pt = None;
+        self.erased_in_drag = false;
+        self.recolor_snapshotted = false;
+        self.lasso_poly.clear();
+        self.selected_strokes.clear();
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.strokes = strokes;
+        self.paper = paper;
+    }
+
+    pub fn end_recolor_drag(&mut self) {
+        self.recolor_snapshotted = false;
+    }
     fn snapshot_undo(&mut self) {
         self.redo_stack.clear();
         if self.undo_stack.len() >= 48 {
@@ -93,7 +115,15 @@ impl InkCanvasState {
         self.hsv_v = v;
         self.record_recent_color(self.color_rgb);
         if !self.selected_strokes.is_empty() {
-            self.recolor_selected(self.color_rgb);
+            if !self.recolor_snapshotted {
+                self.recolor_selected(self.color_rgb);
+            } else {
+                for &idx in &self.selected_strokes {
+                    if let Some(st) = self.strokes.get_mut(idx) {
+                        st.color_rgb = self.color_rgb;
+                    }
+                }
+            }
         }
     }
 
@@ -106,7 +136,16 @@ impl InkCanvasState {
         self.hsv_v = v.clamp(0.0, 1.0);
         self.color_rgb = hsv_to_rgb(self.hsv_h, self.hsv_s, self.hsv_v);
         if !self.selected_strokes.is_empty() {
-            self.recolor_selected(self.color_rgb);
+            if !self.recolor_snapshotted {
+                self.recolor_selected(self.color_rgb);
+                self.recolor_snapshotted = true;
+            } else {
+                for &idx in &self.selected_strokes {
+                    if let Some(st) = self.strokes.get_mut(idx) {
+                        st.color_rgb = self.color_rgb;
+                    }
+                }
+            }
         }
     }
 

@@ -80,6 +80,7 @@ pub(crate) fn active_folder_label(tab: &TabDoc, vault_root: &Path) -> String {
 
 #[allow(unsafe_op_in_unsafe_fn)]
 unsafe fn draw_spectrum_bar(
+    painter: &ScreenPainter,
     dc: &ID2D1DeviceContext,
     brush: &ID2D1SolidColorBrush,
     x: f32,
@@ -88,29 +89,7 @@ unsafe fn draw_spectrum_bar(
     h: f32,
     border: D2D1_COLOR_F,
 ) {
-    let cols = 48usize;
-    let rows = 4usize;
-    let cw = w / cols as f32;
-    let rh = h / rows as f32;
-    for r in 0..rows {
-        let fy = (r as f32 + 0.5) / rows as f32;
-        let py = y + r as f32 * rh;
-        for c in 0..cols {
-            let fx = (c as f32 + 0.5) / cols as f32;
-            let px = x + c as f32 * cw;
-            let rgb = slate_core::spectrum_bar_pick(fx, fy);
-            brush.SetColor(&hex(rgb, 1.0));
-            dc.FillRectangle(
-                &D2D_RECT_F {
-                    left: px,
-                    top: py,
-                    right: (px + cw + 0.6).min(x + w),
-                    bottom: (py + rh + 0.6).min(y + h),
-                },
-                brush,
-            );
-        }
-    }
+    painter.draw_spectrum_bitmap(dc, x, y, w, h);
     brush.SetColor(&border);
     dc.DrawRectangle(&D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }, brush, 1.0, None);
 }
@@ -127,46 +106,37 @@ unsafe fn draw_opacity_slider(
     vertical: bool,
 ) {
     let [x, y, w, h] = rect;
-    // Crisp 4px checkerboard backing (ImageToolbox / ProCraft alpha bar)
-    let cell = 4.0f32;
-    let cols = (w / cell).ceil() as usize;
-    let rows = (h / cell).ceil() as usize;
-    for r in 0..rows {
-        let cy0 = y + r as f32 * cell;
-        let cy1 = (cy0 + cell).min(y + h);
-        for c in 0..cols {
-            let cx0 = x + c as f32 * cell;
-            let cx1 = (cx0 + cell).min(x + w);
-            let light = (r + c) % 2 == 0;
-            brush.SetColor(&hex(if light { 0xE2E8F0 } else { 0x94A3B8 }, 1.0));
-            dc.FillRectangle(&D2D_RECT_F { left: cx0, top: cy0, right: cx1, bottom: cy1 }, brush);
-        }
-    }
+    painter.fill_checkerboard_rect(dc, x, y, w, h);
 
-    let steps = 16usize;
+    let c_low = hex(rgb, 0.15);
+    let c_high = hex(rgb, 1.0);
     if vertical {
-        let sh = h / steps as f32;
-        for i in 0..steps {
-            let t = 1.0 - (i as f32 + 0.5) / steps as f32;
-            let a = (0.15 + t * 0.85).clamp(0.15, 1.0);
-            let py = y + i as f32 * sh;
-            brush.SetColor(&hex(rgb, a));
-            dc.FillRectangle(&D2D_RECT_F { left: x, top: py, right: x + w, bottom: (py + sh + 0.6).min(y + h) }, brush);
-        }
+        painter.fill_linear_gradient_rect(
+            dc,
+            x,
+            y,
+            w,
+            h,
+            (x, y),
+            (x, y + h),
+            &[(0.0, c_high), (1.0, c_low)],
+        );
         painter.stroke_rounded(dc, brush, x, y, w, h, 4.0, border, 1.0);
         let t = ((opacity.clamp(0.15, 1.0) - 0.15) / 0.85).clamp(0.0, 1.0);
         let ty = y + (1.0 - t) * h;
         painter.fill_rounded(dc, brush, x - 2.0, ty - 2.5, w + 4.0, 5.0, 2.5, hex(0xFFFFFF, 0.96));
         painter.stroke_rounded(dc, brush, x - 2.0, ty - 2.5, w + 4.0, 5.0, 2.5, hex(0x0F172A, 0.8), 1.0);
     } else {
-        let sw = w / steps as f32;
-        for i in 0..steps {
-            let t = (i as f32 + 0.5) / steps as f32;
-            let a = (0.15 + t * 0.85).clamp(0.15, 1.0);
-            let px = x + i as f32 * sw;
-            brush.SetColor(&hex(rgb, a));
-            dc.FillRectangle(&D2D_RECT_F { left: px, top: y, right: (px + sw + 0.6).min(x + w), bottom: y + h }, brush);
-        }
+        painter.fill_linear_gradient_rect(
+            dc,
+            x,
+            y,
+            w,
+            h,
+            (x, y),
+            (x + w, y),
+            &[(0.0, c_low), (1.0, c_high)],
+        );
         painter.stroke_rounded(dc, brush, x, y, w, h, 4.0, border, 1.0);
         let t = ((opacity.clamp(0.15, 1.0) - 0.15) / 0.85).clamp(0.0, 1.0);
         let tx = x + 3.0 + t * (w - 6.0).max(1.0);
@@ -188,41 +158,31 @@ unsafe fn draw_hsv_color_plane(
     border: D2D1_COLOR_F,
 ) {
     let [sx, sy, sw, sh] = sv_rect;
-    let cols = 18usize;
-    let rows = 12usize;
-    let cw = sw / cols as f32;
-    let rh = sh / rows as f32;
-    for r in 0..rows {
-        let fy = (r as f32 + 0.5) / rows as f32;
-        let py = sy + r as f32 * rh;
-        for c in 0..cols {
-            let fx = (c as f32 + 0.5) / cols as f32;
-            let px = sx + c as f32 * cw;
-            let rgb = slate_core::sv_square_pick(hsv_h, fx, fy);
-            brush.SetColor(&hex(rgb, 1.0));
-            dc.FillRectangle(
-                &D2D_RECT_F {
-                    left: px,
-                    top: py,
-                    right: (px + cw + 0.6).min(sx + sw),
-                    bottom: (py + rh + 0.6).min(sy + sh),
-                },
-                brush,
-            );
-        }
-    }
+    let pure_hue = hex(slate_core::hsv_to_rgb(hsv_h, 1.0, 1.0), 1.0);
+    painter.fill_linear_gradient_rect(
+        dc,
+        sx,
+        sy,
+        sw,
+        sh,
+        (sx, sy),
+        (sx + sw, sy),
+        &[(0.0, hex(0xFFFFFF, 1.0)), (1.0, pure_hue)],
+    );
+    painter.fill_linear_gradient_rect(
+        dc,
+        sx,
+        sy,
+        sw,
+        sh,
+        (sx, sy),
+        (sx, sy + sh),
+        &[(0.0, hex(0x000000, 0.0)), (1.0, hex(0x000000, 1.0))],
+    );
     painter.stroke_rounded(dc, brush, sx, sy, sw, sh, 4.0, border, 1.0);
 
     let [hx, hy, hw, hh] = hue_rect;
-    let hsteps = 24usize;
-    let hrh = hh / hsteps as f32;
-    for i in 0..hsteps {
-        let hue = ((i as f32 + 0.5) / hsteps as f32) * 360.0;
-        let py = hy + i as f32 * hrh;
-        let rgb = slate_core::hsv_to_rgb(hue, 1.0, 1.0);
-        brush.SetColor(&hex(rgb, 1.0));
-        dc.FillRectangle(&D2D_RECT_F { left: hx, top: py, right: hx + hw, bottom: (py + hrh + 0.6).min(hy + hh) }, brush);
-    }
+    painter.draw_hue_bitmap(dc, hx, hy, hw, hh);
     painter.stroke_rounded(dc, brush, hx, hy, hw, hh, 4.0, border, 1.0);
 
     dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -282,7 +242,7 @@ fn layout_action_buttons(
     y: f32,
     folder_lbl: &str,
     voice_recording: bool,
-) -> (Vec<ActionBtn>, [f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4]) {
+) -> (Vec<ActionBtn>, [f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4]) {
     let mut btns = Vec::with_capacity(24);
     let by = y + 7.0;
     let bh = 30.0;
@@ -336,6 +296,8 @@ fn layout_action_buttons(
     let mut table_rect = [0.0; 4];
     let mut insert_rect = [0.0; 4];
     let mut style_rect = [0.0; 4];
+    let mut overflow_rect = [0.0; 4];
+    let mut dropped_any = folder_rect[2] <= 0.0;
 
     let ts_w = 74.0;
     if lx + ts_w <= limit {
@@ -347,6 +309,8 @@ fn layout_action_buttons(
             icon: Some(IconKind::Heading),
         });
         lx += ts_w + 5.0;
+    } else {
+        dropped_any = true;
     }
 
     let fmt_items: [(&str, Option<IconKind>, f32, HitRegion); 9] = [
@@ -361,7 +325,12 @@ fn layout_action_buttons(
         ("", Some(IconKind::Divider), 22.0, HitRegion::FmtDivider),
     ];
     for (lbl, ico, bw, reg) in fmt_items {
+        if lx + bw + 30.0 > limit && lx + bw > limit {
+            dropped_any = true;
+            break;
+        }
         if lx + bw > limit {
+            dropped_any = true;
             break;
         }
         let r = [lx, by, bw, bh];
@@ -390,6 +359,8 @@ fn layout_action_buttons(
             icon: Some(if voice_recording { IconKind::Stop } else { IconKind::Plus }),
         });
         lx += ins_w + 4.0;
+    } else {
+        dropped_any = true;
     }
     let sty_w = 64.0;
     if lx + sty_w <= limit {
@@ -400,22 +371,45 @@ fn layout_action_buttons(
             label: "Style",
             icon: Some(IconKind::Palette),
         });
+        lx += sty_w + 4.0;
+    } else {
+        dropped_any = true;
+    }
+
+    if dropped_any {
+        if let Some(b) = btns.last() {
+            if b.rect[0] + b.rect[2] + 28.0 > limit && !matches!(b.region, HitRegion::FmtTextStyleBtn) {
+                let last_r = btns.pop().map(|x| x.rect).unwrap_or([lx, by, 0.0, bh]);
+                lx = last_r[0];
+            }
+        }
+        let ow = 26.0;
+        let ox = lx.min((limit - ow).max(x0 + 8.0));
+        if ox + ow <= rx {
+            overflow_rect = [ox, by, ow, bh];
+            btns.push(ActionBtn {
+                rect: overflow_rect,
+                region: HitRegion::ActionOverflowBtn,
+                label: "",
+                icon: Some(IconKind::MoreDots),
+            });
+        }
     }
 
     btns.extend(right_btns);
-    (btns, text_style_rect, folder_rect, table_rect, insert_rect, style_rect)
+    (btns, text_style_rect, folder_rect, table_rect, insert_rect, style_rect, overflow_rect)
 }
 
-/// Shared anchor geometry for `TextStyleMenu`, `MoveFolder`, `TablePicker`, `InsertMenu`, and `NoteStyle` popovers.
+/// Shared anchor geometry for `TextStyleMenu`, `MoveFolder`, `TablePicker`, `InsertMenu`, `NoteStyle`, and `ActionOverflow` popovers.
 pub(crate) fn layout_action_bar_anchors(
     x0: f32,
     x1: f32,
     y: f32,
     folder_lbl: &str,
     voice_recording: bool,
-) -> ([f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4]) {
-    let (_, ts, f, t, ins, sty) = layout_action_buttons(x0, x1, y, folder_lbl, voice_recording);
-    (ts, f, t, ins, sty)
+) -> ([f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4]) {
+    let (_, ts, f, t, ins, sty, ov) = layout_action_buttons(x0, x1, y, folder_lbl, voice_recording);
+    (ts, f, t, ins, sty, ov)
 }
 
 #[derive(Default)]
@@ -441,15 +435,15 @@ fn current_line_active_flags(tab: &TabDoc) -> LineActiveFlags {
     let tr = lt.trim_start();
     if tr.starts_with("# ") {
         f.style_idx = 0;
-    } else if tr.starts_with("###### ") {
+    } else if tr.starts_with("### ") {
         f.style_idx = 1;
     } else if tr.starts_with("## ") {
         f.style_idx = 2;
-    } else if tr.starts_with("### ") {
-        f.style_idx = 3;
     } else if tr.starts_with("#### ") {
-        f.style_idx = 4;
+        f.style_idx = 3;
     } else if tr.starts_with("##### ") {
+        f.style_idx = 4;
+    } else if tr.starts_with("###### ") {
         f.style_idx = 5;
     } else if tr.starts_with("- [ ] ") || tr.starts_with("- [x] ") || tr.starts_with("- [X] ") {
         f.task = true;
@@ -490,7 +484,13 @@ pub(crate) fn chrome_tooltip(reg: HitRegion) -> Option<&'static str> {
         HitRegion::FmtTable => "Insert Table…",
         HitRegion::FmtDivider => "Horizontal Line",
         HitRegion::FmtInsertBtn => "Insert (PDF, Photo, Voice, Sketch, Sticky)",
+        HitRegion::ActionOverflowBtn => "More Formatting & Actions",
         HitRegion::FmtNoteStyle => "Note Style (Templates & Colors)",
+        HitRegion::SplitPaneClose => "Close Split View",
+        HitRegion::ModalCancel => "Cancel (Esc)",
+        HitRegion::LightboxCropToggle => "Crop Image",
+        HitRegion::LightboxCropApply => "Apply Crop to Image",
+        HitRegion::LightboxCropReset => "Reset Crop Box",
         HitRegion::FmtPinBtn => "Pin Note",
         HitRegion::FmtLockBtn => "Lock / Unlock",
         HitRegion::FmtFolderBtn => "Move to Folder",
@@ -570,7 +570,21 @@ impl ScreenPainter {
             return;
         }
 
-        self.fill_rect(dc, brush, x0, y, x1 - x0, h, theme.sheet_bg);
+        let bar_top = crate::screen_painter::color_mix(
+            theme.sheet_bg,
+            hex(0xFFFFFF, 1.0),
+            if theme.kind.is_dark() { 0.03 } else { 0.35 },
+        );
+        self.fill_linear_gradient_rect(
+            dc,
+            x0,
+            y,
+            x1 - x0,
+            h,
+            (x0, y),
+            (x0, y + h),
+            &[(0.0, bar_top), (1.0, theme.sheet_bg)],
+        );
         self.fill_rect(
             dc,
             brush,
@@ -589,7 +603,7 @@ impl ScreenPainter {
         let encrypted = meta.map(|m| m.encrypted).unwrap_or(false);
 
         let active_flags = current_line_active_flags(tab);
-        let (btns, _, _, _, _, _) = layout_action_buttons(x0, x1, y, &folder_lbl, ui.vault.voice_recording);
+        let (btns, _, _, _, _, _, _) = layout_action_buttons(x0, x1, y, &folder_lbl, ui.vault.voice_recording);
         for b in btns {
             let [bx, by, bw, bh] = b.rect;
             let is_hovered = ui.hover_region == b.region;
@@ -782,6 +796,7 @@ impl ScreenPainter {
                         HitRegion::FmtQuote => active_flags.quote,
                         HitRegion::FmtTable => ui.popover == PopoverKind::TablePicker,
                         HitRegion::FmtNoteStyle => ui.page_style != "blank" || ui.popover == PopoverKind::NoteStyle,
+                        HitRegion::ActionOverflowBtn => ui.popover == PopoverKind::ActionOverflow,
                         _ => false,
                     };
                     if is_active {
@@ -825,7 +840,7 @@ impl ScreenPainter {
             return None;
         }
         let folder_lbl = active_folder_label(tab, vault_root);
-        let (btns, _, _, _, _, _) = layout_action_buttons(x0, x1, m.editor_top, &folder_lbl, ui.vault.voice_recording);
+        let (btns, _, _, _, _, _, _) = layout_action_buttons(x0, x1, m.editor_top, &folder_lbl, ui.vault.voice_recording);
         for b in btns {
             let [bx, by, bw, bh] = b.rect;
             if x >= bx && x <= bx + bw && y >= by && y <= by + bh {
@@ -885,9 +900,9 @@ impl ScreenPainter {
                 let px = sx.clamp(12.0, (ui.width - pw - 12.0).max(12.0));
                 let py = metrics.share_btn[1] + metrics.share_btn[3] + 6.0;
 
-                self.fill_rounded(dc, brush, px + 2.0, py + 6.0, pw, ph, 10.0, theme.shadow);
-                self.fill_rounded(dc, brush, px, py, pw, ph, 10.0, theme.overlay_bg);
-                self.stroke_rounded(dc, brush, px, py, pw, ph, 10.0, theme.overlay_border, 1.0);
+                self.fill_soft_shadow_rounded(dc, brush, px, py, pw, ph, 10.0, 8.0);
+                self.fill_elevated_surface(dc, brush, px, py, pw, ph, 10.0, theme.overlay_bg, theme.overlay_border);
+                self.draw_top_glass_rim(dc, brush, px, py, pw, 10.0);
 
                 let rows = [
                     (HitRegion::ShareExportPdf, IconKind::FilePdf, "Export as PDF…"),
@@ -906,18 +921,34 @@ impl ScreenPainter {
                 }
             }
             PopoverKind::MoveFolder => {
-                let count = 1 + ui.vault.folders.len().min(9);
-                let pw = 210.0;
+                let total_f = ui.vault.folders.len();
+                let visible_f = total_f.min(11);
+                let scroll_start = ui.move_folder_scroll.min(total_f.saturating_sub(visible_f));
+                let count = 1 + visible_f;
+                let pw = 220.0;
                 let row_h = 30.0;
                 let ph = 28.0 + count as f32 * row_h + 8.0;
-                let px = (metrics.folder_btn[0] + metrics.folder_btn[2] - pw)
-                    .clamp(12.0, (ui.width - pw - 12.0).max(12.0));
-                let py = metrics.folder_btn[1] + metrics.folder_btn[3] + 6.0;
+                let anchor_r = if metrics.folder_btn[2] > 0.0 {
+                    metrics.folder_btn[0] + metrics.folder_btn[2] - pw
+                } else {
+                    metrics.vault_w + metrics.primary.w - pw - 16.0
+                };
+                let px = anchor_r.clamp(12.0, (ui.width - pw - 12.0).max(12.0));
+                let py = if metrics.folder_btn[2] > 0.0 {
+                    metrics.folder_btn[1] + metrics.folder_btn[3] + 6.0
+                } else {
+                    metrics.editor_top + metrics.action_bar_h + 6.0
+                };
 
-                self.fill_rounded(dc, brush, px + 2.0, py + 6.0, pw, ph, 10.0, theme.shadow);
-                self.fill_rounded(dc, brush, px, py, pw, ph, 10.0, theme.overlay_bg);
-                self.stroke_rounded(dc, brush, px, py, pw, ph, 10.0, theme.overlay_border, 1.0);
-                self.draw_ui_text(dc, brush, ui_bold, "Move to Folder", px + 14.0, py + 6.0, px + pw - 12.0, py + 28.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
+                self.fill_soft_shadow_rounded(dc, brush, px, py, pw, ph, 10.0, 8.0);
+                self.fill_elevated_surface(dc, brush, px, py, pw, ph, 10.0, theme.overlay_bg, theme.overlay_border);
+                self.draw_top_glass_rim(dc, brush, px, py, pw, 10.0);
+                let hdr_title = if total_f > visible_f {
+                    format!("Move to Folder ({}-{} / {})", scroll_start + 1, scroll_start + visible_f, total_f)
+                } else {
+                    "Move to Folder".to_owned()
+                };
+                self.draw_ui_text(dc, brush, ui_bold, &hdr_title, px + 14.0, py + 6.0, px + pw - 12.0, py + 28.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
 
                 let ry0 = py + 30.0;
                 if ui.hover_region == HitRegion::MoveFolderItem(usize::MAX) {
@@ -926,8 +957,8 @@ impl ScreenPainter {
                 draw_icon(dc, brush, rs, IconKind::Notes, px + 20.0, ry0 + row_h * 0.5, 13.0, theme.accent, 1.3);
                 self.draw_ui_text(dc, brush, ui_small, "All Notes (Root)", px + 34.0, ry0, px + pw - 12.0, ry0 + row_h, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
 
-                for (i, f) in ui.vault.folders.iter().take(9).enumerate() {
-                    let ry = ry0 + (i + 1) as f32 * row_h;
+                for (slot, (i, f)) in ui.vault.folders.iter().enumerate().skip(scroll_start).take(visible_f).enumerate() {
+                    let ry = ry0 + (slot + 1) as f32 * row_h;
                     if ui.hover_region == HitRegion::MoveFolderItem(i) {
                         self.fill_rounded(dc, brush, px + 6.0, ry + 1.0, pw - 12.0, row_h - 2.0, 6.0, theme.overlay_hover);
                     }
@@ -945,9 +976,9 @@ impl ScreenPainter {
                     .clamp(12.0, (ui.width - pw - 12.0).max(12.0));
                 let py = metrics.theme_btn[1] + metrics.theme_btn[3] + 6.0;
 
-                self.fill_rounded(dc, brush, px + 2.0, py + 8.0, pw, ph, 12.0, theme.shadow);
-                self.fill_rounded(dc, brush, px, py, pw, ph, 12.0, theme.overlay_bg);
-                self.stroke_rounded(dc, brush, px, py, pw, ph, 12.0, theme.overlay_border, 1.0);
+                self.fill_soft_shadow_rounded(dc, brush, px, py, pw, ph, 12.0, 8.0);
+                self.fill_elevated_surface(dc, brush, px, py, pw, ph, 12.0, theme.overlay_bg, theme.overlay_border);
+                self.draw_top_glass_rim(dc, brush, px, py, pw, 12.0);
                 self.draw_ui_text(dc, brush, ui_bold, "Themes", px + 14.0, py + 5.0, px + pw - 14.0, py + 27.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
 
                 for (i, &tid) in themes.iter().enumerate() {
@@ -996,9 +1027,9 @@ impl ScreenPainter {
                 let px = anchor_x.clamp(12.0, (ui.width - pw - 12.0).max(12.0));
                 let py = metrics.editor_top + metrics.action_bar_h + 4.0;
 
-                self.fill_rounded(dc, brush, px + 2.0, py + 8.0, pw, ph, 12.0, theme.shadow);
-                self.fill_rounded(dc, brush, px, py, pw, ph, 12.0, theme.overlay_bg);
-                self.stroke_rounded(dc, brush, px, py, pw, ph, 12.0, theme.overlay_border, 1.0);
+                self.fill_soft_shadow_rounded(dc, brush, px, py, pw, ph, 12.0, 8.0);
+                self.fill_elevated_surface(dc, brush, px, py, pw, ph, 12.0, theme.overlay_bg, theme.overlay_border);
+                self.draw_top_glass_rim(dc, brush, px, py, pw, 12.0);
                 let title = format!("{sel_c}×{sel_r} Table");
                 self.draw_ui_text(dc, brush, ui_bold, &title, px + 12.0, py + 8.0, px + pw - 12.0, py + 28.0, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
 
@@ -1028,9 +1059,9 @@ impl ScreenPainter {
                 let px = anchor_x.clamp(12.0, (ui.width - pw - 12.0).max(12.0));
                 let py = metrics.editor_top + metrics.action_bar_h + 4.0;
 
-                self.fill_rounded(dc, brush, px + 2.0, py + 8.0, pw, ph, 12.0, theme.shadow);
-                self.fill_rounded(dc, brush, px, py, pw, ph, 12.0, theme.overlay_bg);
-                self.stroke_rounded(dc, brush, px, py, pw, ph, 12.0, theme.overlay_border, 1.0);
+                self.fill_soft_shadow_rounded(dc, brush, px, py, pw, ph, 12.0, 8.0);
+                self.fill_elevated_surface(dc, brush, px, py, pw, ph, 12.0, theme.overlay_bg, theme.overlay_border);
+                self.draw_top_glass_rim(dc, brush, px, py, pw, 12.0);
 
                 let rows = [
                     (0u8, IconKind::FilePdf, "PDF"),
@@ -1193,25 +1224,25 @@ impl ScreenPainter {
                     [
                         ("default", "Paper", 0x1A1D24),
                         ("cream", "Umber", 0x211D17),
-                        ("yellow", "Amber", 0x241F13),
+                        ("yellow", "Amber", 0x231F14),
                         ("sky", "Night", 0x141F2D),
                         ("sage", "Pine", 0x13211B),
                         ("rose", "Wine", 0x25171F),
                         ("lavender", "Plum", 0x1C172B),
                         ("sand", "Espresso", 0x221C16),
                         ("slate", "Slate", 0x1E222C),
-                        ("graphite", "Obsidian", 0x13161D),
+                        ("graphite", "Obsidian", 0x161920),
                     ]
                 } else {
                     [
                         ("default", "Paper", 0xFFFFFF),
-                        ("cream", "Cream", 0xFFF7D6),
-                        ("yellow", "Butter", 0xFEF08A),
-                        ("sky", "Mist", 0xE7F3FF),
-                        ("sage", "Sage", 0xE6F7EE),
-                        ("rose", "Rose", 0xFDECEF),
-                        ("lavender", "Lilac", 0xF3E8FF),
-                        ("sand", "Sand", 0xF5E6D3),
+                        ("cream", "Warm", 0xFFFDF5),
+                        ("yellow", "Butter", 0xFEF9D9),
+                        ("sky", "Mist", 0xF0F7FF),
+                        ("sage", "Sage", 0xEFFBF5),
+                        ("rose", "Rose", 0xFFF2F5),
+                        ("lavender", "Lilac", 0xF6F3FF),
+                        ("sand", "Sand", 0xFBF3E8),
                         ("slate", "Stone", 0xEDF0F5),
                         ("graphite", "Linen", 0xEFE7DA),
                     ]
@@ -1312,6 +1343,33 @@ impl ScreenPainter {
                     dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
                 }
             }
+            PopoverKind::ActionOverflow => {
+                let items = [
+                    (0u8, IconKind::Bold, "Bold / Italic / Highlight"),
+                    (1, IconKind::Bullet, "Bullet / Checklist"),
+                    (2, IconKind::Table, "Insert Table…"),
+                    (3, IconKind::Plus, "Insert Photo / Sketch / PDF"),
+                    (4, IconKind::Palette, "Note Style & Paper"),
+                    (5, IconKind::Folder, "Move to Folder…"),
+                ];
+                let pw = 228.0;
+                let row_h = 31.0;
+                let ph = items.len() as f32 * row_h + 12.0;
+                let anchor_x = if metrics.overflow_btn[2] > 0.0 { metrics.overflow_btn[0] } else { metrics.vault_w + 14.0 };
+                let px = anchor_x.clamp(12.0, (ui.width - pw - 12.0).max(12.0));
+                let py = metrics.editor_top + metrics.action_bar_h + 4.0;
+                self.fill_soft_shadow_rounded(dc, brush, px, py, pw, ph, 12.0, 8.0);
+                self.fill_elevated_surface(dc, brush, px, py, pw, ph, 12.0, theme.overlay_bg, theme.overlay_border);
+                self.draw_top_glass_rim(dc, brush, px, py, pw, 12.0);
+                for (slot, ico, lbl) in items {
+                    let ry = py + 6.0 + slot as f32 * row_h;
+                    if ui.hover_region == HitRegion::ActionOverflowItem(slot) {
+                        self.fill_rounded(dc, brush, px + 6.0, ry + 1.0, pw - 12.0, row_h - 2.0, 7.0, theme.overlay_hover);
+                    }
+                    draw_icon(dc, brush, rs, ico, px + 20.0, ry + row_h * 0.5, 13.0, theme.accent, 1.3);
+                    self.draw_ui_text(dc, brush, ui_small, lbl, px + 36.0, ry, px + pw - 12.0, ry + row_h, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
+                }
+            }
             PopoverKind::VertTabsMenu => {
                 // Edge-style v menu: Turn off vertical tabs, Search Tabs, Recently Closed
                 let rec_count = ui.recently_closed.len().min(6);
@@ -1402,9 +1460,9 @@ impl ScreenPainter {
         let Some(ref ui_micro) = self.ui_micro_fmt else { return };
         let (px, py, pw, ph, rows) = Self::context_menu_bounds(ui, ui.width, ui.height);
 
-        self.fill_rounded(dc, brush, px + 2.0, py + 6.0, pw, ph, 10.0, theme.shadow);
-        self.fill_rounded(dc, brush, px, py, pw, ph, 10.0, theme.overlay_bg);
-        self.stroke_rounded(dc, brush, px, py, pw, ph, 10.0, theme.overlay_border, 1.0);
+        self.fill_soft_shadow_rounded(dc, brush, px, py, pw, ph, 10.0, 8.0);
+        self.fill_elevated_surface(dc, brush, px, py, pw, ph, 10.0, theme.overlay_bg, theme.overlay_border);
+        self.draw_top_glass_rim(dc, brush, px, py, pw, 10.0);
 
         for (i, item) in ui.context_menu.items.iter().enumerate() {
             let (dy, rh) = rows[i];
@@ -1653,7 +1711,7 @@ impl ScreenPainter {
             PaperStyle::Music => "music",
             PaperStyle::Blank => "blank",
         };
-        self.draw_page_template(dc, brush, ps_key, cx, cy, cw, ch);
+        self.draw_page_template(dc, brush, ps_key, cx, cy, cw, ch, 0.0);
 
         dc.PushAxisAlignedClip(&D2D_RECT_F { left: cx + 2.0, top: cy + 2.0, right: cx + cw - 2.0, bottom: cy + ch - 2.0 }, D2D1_ANTIALIAS_MODE_ALIASED);
         dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -1732,7 +1790,7 @@ impl ScreenPainter {
             dc.DrawEllipse(&D2D1_ELLIPSE { point: pt(cxd, cyd), radiusX: 6.4, radiusY: 6.4 }, brush, 0.7, None);
             dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
         }
-        draw_spectrum_bar(dc, brush, dock.spec_rect[0], dock.spec_rect[1], dock.spec_rect[2], dock.spec_rect[3], theme.border);
+        draw_spectrum_bar(self, dc, brush, dock.spec_rect[0], dock.spec_rect[1], dock.spec_rect[2], dock.spec_rect[3], theme.border);
 
         // Row 2: 7 Tools (Pen, Fountain, Pencil, Brush, Highlighter, Eraser, Lasso) + Tapered Size Wedge + Opacity + Snap + Paper + History + Actions
         let tools = [
@@ -1813,7 +1871,18 @@ impl ScreenPainter {
 
         self.fill_rounded(dc, brush, dock.cancel_rect[0], dock.cancel_rect[1], dock.cancel_rect[2], dock.cancel_rect[3], 7.0, theme.input_bg);
         self.draw_ui_text(dc, brush, ui_small, "Cancel", dock.cancel_rect[0], dock.cancel_rect[1], dock.cancel_rect[0] + dock.cancel_rect[2], dock.cancel_rect[1] + 28.0, theme.text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER);
-        self.fill_rounded(dc, brush, dock.insert_rect[0], dock.insert_rect[1], dock.insert_rect[2], dock.insert_rect[3], 14.0, theme.accent);
+        let cta_hi = crate::screen_painter::color_mix(theme.accent, hex(0xFFFFFF, 1.0), 0.16);
+        self.fill_linear_gradient_rounded(
+            dc,
+            dock.insert_rect[0],
+            dock.insert_rect[1],
+            dock.insert_rect[2],
+            dock.insert_rect[3],
+            14.0,
+            (dock.insert_rect[0], dock.insert_rect[1]),
+            (dock.insert_rect[0] + dock.insert_rect[2], dock.insert_rect[1] + 28.0),
+            &[(0.0, cta_hi), (1.0, theme.accent)],
+        );
         self.draw_ui_text(dc, brush, ui_small, "Insert", dock.insert_rect[0], dock.insert_rect[1], dock.insert_rect[0] + dock.insert_rect[2], dock.insert_rect[1] + 28.0, hex(0xFFFFFF, 1.0), DWRITE_TEXT_ALIGNMENT_CENTER);
 
         // Floating SV + Hue Color Studio Popover above Dock when toggled
@@ -1829,25 +1898,31 @@ impl ScreenPainter {
         }
     }
 
+    pub(crate) fn lightbox_image_rect(iw: u32, ih: u32, width: f32, height: f32) -> [f32; 4] {
+        let max_w = (width - 96.0).max(160.0);
+        let max_h = (height - 136.0).max(160.0);
+        let scale = (max_w / iw.max(1) as f32).min(max_h / ih.max(1) as f32).min(2.0);
+        let dw = iw.max(1) as f32 * scale;
+        let dh = ih.max(1) as f32 * scale;
+        let dx = (width - dw) * 0.5;
+        let dy = (height - 48.0 - dh) * 0.5;
+        [dx, dy, dw, dh]
+    }
+
     pub(crate) unsafe fn draw_image_lightbox_bitmap(
         &self,
         dc: &ID2D1DeviceContext,
         brush: &ID2D1SolidColorBrush,
         rs: Option<&ID2D1StrokeStyle>,
-        hover: HitRegion,
+        ui: &UiSnapshot,
         width: f32,
         height: f32,
         lightbox: Option<&(windows::Win32::Graphics::Direct2D::ID2D1Bitmap1, u32, u32)>,
     ) {
+        let hover = ui.hover_region;
         self.fill_rect(dc, brush, 0.0, 0.0, width, height, hex(0x000000, 0.78));
         if let Some((bmp, iw, ih)) = lightbox {
-            let max_w = (width - 96.0).max(160.0);
-            let max_h = (height - 136.0).max(160.0);
-            let scale = (max_w / *iw as f32).min(max_h / *ih as f32).min(2.0);
-            let dw = *iw as f32 * scale;
-            let dh = *ih as f32 * scale;
-            let dx = (width - dw) * 0.5;
-            let dy = (height - 48.0 - dh) * 0.5;
+            let [dx, dy, dw, dh] = Self::lightbox_image_rect(*iw, *ih, width, height);
             dc.DrawBitmap(
                 bmp,
                 Some(&D2D_RECT_F { left: dx, top: dy, right: dx + dw, bottom: dy + dh }),
@@ -1856,26 +1931,52 @@ impl ScreenPainter {
                 None,
                 None,
             );
-        }
-        let bar_w = 270.0;
-        let bx = (width - bar_w) * 0.5;
-        let by = height - 64.0;
-        self.fill_rounded(dc, brush, bx + 2.0, by + 6.0, bar_w, 38.0, 19.0, self.theme.shadow);
-        self.fill_rounded(dc, brush, bx, by, bar_w, 38.0, 19.0, self.theme.overlay_bg);
-        self.stroke_rounded(dc, brush, bx, by, bar_w, 38.0, 19.0, self.theme.overlay_border, 1.0);
-        if let Some(ref ui_small) = self.ui_small_fmt {
-            let btns = [
-                (HitRegion::LightboxCopy, IconKind::Copy, "Copy", bx + 6.0, 88.0),
-                (HitRegion::LightboxSave, IconKind::SaveAs, "Save As", bx + 96.0, 92.0),
-                (HitRegion::LightboxClose, IconKind::Close, "Close", bx + 190.0, 74.0),
-            ];
-            for (i, (reg, ico, lbl, x0, bw)) in btns.iter().enumerate() {
-                if hover == *reg {
-                    self.fill_rounded(dc, brush, *x0, by + 4.0, *bw, 30.0, 15.0, self.theme.overlay_hover);
+            if ui.lightbox_crop_mode {
+                let x0 = dx + ui.lightbox_crop[0].min(ui.lightbox_crop[2]).clamp(0.0, 0.96) * dw;
+                let y0 = dy + ui.lightbox_crop[1].min(ui.lightbox_crop[3]).clamp(0.0, 0.96) * dh;
+                let x1 = dx + ui.lightbox_crop[0].max(ui.lightbox_crop[2]).clamp(0.04, 1.0) * dw;
+                let y1 = dy + ui.lightbox_crop[1].max(ui.lightbox_crop[3]).clamp(0.04, 1.0) * dh;
+                let mask = hex(0x000000, 0.56);
+                self.fill_rect(dc, brush, dx, dy, dw, (y0 - dy).max(0.0), mask);
+                self.fill_rect(dc, brush, dx, y1, dw, (dy + dh - y1).max(0.0), mask);
+                self.fill_rect(dc, brush, dx, y0, (x0 - dx).max(0.0), (y1 - y0).max(0.0), mask);
+                self.fill_rect(dc, brush, x1, y0, (dx + dw - x1).max(0.0), (y1 - y0).max(0.0), mask);
+                self.stroke_rounded(dc, brush, x0, y0, (x1 - x0).max(8.0), (y1 - y0).max(8.0), 2.0, hex(0xFFFFFF, 0.95), 2.0);
+                if let Some(ref sfmt) = self.ui_micro_fmt {
+                    self.draw_ui_text(dc, brush, sfmt, "Drag across photo to crop", dx, (dy - 24.0).max(40.0), dx + dw, (dy - 4.0).max(60.0), hex(0xFFFFFF, 0.92), DWRITE_TEXT_ALIGNMENT_CENTER);
                 }
-                let col = if i == 2 { self.theme.accent } else { self.theme.text };
-                draw_icon(dc, brush, rs, *ico, *x0 + 18.0, by + 19.0, 12.0, col, 1.35);
-                self.draw_ui_text(dc, brush, ui_small, lbl, *x0 + 26.0, by, *x0 + *bw - 6.0, by + 38.0, col, DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
+        }
+        let by = height - 64.0;
+        let bar_w = if ui.lightbox_crop_mode { 446.0 } else { 354.0 };
+        let bx = (width - bar_w) * 0.5;
+        self.fill_soft_shadow_rounded(dc, brush, bx, by, bar_w, 38.0, 19.0, 8.0);
+        self.fill_elevated_surface(dc, brush, bx, by, bar_w, 38.0, 19.0, self.theme.overlay_bg, self.theme.overlay_border);
+        self.draw_top_glass_rim(dc, brush, bx, by, bar_w, 19.0);
+        if let Some(ref ui_small) = self.ui_small_fmt {
+            let btns: Vec<(HitRegion, IconKind, &str, f32, f32, bool)> = if ui.lightbox_crop_mode {
+                vec![
+                    (HitRegion::LightboxCopy, IconKind::Copy, "Copy", bx + 6.0, 84.0, false),
+                    (HitRegion::LightboxSave, IconKind::SaveAs, "Save As", bx + 92.0, 88.0, false),
+                    (HitRegion::LightboxCropApply, IconKind::Check, "Apply Crop", bx + 182.0, 108.0, true),
+                    (HitRegion::LightboxCropReset, IconKind::Undo, "Reset", bx + 292.0, 74.0, false),
+                    (HitRegion::LightboxClose, IconKind::Close, "Done", bx + 368.0, 72.0, false),
+                ]
+            } else {
+                vec![
+                    (HitRegion::LightboxCopy, IconKind::Copy, "Copy", bx + 6.0, 86.0, false),
+                    (HitRegion::LightboxSave, IconKind::SaveAs, "Save As", bx + 94.0, 90.0, false),
+                    (HitRegion::LightboxCropToggle, IconKind::Crop, "Crop", bx + 186.0, 82.0, false),
+                    (HitRegion::LightboxClose, IconKind::Close, "Close", bx + 270.0, 78.0, true),
+                ]
+            };
+            for (reg, ico, lbl, x0, bw, accent) in btns {
+                if hover == reg {
+                    self.fill_rounded(dc, brush, x0, by + 4.0, bw, 30.0, 15.0, self.theme.overlay_hover);
+                }
+                let col = if accent { self.theme.accent } else { self.theme.text };
+                draw_icon(dc, brush, rs, ico, x0 + 18.0, by + 19.0, 12.0, col, 1.35);
+                self.draw_ui_text(dc, brush, ui_small, lbl, x0 + 26.0, by, x0 + bw - 6.0, by + 38.0, col, DWRITE_TEXT_ALIGNMENT_CENTER);
             }
         }
     }
@@ -1894,9 +1995,9 @@ impl ScreenPainter {
         let px = (width - pw) * 0.5;
         let py = 74.0;
 
-        self.fill_rounded(dc, brush, px + 3.0, py + 10.0, pw, ph, 13.0, theme.shadow);
-        self.fill_rounded(dc, brush, px, py, pw, ph, 13.0, theme.overlay_bg);
-        self.stroke_rounded(dc, brush, px, py, pw, ph, 13.0, theme.overlay_border, 1.0);
+        self.fill_soft_shadow_rounded(dc, brush, px, py, pw, ph, 13.0, 10.0);
+        self.fill_elevated_surface(dc, brush, px, py, pw, ph, 13.0, theme.overlay_bg, theme.overlay_border);
+        self.draw_top_glass_rim(dc, brush, px, py, pw, 13.0);
 
         let Some(ref ui_card) = self.ui_card_title_fmt else { return };
         let Some(ref ui_small) = self.ui_small_fmt else { return };
@@ -1978,8 +2079,22 @@ impl ScreenPainter {
         let caret_str = if is_pw { disp } else { ui.overlay_input.as_str() };
         self.draw_input_caret(dc, brush, ui_card, caret_str, px + 28.0, py + 46.0, py + 86.0, px + pw - 28.0, ui.caret_visible, theme.accent);
 
-        self.draw_ui_text(dc, brush, ui_small, hint, px + 18.0, py + 94.0, px + pw - 110.0, py + 118.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
-        self.fill_rounded(dc, brush, px + pw - 96.0, py + 94.0, 80.0, 26.0, 13.0, theme.accent);
+        self.draw_ui_text(dc, brush, ui_small, hint, px + 18.0, py + 94.0, px + pw - 186.0, py + 118.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
+        let cancel_bg = if ui.hover_region == HitRegion::ModalCancel { theme.surface_hover } else { theme.input_bg };
+        self.fill_rounded(dc, brush, px + pw - 178.0, py + 94.0, 74.0, 26.0, 13.0, cancel_bg);
+        self.draw_ui_text(dc, brush, ui_small, "Cancel", px + pw - 178.0, py + 94.0, px + pw - 104.0, py + 120.0, theme.text_secondary, DWRITE_TEXT_ALIGNMENT_CENTER);
+        let cta_hi = crate::screen_painter::color_mix(theme.accent, hex(0xFFFFFF, 1.0), 0.16);
+        self.fill_linear_gradient_rounded(
+            dc,
+            px + pw - 96.0,
+            py + 94.0,
+            80.0,
+            26.0,
+            13.0,
+            (px + pw - 96.0, py + 94.0),
+            (px + pw - 16.0, py + 120.0),
+            &[(0.0, cta_hi), (1.0, theme.accent)],
+        );
         self.draw_ui_text(dc, brush, ui_small, btn_label, px + pw - 96.0, py + 94.0, px + pw - 16.0, py + 120.0, hex(0xFFFFFF, 1.0), DWRITE_TEXT_ALIGNMENT_CENTER);
     }
 
@@ -2024,9 +2139,9 @@ impl ScreenPainter {
             (ui.popup.anchor_y - ph - 24.0).max(44.0)
         };
 
-        self.fill_rounded(dc, brush, px + 2.0, py + 8.0, pw, ph, 10.0, theme.shadow);
-        self.fill_rounded(dc, brush, px, py, pw, ph, 10.0, theme.overlay_bg);
-        self.stroke_rounded(dc, brush, px, py, pw, ph, 10.0, theme.overlay_border, 1.0);
+        self.fill_soft_shadow_rounded(dc, brush, px, py, pw, ph, 10.0, 8.0);
+        self.fill_elevated_surface(dc, brush, px, py, pw, ph, 10.0, theme.overlay_bg, theme.overlay_border);
+        self.draw_top_glass_rim(dc, brush, px, py, pw, 10.0);
 
         let sel = ui.popup.selected.min(rows.len() - 1);
         for (i, (icon, label, hint)) in rows.iter().enumerate() {
@@ -2051,19 +2166,32 @@ impl ScreenPainter {
         let m = self.last_metrics;
 
         if ui.overlay == OverlayKind::ImageLightbox {
-            let bar_w = 270.0;
-            let bx = (width - bar_w) * 0.5;
             let by = height - 64.0;
-            if y >= by && y <= by + 38.0 && x >= bx && x <= bx + bar_w {
-                if x <= bx + 94.0 {
-                    return Some(HitRegion::LightboxCopy);
+            if ui.lightbox_crop_mode {
+                let bar_w = 446.0;
+                let bx = (width - bar_w) * 0.5;
+                if y >= by && y <= by + 38.0 && x >= bx && x <= bx + bar_w {
+                    if x <= bx + 90.0 { return Some(HitRegion::LightboxCopy); }
+                    if x <= bx + 180.0 { return Some(HitRegion::LightboxSave); }
+                    if x <= bx + 290.0 { return Some(HitRegion::LightboxCropApply); }
+                    if x <= bx + 366.0 { return Some(HitRegion::LightboxCropReset); }
+                    return Some(HitRegion::LightboxClose);
                 }
-                if x <= bx + 188.0 {
-                    return Some(HitRegion::LightboxSave);
+                if y < by - 8.0 && y > 48.0 && x >= 32.0 && x <= width - 32.0 {
+                    return Some(HitRegion::OverlayBody);
+                }
+                return Some(HitRegion::LightboxClose);
+            } else {
+                let bar_w = 354.0;
+                let bx = (width - bar_w) * 0.5;
+                if y >= by && y <= by + 38.0 && x >= bx && x <= bx + bar_w {
+                    if x <= bx + 92.0 { return Some(HitRegion::LightboxCopy); }
+                    if x <= bx + 184.0 { return Some(HitRegion::LightboxSave); }
+                    if x <= bx + 268.0 { return Some(HitRegion::LightboxCropToggle); }
+                    return Some(HitRegion::LightboxClose);
                 }
                 return Some(HitRegion::LightboxClose);
             }
-            return Some(HitRegion::LightboxClose);
         }
 
         if ui.overlay == OverlayKind::SketchModal {
@@ -2165,11 +2293,14 @@ impl ScreenPainter {
             let px = (width - pw) * 0.5;
             let py = 74.0;
             if x >= px && x <= px + pw && y >= py && y <= py + ph {
-                if x >= px + pw - 96.0 && x <= px + pw - 16.0 {
-                    if ui.overlay == OverlayKind::QuickCapture && y >= py + 12.0 && y <= py + 36.0 {
-                        return Some(HitRegion::QuickCaptureTodoToggle);
+                if ui.overlay == OverlayKind::QuickCapture && x >= px + pw - 96.0 && x <= px + pw - 16.0 && y >= py + 12.0 && y <= py + 36.0 {
+                    return Some(HitRegion::QuickCaptureTodoToggle);
+                }
+                if y >= py + 94.0 && y <= py + 120.0 {
+                    if x >= px + pw - 178.0 && x <= px + pw - 104.0 {
+                        return Some(HitRegion::ModalCancel);
                     }
-                    if y >= py + 94.0 && y <= py + 120.0 {
+                    if x >= px + pw - 96.0 && x <= px + pw - 16.0 {
                         return Some(HitRegion::QuickCaptureSubmit);
                     }
                 }
@@ -2211,20 +2342,50 @@ impl ScreenPainter {
                 }
             }
             PopoverKind::MoveFolder => {
-                let count = 1 + ui.vault.folders.len().min(9);
-                let pw = 210.0;
+                let total_f = ui.vault.folders.len();
+                let visible_f = total_f.min(11);
+                let scroll_start = ui.move_folder_scroll.min(total_f.saturating_sub(visible_f));
+                let count = 1 + visible_f;
+                let pw = 220.0;
                 let row_h = 30.0;
                 let ph = 28.0 + count as f32 * row_h + 8.0;
-                let px = (m.folder_btn[0] + m.folder_btn[2] - pw).clamp(12.0, (width - pw - 12.0).max(12.0));
-                let py = m.folder_btn[1] + m.folder_btn[3] + 6.0;
+                let anchor_r = if m.folder_btn[2] > 0.0 {
+                    m.folder_btn[0] + m.folder_btn[2] - pw
+                } else {
+                    m.vault_w + m.primary.w - pw - 16.0
+                };
+                let px = anchor_r.clamp(12.0, (width - pw - 12.0).max(12.0));
+                let py = if m.folder_btn[2] > 0.0 {
+                    m.folder_btn[1] + m.folder_btn[3] + 6.0
+                } else {
+                    m.editor_top + m.action_bar_h + 6.0
+                };
                 if x >= px && x <= px + pw && y >= py && y <= py + ph {
                     if y >= py + 30.0 {
                         let slot = ((y - (py + 30.0)) / row_h).floor() as usize;
                         if slot == 0 {
                             return Some(HitRegion::MoveFolderItem(usize::MAX));
                         }
-                        if slot - 1 < ui.vault.folders.len().min(9) {
-                            return Some(HitRegion::MoveFolderItem(slot - 1));
+                        let f_idx = scroll_start + slot - 1;
+                        if slot - 1 < visible_f && f_idx < total_f {
+                            return Some(HitRegion::MoveFolderItem(f_idx));
+                        }
+                    }
+                    return Some(HitRegion::OverlayBody);
+                }
+            }
+            PopoverKind::ActionOverflow => {
+                let pw = 228.0;
+                let row_h = 31.0;
+                let ph = 6.0 * row_h + 12.0;
+                let anchor_x = if m.overflow_btn[2] > 0.0 { m.overflow_btn[0] } else { m.vault_w + 14.0 };
+                let px = anchor_x.clamp(12.0, (width - pw - 12.0).max(12.0));
+                let py = m.editor_top + m.action_bar_h + 4.0;
+                if x >= px && x <= px + pw && y >= py && y <= py + ph {
+                    if y >= py + 6.0 {
+                        let slot = ((y - (py + 6.0)) / row_h).floor() as usize;
+                        if slot < 6 {
+                            return Some(HitRegion::ActionOverflowItem(slot as u8));
                         }
                     }
                     return Some(HitRegion::OverlayBody);

@@ -283,6 +283,42 @@ pub fn save_image_as_png(src: &Path, dst: &Path) -> Result<(), String> {
     }
 }
 
+/// Crops `src` using normalized `[x0, y0, x1, y1]` bounds (`0.0..=1.0`) and stores a new deduped PNG asset.
+pub fn crop_image_file_dedup(
+    vault_root: &Path,
+    src: &Path,
+    rect01: [f32; 4],
+) -> Result<(PathBuf, String), String> {
+    let (pbgra, w, h) = decode_image_pbgra(src)?;
+    let x0 = ((rect01[0].min(rect01[2])).clamp(0.0, 0.98) * w as f32).floor() as u32;
+    let y0 = ((rect01[1].min(rect01[3])).clamp(0.0, 0.98) * h as f32).floor() as u32;
+    let x1 = ((rect01[0].max(rect01[2])).clamp(0.02, 1.0) * w as f32).ceil() as u32;
+    let y1 = ((rect01[1].max(rect01[3])).clamp(0.02, 1.0) * h as f32).ceil() as u32;
+    let cw = x1.saturating_sub(x0).max(8).min(w.saturating_sub(x0));
+    let ch = y1.saturating_sub(y0).max(8).min(h.saturating_sub(y0));
+    if cw == 0 || ch == 0 {
+        return Err("crop region is empty".to_owned());
+    }
+    let src_stride = (w * 4) as usize;
+    let dst_stride = (cw * 4) as usize;
+    let mut cropped = vec![0u8; dst_stride * ch as usize];
+    for row in 0..ch as usize {
+        let s_off = (y0 as usize + row) * src_stride + (x0 as usize) * 4;
+        let d_off = row * dst_stride;
+        cropped[d_off..d_off + dst_stride].copy_from_slice(&pbgra[s_off..s_off + dst_stride]);
+    }
+    let png = unsafe {
+        let wic = wic_factory()?;
+        let mem_bmp = wic
+            .CreateBitmapFromMemory(cw, ch, &GUID_WICPixelFormat32bppPBGRA, dst_stride as u32, &cropped)
+            .map_err(|e| format!("{e}"))?;
+        let mem_src: IWICBitmapSource =
+            windows::core::Interface::cast(&mem_bmp).map_err(|e| format!("{e}"))?;
+        encode_wic_source_to_png(&wic, &mem_src)?
+    };
+    import_image_bytes_dedup(vault_root, &png, "png")
+}
+
 unsafe fn read_dib_to_png_bytes(dib: &[u8]) -> Result<Vec<u8>, String> {
     const MAX_DIB_BYTES: usize = 64 * 1024 * 1024;
     const BI_ALPHABITFIELDS: u32 = 6;

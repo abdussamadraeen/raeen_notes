@@ -258,27 +258,43 @@ pub struct SessionTab {
     pub path: Option<String>,
     pub cursor: usize,
     pub scroll_line: f64,
+    pub scroll_px: f64,
+    pub view_source: bool,
     pub dirty: bool,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct SessionState {
     pub active_index: usize,
+    pub split_mode: u8,
+    pub split_tab: Option<usize>,
+    pub split_ratio: f32,
     pub tabs: Vec<SessionTab>,
 }
 
 impl SessionState {
     pub fn load(path: &Path) -> Self {
         let Ok(raw) = fs::read_to_string(path) else {
-            return Self::default();
+            return Self { split_ratio: 0.5, ..Self::default() };
         };
         let Ok(v) = Json::parse(&raw) else {
-            return Self::default();
+            return Self { split_ratio: 0.5, ..Self::default() };
         };
         let active_index = v
             .get("active")
             .and_then(|x| x.as_u64())
             .unwrap_or(0) as usize;
+        let split_mode = v.get("split_mode").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
+        let split_tab = v.get("split_tab").and_then(|x| x.as_u64()).map(|n| n as usize);
+        let split_ratio = v
+            .get("split_ratio")
+            .and_then(|x| match x {
+                Json::Num(f) => Some(*f as f32),
+                Json::Int(n) => Some(*n as f32),
+                _ => None,
+            })
+            .unwrap_or(0.5)
+            .clamp(0.25, 0.75);
         let mut tabs = Vec::new();
         if let Some(Json::Arr(items)) = v.get("tabs") {
             for item in items {
@@ -303,17 +319,34 @@ impl SessionState {
                         _ => None,
                     })
                     .unwrap_or(0.0);
+                let scroll_px = item
+                    .get("scroll_px")
+                    .and_then(|x| match x {
+                        Json::Num(f) => Some(*f),
+                        Json::Int(n) => Some(*n as f64),
+                        _ => None,
+                    })
+                    .unwrap_or(0.0);
+                let view_source = item.get("view_source").and_then(|x| x.as_bool()).unwrap_or(false);
                 let dirty = item.get("dirty").and_then(|x| x.as_bool()).unwrap_or(false);
                 tabs.push(SessionTab {
                     doc_id,
                     path,
                     cursor,
                     scroll_line,
+                    scroll_px,
+                    view_source,
                     dirty,
                 });
             }
         }
-        Self { active_index, tabs }
+        Self {
+            active_index,
+            split_mode,
+            split_tab,
+            split_ratio,
+            tabs,
+        }
     }
 
     pub fn save(&self, path: &Path) {
@@ -326,11 +359,18 @@ impl SessionState {
             }
             m.insert("cursor".into(), Json::Int(t.cursor as i64));
             m.insert("scroll".into(), Json::Num(t.scroll_line));
+            m.insert("scroll_px".into(), Json::Num(t.scroll_px));
+            m.insert("view_source".into(), Json::Bool(t.view_source));
             m.insert("dirty".into(), Json::Bool(t.dirty));
             arr.push(Json::Obj(m));
         }
         let mut root = Json::obj();
         root.insert("active".into(), Json::Int(self.active_index as i64));
+        root.insert("split_mode".into(), Json::Int(self.split_mode as i64));
+        if let Some(st) = self.split_tab {
+            root.insert("split_tab".into(), Json::Int(st as i64));
+        }
+        root.insert("split_ratio".into(), Json::Num(self.split_ratio as f64));
         root.insert("tabs".into(), Json::Arr(arr));
         let text = Json::Obj(root).to_json_string();
         if let Some(parent) = path.parent() {

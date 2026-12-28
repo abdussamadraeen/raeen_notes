@@ -222,9 +222,6 @@ pub fn parse_note_metadata(text: &str, fallback_title: &str) -> ParsedNote {
         }
         out.word_count += trimmed.split_whitespace().count();
     }
-    if out.encrypted {
-        out.excerpt = "Encrypted note — unlock with passphrase".to_owned();
-    }
     out.reading_mins = ((out.word_count + 199) / 200).max(if out.word_count > 0 { 1 } else { 0 });
 
     out.title = explicit_title
@@ -233,7 +230,9 @@ pub fn parse_note_metadata(text: &str, fallback_title: &str) -> ParsedNote {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| fallback_title.to_owned());
 
-    if excerpt_buf.chars().count() > 140 {
+    if out.encrypted {
+        out.excerpt = "Encrypted note — unlock with passphrase".to_owned();
+    } else if excerpt_buf.chars().count() > 140 {
         let mut short: String = excerpt_buf.chars().take(138).collect();
         short.push('…');
         out.excerpt = short;

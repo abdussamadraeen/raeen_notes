@@ -11,10 +11,8 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP;
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
-    DWRITE_HIT_TEST_METRICS, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_HIT_TEST_METRICS, DWRITE_TEXT_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
-    DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
@@ -75,7 +73,9 @@ pub fn pdf_thumbs_strip_rects(pdf: &PdfTabState, pane: &PaneRect) -> (PaneRect, 
     }
     let total_h = cur_y + 8.0;
     let max_scroll = (total_h - strip.h).max(0.0);
-    let rail_scroll = if let Some(&(cy, ch)) = ys.get(pdf.current_page as usize) {
+    let rail_scroll = if pdf.thumb_scroll_y >= 0.0 {
+        pdf.thumb_scroll_y.clamp(0.0, max_scroll)
+    } else if let Some(&(cy, ch)) = ys.get(pdf.current_page as usize) {
         (cy + ch * 0.5 - strip.h * 0.5).clamp(0.0, max_scroll)
     } else {
         0.0
@@ -271,19 +271,30 @@ pub fn pdf_toolbar_buttons(pdf: &PdfTabState, pane: &PaneRect) -> Vec<PdfToolbar
     }
 
     // Right-aligned navigation, page/zoom status pill, OCR & Save PDF
-    let mut rx = pane.x + pane.w - 10.0;
-    for (w, label, ico, reg, is_accent) in [
-        (64.0, "Save", Some(IconKind::SaveAs), HitRegion::PdfSaveAnnotated, true),
-        (38.0, "OCR", None, HitRegion::PdfOcrPage, false),
+    let mut rx = pane.x + pane.w - if pane.w > 220.0 { 18.0 } else { 10.0 };
+    let compact = pane.w < 980.0;
+    let nav_items: [(f32, &str, Option<IconKind>, HitRegion, bool); 8] = [
+        (60.0, "Save", Some(IconKind::SaveAs), HitRegion::PdfSaveAnnotated, true),
+        (36.0, "OCR", None, HitRegion::PdfOcrPage, false),
         (24.0, "", Some(IconKind::Search), HitRegion::PdfSearchToggle, false),
         (24.0, "", Some(IconKind::RotateRight), HitRegion::PdfRotatePage, false),
         (24.0, "", Some(IconKind::PageThumbs), HitRegion::PdfThumbToggle, false),
         (24.0, "+", None, HitRegion::PdfZoomIn, false),
         (24.0, "-", None, HitRegion::PdfZoomOut, false),
         (24.0, "", Some(IconKind::ChevronRight), HitRegion::PdfNextPage, false),
-    ] {
+    ];
+    // Reserve space for mandatory `<  page/total  >` before laying out optional secondary controls on compact windows.
+    let pill_w = if compact { 68.0 } else { 88.0 };
+    let min_nav_reserve = pill_w + 56.0;
+    for (w, label, ico, reg, is_accent) in nav_items {
+        let is_nav = matches!(reg, HitRegion::PdfNextPage);
+        let is_optional_compact = compact && matches!(reg, HitRegion::PdfRotatePage | HitRegion::PdfOcrPage);
+        if is_optional_compact {
+            continue;
+        }
+        let needed_left = x + if is_nav { 6.0 } else { min_nav_reserve };
         rx -= w;
-        if rx > x + 6.0 {
+        if rx > needed_left {
             let is_active = match reg {
                 HitRegion::PdfSearchToggle => pdf.search_open,
                 HitRegion::PdfThumbToggle => pdf.show_thumbs,
@@ -307,7 +318,6 @@ pub fn pdf_toolbar_buttons(pdf: &PdfTabState, pane: &PaneRect) -> Vec<PdfToolbar
         }
         rx -= 3.0;
     }
-    let pill_w = 88.0;
     if rx - pill_w - 28.0 > x + 4.0 {
         rx -= pill_w + 3.0;
         let prev_x = rx - 27.0;
@@ -451,20 +461,9 @@ impl ScreenPainter {
         caret_visible: bool,
     ) {
         let fsize = font_px.clamp(8.5, 56.0);
-        let Ok(fmt) = self.dwrite.CreateTextFormat(
-            windows::core::w!("Segoe UI"),
-            None,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            fsize,
-            windows::core::w!(""),
-        ) else {
+        let Some(fmt) = self.cached_pdf_text_fmt(fsize) else {
             return;
         };
-        let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-        let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-        let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
 
         let box_w = max_w_px.clamp(96.0, 460.0);
         let u16s: Vec<u16> = text.encode_utf16().collect();
@@ -477,12 +476,18 @@ impl ScreenPainter {
         let bh = tm.height.max(fsize * 1.35) + 8.0;
 
         if editing {
-            self.fill_rounded(dc, brush, tx - 4.0, ty - 3.0, bw, bh, 5.0, hex(0xFFFFFF, 0.94));
+            let r = ((color_rgb >> 16) & 0xFF) as f32;
+            let g = ((color_rgb >> 8) & 0xFF) as f32;
+            let b = (color_rgb & 0xFF) as f32;
+            let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+            let edit_bg = if luma > 180.0 { hex(0x0F172A, 0.90) } else { hex(0xFFFFFF, 0.94) };
+            let ph_col = if luma > 180.0 { hex(0x94A3B8, 0.85) } else { hex(0x64748B, 0.72) };
+            self.fill_rounded(dc, brush, tx - 4.0, ty - 3.0, bw, bh, 5.0, edit_bg);
             self.stroke_rounded(dc, brush, tx - 4.0, ty - 3.0, bw, bh, 5.0, self.theme.accent, 1.4);
             if u16s.is_empty() {
                 let ph: Vec<u16> = "Type text…".encode_utf16().collect();
                 if let Ok(ph_l) = self.dwrite.CreateTextLayout(&ph, &fmt, (box_w - 8.0).max(40.0), 400.0) {
-                    brush.SetColor(&hex(0x64748B, 0.72));
+                    brush.SetColor(&ph_col);
                     dc.DrawTextLayout(pt(tx, ty), &ph_l, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
                 }
             }
@@ -546,7 +551,7 @@ impl ScreenPainter {
             let (w0, h0) = pdf.page_sizes.get(pl.page_idx as usize).copied().unwrap_or((612.0, 792.0));
 
             // Soft shadow + white page paper
-            self.fill_rounded(dc, brush, pl.x + 2.0, py + 4.0, pl.w, pl.h, 4.0, theme.shadow);
+            self.fill_soft_shadow_rounded(dc, brush, pl.x, py, pl.w, pl.h, 4.0, 6.0);
             self.fill_rect(dc, brush, pl.x, py, pl.w, pl.h, hex(0xFFFFFF, 1.0));
             if let Some((_, bmp)) = page_bmps.iter().find(|(idx, _)| *idx == pl.page_idx) {
                 if rot == 0 {
@@ -830,9 +835,9 @@ impl ScreenPainter {
         // 2c. Floating PDF Find bar (top-right below toolbar)
         if pdf.search_open {
             let (panel, input, prev, next, close) = pdf_search_bar_rects(&c_pane);
-            self.fill_rounded(dc, brush, panel[0] + 1.0, panel[1] + 2.0, panel[2], panel[3], 8.0, theme.shadow);
-            self.fill_rounded(dc, brush, panel[0], panel[1], panel[2], panel[3], 8.0, theme.drawer_bg);
-            self.stroke_rounded(dc, brush, panel[0], panel[1], panel[2], panel[3], 8.0, theme.overlay_border, 1.0);
+            self.fill_soft_shadow_rounded(dc, brush, panel[0], panel[1], panel[2], panel[3], 8.0, 6.0);
+            self.fill_elevated_surface(dc, brush, panel[0], panel[1], panel[2], panel[3], 8.0, theme.drawer_bg, theme.overlay_border);
+            self.draw_top_glass_rim(dc, brush, panel[0], panel[1], panel[2], 8.0);
 
             self.fill_rounded(dc, brush, input[0], input[1], input[2], input[3], 6.0, theme.input_bg);
             self.stroke_rounded(dc, brush, input[0], input[1], input[2], input[3], 6.0, theme.accent, 1.1);
@@ -871,7 +876,8 @@ impl ScreenPainter {
         }
 
         // 3. Paint-inspired top PDF toolbar
-        self.fill_rect(dc, brush, pane.x, pane.y, pane.w, PDF_TOOLBAR_H, theme.drawer_bg);
+        let tb_top = crate::screen_painter::color_mix(theme.drawer_bg, hex(0xFFFFFF, 1.0), if theme.kind.is_dark() { 0.03 } else { 0.25 });
+        self.fill_linear_gradient_rect(dc, pane.x, pane.y, pane.w, PDF_TOOLBAR_H, (pane.x, pane.y), (pane.x, pane.y + PDF_TOOLBAR_H), &[(0.0, tb_top), (1.0, theme.drawer_bg)]);
         self.fill_rect(dc, brush, pane.x, pane.y + PDF_TOOLBAR_H - 1.0, pane.w, 1.0, theme.border_subtle);
 
         let btns = pdf_toolbar_buttons(pdf, pane);

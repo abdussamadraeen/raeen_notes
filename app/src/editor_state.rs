@@ -39,6 +39,7 @@ pub enum PopoverKind {
     InsertMenu,
     NoteStyle,
     TextStyleMenu,
+    ActionOverflow,
     VertTabsMenu,
     PdfColorPicker,
 }
@@ -75,6 +76,8 @@ pub enum ImageAction {
     Full,
     AlignLeft,
     AlignCenter,
+    AlignRight,
+    Crop,
     OpenFullscreen,
     Copy,
     Ocr,
@@ -100,6 +103,7 @@ pub enum ContextMenuKind {
     FolderRow(usize),
     Editor,
     ImageLine(usize),
+    SketchLine(usize, PathBuf),
     TableLine(usize, usize),
     TitleBar(Option<usize>),
 }
@@ -185,10 +189,15 @@ pub struct PaletteItem {
 }
 
 pub const PALETTE_COMMANDS: &[PaletteItem] = &[
-    PaletteItem { id: "vault_new", label: "New Note", shortcut: "Ctrl+N" },
+    PaletteItem { id: "new_tab", label: "New Standalone Tab", shortcut: "Ctrl+N" },
+    PaletteItem { id: "vault_new", label: "New Note", shortcut: "Ctrl+Alt+N" },
+    PaletteItem { id: "new_private", label: "New Private Note (Not Saved)", shortcut: "" },
+    PaletteItem { id: "quick_capture", label: "Quick Note", shortcut: "Ctrl+Shift+N" },
     PaletteItem { id: "new_folder", label: "New Folder", shortcut: "Ctrl+Shift+F" },
     PaletteItem { id: "vault_toggle", label: "Show / Hide Folders Sidebar", shortcut: "Ctrl+\\" },
-    PaletteItem { id: "quick_capture", label: "Quick Note", shortcut: "Ctrl+Alt+Space" },
+    PaletteItem { id: "focus_mode", label: "Focus Mode (Dim Unfocused)", shortcut: "Ctrl+Alt+Z" },
+    PaletteItem { id: "toggle_link", label: "Insert / Edit Link", shortcut: "Ctrl+K" },
+    PaletteItem { id: "clear_format", label: "Clear Inline Formatting", shortcut: "" },
     PaletteItem { id: "insert_image", label: "Insert Photo…", shortcut: "" },
     PaletteItem { id: "import_pdf", label: "Import PDF as Note…", shortcut: "" },
     PaletteItem { id: "insert_table", label: "Insert Table (3×3)", shortcut: "" },
@@ -221,8 +230,6 @@ pub const PALETTE_COMMANDS: &[PaletteItem] = &[
     PaletteItem { id: "open", label: "Open File from Disk…", shortcut: "Ctrl+O" },
     PaletteItem { id: "save", label: "Save", shortcut: "Ctrl+S" },
     PaletteItem { id: "save_as", label: "Save As…", shortcut: "Ctrl+Shift+S" },
-    PaletteItem { id: "new_tab", label: "New Standalone Tab", shortcut: "" },
-    PaletteItem { id: "new_scratch", label: "New Temp Tab (Auto-Saved)", shortcut: "Ctrl+Shift+N" },
     PaletteItem { id: "toggle_split", label: "Toggle Split View", shortcut: "Ctrl+Alt+S" },
     PaletteItem { id: "sticky_desktop", label: "Pop Out Desktop Sticky Note", shortcut: "Ctrl+Alt+D" },
     PaletteItem { id: "vertical_tabs", label: "Toggle Vertical Tabs", shortcut: "Ctrl+Alt+V" },
@@ -466,6 +473,10 @@ pub struct UiSnapshot {
     pub popup: InlinePopupState,
     pub selected_media_line: Option<usize>,
     pub image_resize: Option<ImageDragState>,
+    pub lightbox_line: Option<usize>,
+    pub lightbox_crop_mode: bool,
+    pub lightbox_crop: [f32; 4],
+    pub move_folder_scroll: usize,
     pub context_menu: ContextMenuState,
     pub pending_bold: bool,
     pub pending_italic: bool,
@@ -571,6 +582,8 @@ pub enum HitRegion {
     FmtTable,
     FmtDivider,
     FmtInsertBtn,
+    ActionOverflowBtn,
+    ActionOverflowItem(u8),
     InsertOption(u8),
     StyleTemplate(u8),
     StyleTint(u8),
@@ -609,7 +622,13 @@ pub enum HitRegion {
     VaultInkEmbed,
     LightboxCopy,
     LightboxSave,
+    LightboxCropToggle,
+    LightboxCropApply,
+    LightboxCropReset,
     LightboxClose,
+    ModalCancel,
+    SplitPaneClose,
+    SplitPaneFocus,
     PopupRow(usize),
     QuickCaptureSubmit,
     QuickCaptureTodoToggle,
@@ -691,6 +710,7 @@ pub struct LayoutMetrics {
     pub table_btn: [f32; 4],
     pub insert_btn: [f32; 4],
     pub style_btn: [f32; 4],
+    pub overflow_btn: [f32; 4],
     pub find_rect: [f32; 4],
 }
 
@@ -747,6 +767,7 @@ impl Default for LayoutMetrics {
             table_btn: [0.0; 4],
             insert_btn: [0.0; 4],
             style_btn: [0.0; 4],
+            overflow_btn: [0.0; 4],
             find_rect: [0.0; 4],
         }
     }
@@ -820,5 +841,96 @@ mod tests {
         assert!(filter_palette("new tab").iter().any(|p| p.id == "new_tab"));
         assert!(filter_palette("split").iter().any(|p| p.id == "toggle_split"));
         assert!(filter_palette("sticky").iter().any(|p| p.id == "sticky_desktop"));
+    }
+
+    #[test]
+    fn palette_ink_and_session_regressions() {
+        use crate::ink_store::{InkCanvasState, PaperStyle};
+        use crate::storage_dir::{SessionState, SessionTab};
+
+        // Temp/scratch removal & unique palette command IDs
+        assert!(!PALETTE_COMMANDS.iter().any(|p| p.id == "new_scratch"));
+        let mut ids = std::collections::BTreeSet::new();
+        for p in PALETTE_COMMANDS {
+            assert!(ids.insert(p.id), "duplicate palette id: {}", p.id);
+        }
+
+        // Ink recolor drag should snapshot undo only once until end_recolor_drag()
+        let mut ink = InkCanvasState::default();
+        ink.begin_stroke(10.0, 10.0);
+        ink.push_point(32.0, 18.0);
+        ink.push_point(56.0, 26.0);
+        ink.end_stroke();
+        assert_eq!(ink.strokes.len(), 1);
+        let base_undo = ink.undo_stack.len();
+
+        ink.selected_strokes = vec![0];
+        ink.set_hsv(120.0, 0.85, 0.90);
+        ink.set_hsv(140.0, 0.85, 0.90);
+        ink.set_hsv(160.0, 0.85, 0.90);
+        assert!(ink.recolor_snapshotted);
+        assert_eq!(ink.undo_stack.len(), base_undo + 1);
+        ink.end_recolor_drag();
+        assert!(!ink.recolor_snapshotted);
+
+        // Switching/reloading notes clears stale ink undo/redo/selection state
+        ink.load_fresh(Vec::new(), PaperStyle::Blank);
+        assert!(ink.strokes.is_empty());
+        assert!(ink.undo_stack.is_empty());
+        assert!(ink.redo_stack.is_empty());
+        assert!(ink.selected_strokes.is_empty());
+        assert!(!ink.recolor_snapshotted);
+
+        // SessionState roundtrip preserves scroll_px, view_source, and split pane metadata
+        let dir = std::env::temp_dir().join(format!("slate_session_reg_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("session.json");
+        let saved = SessionState {
+            active_index: 1,
+            split_mode: 2,
+            split_tab: Some(0),
+            split_ratio: 0.38,
+            tabs: vec![
+                SessionTab {
+                    doc_id: "doc-a".to_owned(),
+                    path: Some("C:\\Notes\\a.md".to_owned()),
+                    cursor: 12,
+                    scroll_line: 3.0,
+                    scroll_px: 142.5,
+                    view_source: true,
+                    dirty: false,
+                },
+                SessionTab {
+                    doc_id: "doc-b".to_owned(),
+                    path: None,
+                    cursor: 0,
+                    scroll_line: 0.0,
+                    scroll_px: 0.0,
+                    view_source: false,
+                    dirty: true,
+                },
+            ],
+        };
+        saved.save(&file);
+        let loaded = SessionState::load(&file);
+        assert_eq!(loaded.active_index, 1);
+        assert_eq!(loaded.split_mode, 2);
+        assert_eq!(loaded.split_tab, Some(0));
+        assert!((loaded.split_ratio - 0.38).abs() < 0.001);
+        assert_eq!(loaded.tabs.len(), 2);
+        assert!((loaded.tabs[0].scroll_px - 142.5).abs() < 0.01);
+        assert!(loaded.tabs[0].view_source);
+        assert!(!loaded.tabs[1].view_source);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // New HitRegion / Popover / ImageAction variants are wired
+        let _ = (
+            ImageAction::AlignRight,
+            ImageAction::Crop,
+            PopoverKind::ActionOverflow,
+            ContextMenuKind::SketchLine,
+            HitRegion::ModalCancel,
+            HitRegion::SplitPaneClose,
+        );
     }
 }

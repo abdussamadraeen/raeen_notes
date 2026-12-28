@@ -65,6 +65,9 @@ pub(crate) enum IconKind {
     FilePdf,
     AlignLeft,
     AlignCenter,
+    AlignRight,
+    Crop,
+    MoreDots,
     ExternalLink,
     Split,
     Zap,
@@ -456,6 +459,22 @@ pub(crate) unsafe fn draw_icon(
             line(2.5, 4.0, 13.5, 4.0);
             line(4.5, 8.0, 11.5, 8.0);
             line(3.5, 12.0, 12.5, 12.0);
+        }
+        IconKind::AlignRight => {
+            line(2.5, 4.0, 13.5, 4.0);
+            line(6.5, 8.0, 13.5, 8.0);
+            line(4.5, 12.0, 13.5, 12.0);
+        }
+        IconKind::Crop => {
+            line(4.5, 2.2, 4.5, 11.5);
+            line(4.5, 11.5, 13.8, 11.5);
+            line(2.2, 4.5, 11.5, 4.5);
+            line(11.5, 4.5, 11.5, 13.8);
+        }
+        IconKind::MoreDots => {
+            dc.FillEllipse(&circ(3.6, 8.0, 1.3), brush);
+            dc.FillEllipse(&circ(8.0, 8.0, 1.3), brush);
+            dc.FillEllipse(&circ(12.4, 8.0, 1.3), brush);
         }
         IconKind::ExternalLink => {
             line(9.2, 2.8, 13.2, 2.8);

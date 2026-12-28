@@ -1,6 +1,6 @@
+use std::cell::RefCell;
 use std::collections::{hash_map::DefaultHasher, HashMap};
 use std::hash::{Hash, Hasher};
-use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -11,20 +11,24 @@ use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
-    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
-    D2D_RECT_F, D2D_SIZE_U,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP,
+    D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1,
-    ID2D1Geometry, ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_ALIASED,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
-    D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Bitmap1, ID2D1BitmapBrush1, ID2D1Device,
+    ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1, ID2D1LinearGradientBrush,
+    ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_ALIASED,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_BRUSH_PROPERTIES1,
+    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+    D2D1_BRUSH_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID,
     D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1,
-    D2D1_LAYER_PARAMETERS1, D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
-    D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_WRAP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
@@ -118,6 +122,7 @@ pub(crate) enum BlockKind {
     Image {
         path: PathBuf,
         align: MediaAlign,
+        alt: String,
         w: f32,
         h: f32,
         natural_w: u32,
@@ -191,6 +196,9 @@ pub(crate) enum RichHitResult {
     Image { line_idx: usize, path: PathBuf },
     ImageHandle { line_idx: usize, handle: u8 },
     ImageToolbar { line_idx: usize, action: ImageAction },
+    ImageCaptionClick { line_idx: usize },
+    TableAddRow { line_idx: usize },
+    TableAddCol { line_idx: usize },
     CodeCopy { line_idx: usize },
     Sketch { line_idx: usize, path: PathBuf },
     Audio { path: PathBuf },
@@ -544,35 +552,6 @@ fn strip_inline_rich(raw: &str, trim_prefix_bytes: usize) -> StrippedRichLine {
     }
 }
 
-fn split_table_cell_ranges(raw: &str) -> Vec<(usize, usize)> {
-    let mut pipes: Vec<usize> = raw.match_indices('|').map(|(idx, _)| idx).collect();
-    if pipes.len() < 2 {
-        return Vec::new();
-    }
-    if !raw.trim_end().ends_with('|') {
-        pipes.push(raw.len());
-    }
-    let mut out = Vec::with_capacity(pipes.len() - 1);
-    for w in pipes.windows(2) {
-        let inner_s = w[0] + 1;
-        let inner_e = w[1];
-        if inner_s <= inner_e && raw.is_char_boundary(inner_s) && raw.is_char_boundary(inner_e) {
-            let sub = &raw[inner_s..inner_e];
-            if sub.trim().is_empty() {
-                let mid = inner_s + usize::from(inner_e > inner_s);
-                out.push((mid, mid));
-            } else {
-                let trim_l = sub.len() - sub.trim_start().len();
-                let trim_r = sub.len() - sub.trim_end().len();
-                let cs = inner_s + trim_l.min(sub.len());
-                let ce = inner_e.saturating_sub(trim_r).max(cs);
-                out.push((cs, ce));
-            }
-        }
-    }
-    out
-}
-
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 struct LayoutKey {
     tab_id_hash: u64,
@@ -640,10 +619,37 @@ pub struct ScreenPainter {
     app_logo: Option<(ID2D1Bitmap1, u32, u32)>,
     sketch_cache: HashMap<PathBuf, Vec<InkStroke>>,
     pdf_page_cache: HashMap<(String, u32, u32), (ID2D1Bitmap1, u32, u32)>,
+    linear_grad_cache: RefCell<HashMap<u64, ID2D1LinearGradientBrush>>,
+    spectrum_bmp: RefCell<Option<ID2D1Bitmap1>>,
+    hue_bmp: RefCell<Option<ID2D1Bitmap1>>,
+    checker_bmp: RefCell<Option<(ID2D1Bitmap1, ID2D1BitmapBrush1)>>,
+    pdf_text_fmts: RefCell<HashMap<u32, IDWriteTextFormat>>,
     pub last_metrics: LayoutMetrics,
     pub is_maximized: bool,
     pub width_px: u32,
     pub height_px: u32,
+}
+
+#[inline]
+pub(crate) fn color_mix(a: D2D1_COLOR_F, b: D2D1_COLOR_F, t: f32) -> D2D1_COLOR_F {
+    let t = t.clamp(0.0, 1.0);
+    let u = 1.0 - t;
+    D2D1_COLOR_F {
+        r: a.r * u + b.r * t,
+        g: a.g * u + b.g * t,
+        b: a.b * u + b.b * t,
+        a: a.a * u + b.a * t,
+    }
+}
+
+fn evict_half_map<K: Eq + Hash + Clone, V>(map: &mut HashMap<K, V>, cap: usize) {
+    if map.len() > cap {
+        let mut keep = true;
+        map.retain(|_, _| {
+            keep = !keep;
+            keep
+        });
+    }
 }
 
 #[allow(unsafe_op_in_unsafe_fn)]
@@ -702,6 +708,11 @@ impl ScreenPainter {
             app_logo: None,
             sketch_cache: HashMap::new(),
             pdf_page_cache: HashMap::new(),
+            linear_grad_cache: RefCell::new(HashMap::new()),
+            spectrum_bmp: RefCell::new(None),
+            hue_bmp: RefCell::new(None),
+            checker_bmp: RefCell::new(None),
+            pdf_text_fmts: RefCell::new(HashMap::new()),
             last_metrics: LayoutMetrics::default(),
             is_maximized: false,
             width_px: width_px.max(1),
@@ -710,6 +721,19 @@ impl ScreenPainter {
         painter.rebuild_formats();
         painter.ensure_gpu();
         Ok(painter)
+    }
+
+    fn reset_device_caches(&mut self) {
+        self.gpu = None;
+        self.image_cache.clear();
+        self.app_logo = None;
+        self.pdf_page_cache.clear();
+        self.layout_cache.clear();
+        self.rich_doc = None;
+        self.linear_grad_cache.borrow_mut().clear();
+        *self.spectrum_bmp.borrow_mut() = None;
+        *self.hue_bmp.borrow_mut() = None;
+        *self.checker_bmp.borrow_mut() = None;
     }
 
     fn ensure_gpu(&mut self) -> bool {
@@ -901,10 +925,7 @@ impl ScreenPainter {
                     }
                 }
             }
-            self.gpu = None;
-            self.image_cache.clear();
-            self.layout_cache.clear();
-            self.rich_doc = None;
+            self.reset_device_caches();
         }
     }
 
@@ -1017,8 +1038,8 @@ impl ScreenPainter {
         if let Some(cached) = self.image_cache.get(path) {
             return cached.clone();
         }
-        if self.image_cache.len() > 80 {
-            self.image_cache.clear();
+        if self.image_cache.len() > 96 {
+            evict_half_map(&mut self.image_cache, 80);
         }
         let loaded = decode_image_pbgra(path).ok().and_then(|(px, w, h)| {
             let props = D2D1_BITMAP_PROPERTIES1 {
@@ -1051,8 +1072,8 @@ impl ScreenPainter {
             return s.clone();
         }
         let strokes = load_ink_strokes(path);
-        if self.sketch_cache.len() > 32 {
-            self.sketch_cache.clear();
+        if self.sketch_cache.len() > 48 {
+            evict_half_map(&mut self.sketch_cache, 32);
         }
         self.sketch_cache.insert(path.to_path_buf(), strokes.clone());
         strokes
@@ -1138,7 +1159,9 @@ impl ScreenPainter {
         };
 
         // Scrollbar thumb geometry (syncs cleanly to PDF pages, Rich Clean doc pixels, or source lines!)
-        let (has_scrollbar, scroll_thumb_y, scroll_thumb_h) = if let Some(ref pdf) = active.pdf {
+        let (has_scrollbar, scroll_thumb_y, scroll_thumb_h) = if is_tasks_view {
+            (false, 0.0, 0.0)
+        } else if let Some(ref pdf) = active.pdf {
             let pdf_pane = PaneRect {
                 x: vault_w,
                 y: editor_top,
@@ -1188,11 +1211,11 @@ impl ScreenPainter {
             (has_sb, primary.y + 4.0 + frac * (track_h - thumb_h).max(0.0), thumb_h)
         } else {
             let total_vrows = active.display.total_visual_rows(&active.engine).max(1);
-            let max_scroll = total_vrows.saturating_sub(1) as f64;
-            let has_sb = total_vrows > 1 && (total_vrows as f32 * line_h > primary.h * 0.85);
+            let max_scroll = total_vrows.saturating_sub(visible_lines.saturating_sub(1)) as f64;
+            let has_sb = total_vrows > visible_lines && max_scroll > 0.5;
             let track_h = (primary.h - 8.0).max(20.0);
             let thumb_h = if has_sb {
-                let ratio = ((visible_lines as f64) / (total_vrows as f64 + visible_lines as f64 * 0.5)).clamp(0.0, 1.0);
+                let ratio = ((visible_lines as f64) / (total_vrows as f64)).clamp(0.0, 1.0);
                 (track_h as f64 * ratio).max(28.0) as f32
             } else {
                 track_h
@@ -1262,13 +1285,13 @@ impl ScreenPainter {
             x + 4.0
         };
 
-        let find_w = 388.0f32.min((canvas_w - 24.0).max(240.0));
+        let find_w = (canvas_w - 20.0).clamp(220.0, 388.0);
         let find_h = if ui.overlay == OverlayKind::Replace { 84.0 } else { 44.0 };
         let find_rect = [width - find_w - 18.0, editor_top + 10.0, find_w, find_h];
 
         // Compute exact action-bar button anchors (fixes misaligned dropdown popovers!)
         let folder_lbl = crate::note_chrome::active_folder_label(active, vault_root);
-        let (text_style_btn, folder_btn, table_btn, insert_btn, style_btn) = crate::note_chrome::layout_action_bar_anchors(
+        let (text_style_btn, folder_btn, table_btn, insert_btn, style_btn, overflow_btn) = crate::note_chrome::layout_action_bar_anchors(
             vault_w,
             primary.x + primary.w,
             editor_top,
@@ -1312,6 +1335,7 @@ impl ScreenPainter {
             table_btn,
             insert_btn,
             style_btn,
+            overflow_btn,
             find_rect,
         }
     }
@@ -1660,6 +1684,9 @@ impl ScreenPainter {
         let md_text_brush = gpu.md_text_brush.clone();
         let md_code_brush = gpu.md_code_brush.clone();
         let md_link_brush = gpu.md_link_brush.clone();
+        let sticky_ink_brush = unsafe { dc.CreateSolidColorBrush(&hex(0x2B2412, 1.0), None).ok() };
+        let sticky_code_brush = unsafe { dc.CreateSolidColorBrush(&hex(0x78350F, 1.0), None).ok() };
+        let sticky_link_brush = unsafe { dc.CreateSolidColorBrush(&hex(0x1D4ED8, 1.0), None).ok() };
 
         let total_lines = tab.engine.line_count().max(1);
         let head_len = tab.engine.len_bytes().min(2048);
@@ -1678,7 +1705,7 @@ impl ScreenPainter {
         }
 
         if self.rich_line_cache.len() > 4096 {
-            self.rich_line_cache.clear();
+            evict_half_map(&mut self.rich_line_cache, 3072);
         }
         let font_bits = self.font_size.to_bits();
         let theme_id = self.theme.kind as u8;
@@ -1695,12 +1722,18 @@ impl ScreenPainter {
                                    max_w: f32,
                                    bold_all: bool,
                                    strike_all: bool,
-                                   italic_all: bool|
+                                   italic_all: bool,
+                                   on_sticky: bool|
          -> (Option<IDWriteTextLayout>, Vec<u16>, usize, f32) {
             let disp_u16: Vec<u16> = stripped.display.encode_utf16().collect();
             let disp_len = disp_u16.len();
             let mut h = 0.0f32;
             let mut d_layout = None;
+            let ink_head = if on_sticky { sticky_ink_brush.as_ref().unwrap_or(&md_heading_brush) } else { &md_heading_brush };
+            let ink_text = if on_sticky { sticky_ink_brush.as_ref().unwrap_or(&md_text_brush) } else { &md_text_brush };
+            let ink_muted = if on_sticky { sticky_ink_brush.as_ref().unwrap_or(&md_muted_brush) } else { &md_muted_brush };
+            let ink_code = if on_sticky { sticky_code_brush.as_ref().unwrap_or(&md_code_brush) } else { &md_code_brush };
+            let ink_link = if on_sticky { sticky_link_brush.as_ref().unwrap_or(&md_link_brush) } else { &md_link_brush };
             if let Some(f) = fmt {
                 if let Ok(l) = unsafe { dwrite.CreateTextLayout(&disp_u16, f, max_w.max(36.0), 4000.0) } {
                     unsafe {
@@ -1715,7 +1748,7 @@ impl ScreenPainter {
                             match style {
                                 SpanStyle::Bold => {
                                     let _ = l.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range);
-                                    let _ = l.SetDrawingEffect(&md_heading_brush, range);
+                                    let _ = l.SetDrawingEffect(ink_head, range);
                                 }
                                 SpanStyle::Italic => {
                                     let _ = l.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range);
@@ -1723,34 +1756,34 @@ impl ScreenPainter {
                                 SpanStyle::BoldItalic => {
                                     let _ = l.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range);
                                     let _ = l.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range);
-                                    let _ = l.SetDrawingEffect(&md_heading_brush, range);
+                                    let _ = l.SetDrawingEffect(ink_head, range);
                                 }
                                 SpanStyle::Strike => {
                                     let _ = l.SetStrikethrough(true, range);
-                                    let _ = l.SetDrawingEffect(&md_muted_brush, range);
+                                    let _ = l.SetDrawingEffect(ink_muted, range);
                                 }
                                 SpanStyle::Highlight => {
-                                    let _ = l.SetDrawingEffect(&md_text_brush, range);
+                                    let _ = l.SetDrawingEffect(ink_text, range);
                                 }
                                 SpanStyle::Code => {
                                     let _ = l.SetFontFamilyName(PCWSTR(mono_family_w.as_ptr()), range);
-                                    let _ = l.SetDrawingEffect(&md_code_brush, range);
+                                    let _ = l.SetDrawingEffect(ink_code, range);
                                 }
                                 SpanStyle::Link => {
                                     let _ = l.SetUnderline(true, range);
-                                    let _ = l.SetDrawingEffect(&md_link_brush, range);
+                                    let _ = l.SetDrawingEffect(ink_link, range);
                                 }
                             }
                         }
                         if bold_all && disp_len > 0 {
                             let all = DWRITE_TEXT_RANGE { startPosition: 0, length: disp_len as u32 };
                             let _ = l.SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, all);
-                            let _ = l.SetDrawingEffect(&md_heading_brush, all);
+                            let _ = l.SetDrawingEffect(ink_head, all);
                         }
                         if strike_all && disp_len > 0 {
                             let all = DWRITE_TEXT_RANGE { startPosition: 0, length: disp_len as u32 };
                             let _ = l.SetStrikethrough(true, all);
-                            let _ = l.SetDrawingEffect(&md_muted_brush, all);
+                            let _ = l.SetDrawingEffect(ink_muted, all);
                         } else if italic_all && disp_len > 0 {
                             let all = DWRITE_TEXT_RANGE { startPosition: 0, length: disp_len as u32 };
                             let _ = l.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, all);
@@ -1923,9 +1956,9 @@ impl ScreenPainter {
                 } else {
                     false
                 };
-                let cell_ranges = split_table_cell_ranges(&raw);
+                let cell_ranges = slate_core::split_table_cell_ranges(&raw);
                 if !cell_ranges.is_empty() {
-                    let col_w = (pane_text_w / cell_ranges.len() as f32).max(48.0);
+                    let col_w = (pane_text_w / cell_ranges.len() as f32).max(24.0);
                     let mut cells = Vec::with_capacity(cell_ranges.len());
                     let mut max_ch = 20.0f32;
                     let fmt = self.md_prose_fmt.as_ref().or(self.mono_fmt.as_ref());
@@ -1935,7 +1968,7 @@ impl ScreenPainter {
                         let sub = &raw[cs_b..ce_b];
                         let stripped = strip_inline_rich(sub, 0);
                         let (layout, _du16, disp_len, ch) =
-                            build_styled_layout(&stripped, fmt, (col_w - 20.0).max(24.0), next_is_sep, false, false);
+                            build_styled_layout(&stripped, fmt, (col_w - 20.0).max(16.0), next_is_sep, false, false, false);
                         max_ch = max_ch.max(ch);
                         cells.push(TableCellLayout {
                             raw_start_u16: rs_u16,
@@ -2041,17 +2074,20 @@ impl ScreenPainter {
                             (iw as f32 * scale).clamp(80.0, pane_text_w)
                         };
                         let dh = (dw * (ih.max(1) as f32 / iw.max(1) as f32)).clamp(48.0, 560.0);
+                        let cap_txt = attrs.alt.trim().to_owned();
+                        let cap_h = if cap_txt.is_empty() { 0.0 } else { 20.0 };
                         blocks.push(VisualBlock {
                             line_idx,
                             line_start_b,
                             line_end_b,
                             y_top: cur_y + 6.0,
-                            height: dh,
+                            height: dh + cap_h,
                             text_x_rel: 0.0,
                             marker_x_rel: 0.0,
                             kind: BlockKind::Image {
                                 path: resolved,
                                 align: attrs.align,
+                                alt: cap_txt,
                                 w: dw,
                                 h: dh,
                                 natural_w: iw,
@@ -2063,7 +2099,7 @@ impl ScreenPainter {
                             highlight_ranges: Vec::new(),
                             layout: None,
                         });
-                        cur_y += dh + 18.0;
+                        cur_y += dh + cap_h + 18.0;
                         continue;
                     }
                 }
@@ -2147,7 +2183,8 @@ impl ScreenPainter {
             let right_pad = if matches!(kind, BlockKind::Quote { .. }) { 16.0 } else { 0.0 };
             let max_w = (pane_text_w - text_x_rel - right_pad).max(60.0);
             let strike_all = matches!(kind, BlockKind::Task { done: true });
-            let italic_all = matches!(kind, BlockKind::Quote { .. });
+            let italic_all = matches!(kind, BlockKind::Quote { callout } if callout != 3);
+            let on_sticky = matches!(kind, BlockKind::Quote { callout: 3 });
             let kind_tag: u8 = match kind {
                 BlockKind::H1 => 1,
                 BlockKind::H2 => 2,
@@ -2157,7 +2194,7 @@ impl ScreenPainter {
                 BlockKind::H6 => 6,
                 _ => 0,
             };
-            let flags_mask = (u8::from(strike_all) << 1) | (u8::from(italic_all) << 2);
+            let flags_mask = (u8::from(strike_all) << 1) | (u8::from(italic_all) << 2) | (u8::from(on_sticky) << 3);
             let max_w_bits = max_w.to_bits();
             let mut hasher = DefaultHasher::new();
             raw.hash(&mut hasher);
@@ -2201,7 +2238,7 @@ impl ScreenPainter {
                         _ => self.md_prose_fmt.as_ref().or(self.mono_fmt.as_ref()),
                     };
                     let (dl, _disp_u16, dl_len, lh_val) =
-                        build_styled_layout(&stripped, fmt, max_w, false, strike_all, italic_all);
+                        build_styled_layout(&stripped, fmt, max_w, false, strike_all, italic_all, on_sticky);
                     let cached = CachedRichLine {
                         raw_text: raw,
                         trim_bytes,
@@ -2247,7 +2284,7 @@ impl ScreenPainter {
         let doc = Rc::new(RichDocLayout {
             key,
             blocks,
-            total_h: cur_y + 44.0,
+            total_h: cur_y + 64.0,
             encrypted: false,
             word_count: total_words,
         });
@@ -2303,16 +2340,20 @@ impl ScreenPainter {
         pane: &PaneRect,
     ) -> ([f32; 4], Vec<([f32; 4], ImageAction, &'static str)>) {
         let specs: &[(ImageAction, &str, f32)] = &[
-            (ImageAction::Small, "25%", 30.0),
-            (ImageAction::Medium, "50%", 30.0),
-            (ImageAction::Large, "75%", 30.0),
-            (ImageAction::Full, "Full", 32.0),
-            (ImageAction::AlignLeft, "", 24.0),
-            (ImageAction::AlignCenter, "", 24.0),
-            (ImageAction::Ocr, "OCR", 34.0),
-            (ImageAction::Copy, "", 24.0),
-            (ImageAction::SaveAs, "", 24.0),
-            (ImageAction::Delete, "", 24.0),
+            (ImageAction::Small, "25%", 28.0),
+            (ImageAction::Medium, "50%", 28.0),
+            (ImageAction::Large, "75%", 28.0),
+            (ImageAction::Full, "Full", 30.0),
+            (ImageAction::AlignLeft, "", 22.0),
+            (ImageAction::AlignCenter, "", 22.0),
+            (ImageAction::AlignRight, "", 22.0),
+            (ImageAction::EditCaption, "", 22.0),
+            (ImageAction::Crop, "", 22.0),
+            (ImageAction::OpenFullscreen, "", 22.0),
+            (ImageAction::Ocr, "OCR", 32.0),
+            (ImageAction::Copy, "", 22.0),
+            (ImageAction::SaveAs, "", 22.0),
+            (ImageAction::Delete, "", 22.0),
         ];
         let gap = 2.0f32;
         let pad = 5.0f32;
@@ -2321,11 +2362,12 @@ impl ScreenPainter {
         let pill_h = 28.0f32;
         let pill_x = (rect[0] + (rect[2] - pill_w) * 0.5)
             .clamp(pane.x + 8.0, (pane.x + pane.w - pill_w - 8.0).max(pane.x + 8.0));
-        let pill_y = if rect[1] - pane.y >= 40.0 {
+        let raw_py = if rect[1] - pane.y >= 40.0 {
             rect[1] - 36.0
         } else {
             rect[1] + rect[3] + 8.0
         };
+        let pill_y = raw_py.clamp(pane.y + 4.0, (pane.y + pane.h - pill_h - 4.0).max(pane.y + 4.0));
         let mut bx = pill_x + pad;
         let mut btns = Vec::with_capacity(specs.len());
         for &(act, label, bw) in specs {
@@ -2355,7 +2397,7 @@ impl ScreenPainter {
 
         if let BlockKind::TableRow { ref cells, .. } = blk.kind {
             if !cells.is_empty() {
-                let col_w = (pane.text_area_w / cells.len() as f32).max(48.0);
+                let col_w = (pane.text_area_w / cells.len() as f32).max(24.0);
                 let mut ci = cells.len() - 1;
                 for (idx, c) in cells.iter().enumerate() {
                     if raw_u16 <= c.raw_end_u16 {
@@ -2475,7 +2517,7 @@ impl ScreenPainter {
     ) -> usize {
         if let BlockKind::TableRow { ref cells, .. } = blk.kind {
             if !cells.is_empty() {
-                let col_w = (pane.text_area_w / cells.len() as f32).max(48.0);
+                let col_w = (pane.text_area_w / cells.len() as f32).max(24.0);
                 let ci = (((x - pane.text_x) / col_w).floor().max(0.0) as usize).min(cells.len() - 1);
                 let cell = &cells[ci];
                 if let Some(ref layout) = cell.layout {
@@ -2540,23 +2582,53 @@ impl ScreenPainter {
         };
 
         if let BlockKind::TableRow { ref cells, .. } = blk.kind {
-            if let Some(ci) = cells.iter().position(|c| raw_u16 >= c.raw_start_u16 && raw_u16 <= c.raw_end_u16) {
+            if !cells.is_empty() {
+                let ci = cells
+                    .iter()
+                    .position(|c| raw_u16 <= c.raw_end_u16)
+                    .unwrap_or(cells.len() - 1);
                 let cell = &cells[ci];
-                let local_raw = raw_u16 - cell.raw_start_u16;
-                let disp = cell.raw_to_disp_u16.get(local_raw).copied().unwrap_or(0) as usize;
-                if dir > 0 && disp < cell.disp_u16_len {
-                    let next_r = cell.disp_to_raw_u16[(disp + 1).min(cell.disp_u16_len)] as usize;
-                    return tab.engine.line_utf16_to_byte(line_idx, cell.raw_start_u16 + next_r);
+                if dir > 0 && raw_u16 < cell.raw_end_u16 {
+                    if raw_u16 < cell.raw_start_u16 {
+                        return tab.engine.line_utf16_to_byte(line_idx, cell.raw_start_u16);
+                    }
+                    let local_raw = raw_u16 - cell.raw_start_u16;
+                    let disp = cell.raw_to_disp_u16.get(local_raw).copied().unwrap_or(0) as usize;
+                    if disp < cell.disp_u16_len {
+                        let next_r = cell.disp_to_raw_u16[(disp + 1).min(cell.disp_u16_len)] as usize;
+                        return tab.engine.line_utf16_to_byte(line_idx, cell.raw_start_u16 + next_r);
+                    }
                 }
-                if dir < 0 && disp > 0 {
-                    let prev_r = cell.disp_to_raw_u16[disp - 1] as usize;
-                    return tab.engine.line_utf16_to_byte(line_idx, cell.raw_start_u16 + prev_r);
+                if dir < 0 && raw_u16 > cell.raw_start_u16 {
+                    let local_raw = (raw_u16 - cell.raw_start_u16).min(cell.raw_to_disp_u16.len().saturating_sub(1));
+                    let disp = cell.raw_to_disp_u16.get(local_raw).copied().unwrap_or(0) as usize;
+                    if disp > 0 {
+                        let prev_r = cell.disp_to_raw_u16[disp - 1] as usize;
+                        return tab.engine.line_utf16_to_byte(line_idx, cell.raw_start_u16 + prev_r);
+                    }
                 }
                 if dir > 0 && ci + 1 < cells.len() {
                     return tab.engine.line_utf16_to_byte(line_idx, cells[ci + 1].raw_start_u16);
                 }
                 if dir < 0 && ci > 0 {
                     return tab.engine.line_utf16_to_byte(line_idx, cells[ci - 1].raw_end_u16);
+                }
+                if dir > 0 {
+                    for nb in &doc.blocks[b_idx + 1..] {
+                        if !matches!(nb.kind, BlockKind::TableSep) {
+                            let r0 = nb.disp_to_raw_u16.first().copied().unwrap_or(0) as usize;
+                            return tab.engine.line_utf16_to_byte(nb.line_idx, r0);
+                        }
+                    }
+                    return tab.engine.len_bytes();
+                } else {
+                    for pb in doc.blocks[..b_idx].iter().rev() {
+                        if !matches!(pb.kind, BlockKind::TableSep) {
+                            let r_end = pb.disp_to_raw_u16.get(pb.disp_u16_len).copied().unwrap_or(0) as usize;
+                            return tab.engine.line_utf16_to_byte(pb.line_idx, r_end).min(pb.line_end_b);
+                        }
+                    }
+                    return tab.engine.line_start_byte(doc.blocks[0].line_idx);
                 }
             }
         }
@@ -2703,26 +2775,55 @@ impl ScreenPainter {
             }
         }
 
-        // Priority 1: Active image resize handles & attached toolbar buttons
-        if let Some(sel_line) = ui.selected_media_line {
-            if let Some(blk) = doc.blocks.iter().find(|b| b.line_idx == sel_line) {
-                if let Some(rect) = Self::image_box_rect(blk, &pane, scroll_y, ui) {
-                    let (_pill, btns) = Self::image_toolbar_buttons(rect, &pane);
-                    for (br, act, _) in btns {
-                        if x >= br[0] && x <= br[0] + br[2] && y >= br[1] && y <= br[1] + br[3] {
-                            return Some(RichHitResult::ImageToolbar {
-                                line_idx: blk.line_idx,
-                                action: act,
-                            });
+        // Priority 1: Active image resize handles & attached toolbar buttons (guarded inside pane viewport)
+        if y >= pane.y && y <= pane.y + pane.h {
+            if let Some(sel_line) = ui.selected_media_line {
+                if let Some(blk) = doc.blocks.iter().find(|b| b.line_idx == sel_line) {
+                    if let Some(rect) = Self::image_box_rect(blk, &pane, scroll_y, ui) {
+                        let (_pill, btns) = Self::image_toolbar_buttons(rect, &pane);
+                        for (br, act, _) in btns {
+                            if x >= br[0] && x <= br[0] + br[2] && y >= br[1] && y <= br[1] + br[3] {
+                                return Some(RichHitResult::ImageToolbar {
+                                    line_idx: blk.line_idx,
+                                    action: act,
+                                });
+                            }
+                        }
+                        for (hid, hx, hy) in Self::image_handle_centers(rect) {
+                            if (x - hx).abs() <= 9.0 && (y - hy).abs() <= 9.0 {
+                                return Some(RichHitResult::ImageHandle {
+                                    line_idx: blk.line_idx,
+                                    handle: hid,
+                                });
+                            }
                         }
                     }
-                    for (hid, hx, hy) in Self::image_handle_centers(rect) {
-                        if (x - hx).abs() <= 9.0 && (y - hy).abs() <= 9.0 {
-                            return Some(RichHitResult::ImageHandle {
-                                line_idx: blk.line_idx,
-                                handle: hid,
-                            });
-                        }
+                }
+            }
+
+            // Priority 1b: Active table +Col / +Row edge pills
+            let (caret_line, _) = tab.engine.byte_to_line_col(tab.cursor);
+            if let Some(ci) = doc.blocks.iter().position(|b| b.line_idx == caret_line) {
+                if matches!(doc.blocks[ci].kind, BlockKind::TableRow { .. } | BlockKind::TableSep) {
+                    let mut t_first = ci;
+                    while t_first > 0 && matches!(doc.blocks[t_first - 1].kind, BlockKind::TableRow { .. } | BlockKind::TableSep) {
+                        t_first -= 1;
+                    }
+                    let mut t_last = ci;
+                    while t_last + 1 < doc.blocks.len() && matches!(doc.blocks[t_last + 1].kind, BlockKind::TableRow { .. } | BlockKind::TableSep) {
+                        t_last += 1;
+                    }
+                    let fb = &doc.blocks[t_first];
+                    let fy = pane.y + fb.y_top - scroll_y;
+                    let col_x = pane.text_x + pane.text_area_w + 4.0;
+                    if x >= col_x && x <= col_x + 26.0 && y >= fy + 2.0 && y <= fy + fb.height - 2.0 {
+                        return Some(RichHitResult::TableAddCol { line_idx: fb.line_idx });
+                    }
+                    let lb = &doc.blocks[t_last];
+                    let ly = pane.y + lb.y_top - scroll_y + lb.height + 2.0;
+                    let rx = pane.text_x + pane.text_area_w * 0.5 - 24.0;
+                    if x >= rx && x <= rx + 48.0 && y >= ly && y <= ly + 18.0 {
+                        return Some(RichHitResult::TableAddRow { line_idx: lb.line_idx });
                     }
                 }
             }
@@ -2740,13 +2841,16 @@ impl ScreenPainter {
         let blk = &doc.blocks[idx];
 
         match &blk.kind {
-            BlockKind::Image { path, .. } => {
+            BlockKind::Image { path, alt, .. } => {
                 if let Some([ix, iy, iw, ih]) = Self::image_box_rect(blk, &pane, scroll_y, ui) {
                     if x >= ix && x <= ix + iw && y >= iy - 2.0 && y <= iy + ih + 2.0 {
                         return Some(RichHitResult::Image {
                             line_idx: blk.line_idx,
                             path: path.clone(),
                         });
+                    }
+                    if !alt.is_empty() && x >= ix && x <= ix + iw && y > iy + ih + 2.0 && y <= iy + ih + 22.0 {
+                        return Some(RichHitResult::ImageCaptionClick { line_idx: blk.line_idx });
                     }
                     let byte_pos = if x > ix + iw { blk.line_end_b } else { blk.line_start_b };
                     return Some(RichHitResult::TextByte { byte_pos });
@@ -2835,8 +2939,8 @@ impl ScreenPainter {
         let metrics = self.compute_metrics(width, height, tabs, ui, vault_root);
         self.last_metrics = metrics;
 
-        if self.layout_cache.len() > 512 {
-            self.layout_cache.clear();
+        if self.layout_cache.len() > 640 {
+            evict_half_map(&mut self.layout_cache, 512);
         }
 
         let Some(gpu) = self.gpu.take() else { return };
@@ -2972,8 +3076,22 @@ impl ScreenPainter {
             self.fill_rect(dc, brush, 0.0, 0.0, width, TITLEBAR_H, chrome_color);
             self.draw_titlebar(dc, brush, rs, width, tabs, ui, vault_root, &metrics);
 
-            // 2. Canvas backdrop & crisp titlebar divider
-            self.fill_rect(dc, brush, 0.0, metrics.editor_top, width, metrics.editor_h, theme.canvas_bg);
+            // 2. Subtle depth gradient Canvas backdrop & crisp titlebar divider
+            let canvas_bot = if theme.kind.is_dark() {
+                color_mix(theme.canvas_bg, hex(0x000000, 1.0), 0.16)
+            } else {
+                color_mix(theme.canvas_bg, hex(0x0F172A, 1.0), 0.035)
+            };
+            self.fill_linear_gradient_rect(
+                dc,
+                0.0,
+                metrics.editor_top,
+                width,
+                metrics.editor_h,
+                (0.0, metrics.editor_top),
+                (0.0, metrics.editor_top + metrics.editor_h),
+                &[(0.0, theme.canvas_bg), (1.0, canvas_bot)],
+            );
             self.fill_rect(dc, brush, 0.0, TITLEBAR_H - 1.0, width, 1.0, theme.border_subtle);
 
             // 3. Main Workspace (Tasks OR Gallery Grid OR Live Native PDF OR Active Note Writing Page)
@@ -3032,15 +3150,14 @@ impl ScreenPainter {
                         let sw = metrics.primary.text_area_w + 72.0;
                         let sy = metrics.primary.y + 8.0;
                         let sh = (metrics.primary.h - 14.0).max(40.0);
-                        self.fill_rounded(dc, brush, sx + 1.0, sy + 2.0, sw, sh, 12.0, theme.shadow);
-                        self.fill_rounded(dc, brush, sx, sy, sw, sh, 12.0, sheet_col);
-                        self.stroke_rounded(dc, brush, sx, sy, sw, sh, 12.0, theme.border_subtle, 1.0);
+                        self.fill_soft_shadow_rounded(dc, brush, sx, sy, sw, sh, 12.0, 8.0);
+                        self.fill_elevated_surface(dc, brush, sx, sy, sw, sh, 12.0, sheet_col, theme.border_subtle);
                         (sx, sy, sw, sh)
                     } else {
                         self.fill_rect(dc, brush, metrics.primary.x, metrics.primary.y, metrics.primary.w, metrics.primary.h, sheet_col);
                         (metrics.primary.x, metrics.primary.y, metrics.primary.w, metrics.primary.h)
                     };
-                    self.draw_page_template(dc, brush, &ui.page_style, ps_x, ps_y, ps_w, ps_h);
+                    self.draw_page_template(dc, brush, &ui.page_style, ps_x, ps_y, ps_w, ps_h, tabs[active_idx].scroll_px as f32);
                     if metrics.action_bar_h > 1.0 && !doc.encrypted {
                         dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                         self.draw_action_bar(dc, brush, rs, &tabs[active_idx], ui, vault_root, &metrics);
@@ -3098,12 +3215,12 @@ impl ScreenPainter {
                             };
                             let pw = (info.chars().count() as f32 * 6.2 + 18.0).clamp(66.0, 156.0);
                             let px = ps_x + ps_w - pw - 14.0;
-                            let py = (metrics.primary.y + metrics.primary.h - 28.0).max(metrics.primary.y + 40.0);
+                            let py = (ps_y + ps_h - 24.0).max(metrics.primary.y + 40.0);
                             if let Some(ref ufmt) = self.ui_micro_fmt {
                                 dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-                                self.fill_rounded(dc, brush, px, py, pw, 20.0, 10.0, D2D1_COLOR_F { a: 0.78, ..theme.surface_bg });
-                                self.stroke_rounded(dc, brush, px, py, pw, 20.0, 10.0, theme.border_subtle, 0.8);
-                                self.draw_ui_text(dc, brush, ufmt, &info, px, py, px + pw, py + 20.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_CENTER);
+                                self.fill_rounded(dc, brush, px, py, pw, 18.0, 9.0, D2D1_COLOR_F { a: 0.72, ..theme.surface_bg });
+                                self.stroke_rounded(dc, brush, px, py, pw, 18.0, 9.0, theme.border_subtle, 0.8);
+                                self.draw_ui_text(dc, brush, ufmt, &info, px, py, px + pw, py + 18.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_CENTER);
                             }
                         }
                     }
@@ -3140,16 +3257,45 @@ impl ScreenPainter {
                     if let Some(ref sec_rect) = metrics.secondary {
                         self.fill_rect(dc, brush, metrics.splitter_x, metrics.editor_top, 1.0, metrics.editor_h, theme.border);
                         let sec_idx = ui.split_tab.unwrap_or(active_idx).min(tabs.len() - 1);
+                        let sec_tab = &tabs[sec_idx];
+                        let sec_focused = ui.focused_pane == 1;
+                        if metrics.action_bar_h > 1.0 {
+                            let hdr_bg = color_mix(theme.drawer_bg, theme.sheet_bg, 0.45);
+                            self.fill_rect(dc, brush, sec_rect.x, metrics.editor_top, sec_rect.w, metrics.action_bar_h, hdr_bg);
+                            self.fill_rect(dc, brush, sec_rect.x, metrics.editor_top + metrics.action_bar_h - 1.0, sec_rect.w, 1.0, theme.border_subtle);
+                            if sec_focused {
+                                self.fill_rect(dc, brush, sec_rect.x, metrics.editor_top, sec_rect.w, 2.0, theme.accent);
+                            }
+                            if let (Some(bfmt), Some(sfmt)) = (&self.ui_small_fmt, &self.ui_micro_fmt) {
+                                draw_icon(dc, brush, rs, IconKind::FileText, sec_rect.x + 18.0, metrics.editor_top + metrics.action_bar_h * 0.5, 13.0, if sec_focused { theme.accent } else { theme.text_muted }, 1.3);
+                                self.draw_ui_text(dc, brush, bfmt, sec_tab.display_title(), sec_rect.x + 32.0, metrics.editor_top, sec_rect.x + sec_rect.w - 92.0, metrics.editor_top + metrics.action_bar_h, if sec_focused { theme.text } else { theme.text_secondary }, DWRITE_TEXT_ALIGNMENT_LEADING);
+                                let badge = if sec_tab.is_dirty() { "Modified" } else { "Split" };
+                                self.draw_ui_text(dc, brush, sfmt, badge, sec_rect.x + sec_rect.w - 92.0, metrics.editor_top, sec_rect.x + sec_rect.w - 36.0, metrics.editor_top + metrics.action_bar_h, theme.text_muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
+                                if ui.hover_region == HitRegion::SplitPaneClose {
+                                    self.fill_rounded(dc, brush, sec_rect.x + sec_rect.w - 30.0, metrics.editor_top + 10.0, 24.0, 24.0, 6.0, theme.surface_hover);
+                                }
+                                self.draw_x_icon(dc, brush, sec_rect.x + sec_rect.w - 18.0, metrics.editor_top + metrics.action_bar_h * 0.5, 3.8, theme.text_muted, 1.3);
+                            }
+                        }
                         self.draw_source_pane(
                             dc,
                             brush,
-                            &tabs[sec_idx],
+                            sec_tab,
                             ui,
                             sec_rect,
                             &metrics,
-                            ui.focused_pane == 1 && ui.focused,
+                            sec_focused && ui.focused,
                             false,
                         );
+                        let sec_vrows = sec_tab.display.total_visual_rows(&sec_tab.engine).max(1);
+                        let sec_max = sec_vrows.saturating_sub(metrics.visible_lines.saturating_sub(1)) as f64;
+                        if sec_vrows > metrics.visible_lines && sec_max > 0.5 {
+                            let track_h = (sec_rect.h - 8.0).max(20.0);
+                            let sh = ((metrics.visible_lines as f64 / sec_vrows as f64) as f32 * track_h).max(24.0);
+                            let frac = (sec_tab.scroll_line / sec_max).clamp(0.0, 1.0) as f32;
+                            let sy = sec_rect.y + 4.0 + frac * (track_h - sh).max(0.0);
+                            self.fill_rounded(dc, brush, sec_rect.x + sec_rect.w - 7.0, sy, 4.0, sh, 2.0, theme.scroll_thumb);
+                        }
                     }
                 }
 
@@ -3183,6 +3329,14 @@ impl ScreenPainter {
             if tabs[active_idx].disk_conflict {
                 self.draw_conflict_chip(dc, brush, &metrics);
             }
+            if !matches!(ui.overlay, OverlayKind::None | OverlayKind::Find | OverlayKind::Replace) {
+                let scrim = if theme.kind.is_dark() {
+                    hex(0x000000, 0.36)
+                } else {
+                    hex(0x0F172A, 0.16)
+                };
+                self.fill_rect(dc, brush, 0.0, 0.0, width, height, scrim);
+            }
             match ui.overlay {
                 OverlayKind::None => {}
                 OverlayKind::Find | OverlayKind::Replace => self.draw_find_pill(dc, brush, ui, &metrics),
@@ -3199,7 +3353,7 @@ impl ScreenPainter {
                 | OverlayKind::ImageCaption => self.draw_modal_input_card(dc, brush, rs, width, ui),
                 OverlayKind::SketchModal => self.draw_sketch_modal(dc, brush, rs, width, height, ui),
                 OverlayKind::ImageLightbox => {
-                    self.draw_image_lightbox_bitmap(dc, brush, rs, ui.hover_region, width, height, lightbox_bmp.as_ref());
+                    self.draw_image_lightbox_bitmap(dc, brush, rs, ui, width, height, lightbox_bmp.as_ref());
                 }
             }
 
@@ -3207,15 +3361,21 @@ impl ScreenPainter {
             self.draw_inline_popup(dc, brush, rs, width, height, ui);
 
             if let Some((tip, tx, ty)) = ui.hover_tooltip {
-                if ui.overlay == OverlayKind::None && ui.popover == PopoverKind::None && !ui.context_menu.open {
+                let allow_tip = ui.popover == PopoverKind::None
+                    && !ui.context_menu.open
+                    && matches!(
+                        ui.overlay,
+                        OverlayKind::None | OverlayKind::Find | OverlayKind::Replace | OverlayKind::SketchModal
+                    );
+                if allow_tip {
                     if let Some(ref sfmt) = self.ui_micro_fmt {
-                        let tw = (tip.chars().count() as f32 * 6.5 + 18.0).clamp(52.0, 220.0);
+                        let measured = self.measure_text_width(sfmt, tip);
+                        let tw = (measured + 18.0).clamp(52.0, 340.0);
                         let th = 22.0;
                         let px = (tx - tw * 0.5).clamp(8.0, (width - tw - 8.0).max(8.0));
                         let py = ty.clamp(38.0, (height - th - 8.0).max(38.0));
-                        self.fill_rounded(dc, brush, px + 1.0, py + 2.0, tw, th, 6.0, theme.shadow);
-                        self.fill_rounded(dc, brush, px, py, tw, th, 6.0, theme.overlay_bg);
-                        self.stroke_rounded(dc, brush, px, py, tw, th, 6.0, theme.overlay_border, 1.0);
+                        self.fill_soft_shadow_rounded(dc, brush, px, py, tw, th, 6.0, 4.0);
+                        self.fill_elevated_surface(dc, brush, px, py, tw, th, 6.0, theme.overlay_bg, theme.overlay_border);
                         self.draw_ui_text(dc, brush, sfmt, tip, px + 6.0, py, px + tw - 6.0, py + th, theme.text, DWRITE_TEXT_ALIGNMENT_CENTER);
                     }
                 }
@@ -3243,12 +3403,7 @@ impl ScreenPainter {
         };
 
         if !draw_ok {
-            self.gpu = None;
-            self.image_cache.clear();
-            self.app_logo = None;
-            self.pdf_page_cache.clear();
-            self.layout_cache.clear();
-            self.rich_doc = None;
+            self.reset_device_caches();
         }
     }
 
@@ -3294,8 +3449,30 @@ impl ScreenPainter {
                 let ty = 6.0;
                 let th = TITLEBAR_H - ty;
                 if active {
-                    self.fill_rounded(dc, brush, x, ty, tw, th + 2.0, 6.0, theme.tab_active_bg);
-                    self.fill_rect(dc, brush, x + 10.0, ty + 0.5, tw - 20.0, 1.5, theme.accent);
+                    let top_hi = color_mix(theme.tab_active_bg, hex(0xFFFFFF, 1.0), if theme.kind.is_dark() { 0.06 } else { 0.25 });
+                    self.fill_linear_gradient_rounded(
+                        dc,
+                        x,
+                        ty,
+                        tw,
+                        th + 2.0,
+                        6.0,
+                        (x, ty),
+                        (x, ty + th + 2.0),
+                        &[(0.0, top_hi), (1.0, theme.tab_active_bg)],
+                    );
+                    let accent_hi = color_mix(theme.accent, hex(0xFFFFFF, 1.0), 0.28);
+                    self.fill_linear_gradient_rounded(
+                        dc,
+                        x + 10.0,
+                        ty + 0.5,
+                        tw - 20.0,
+                        2.0,
+                        1.0,
+                        (x + 10.0, ty),
+                        (x + tw - 10.0, ty),
+                        &[(0.0, theme.accent), (0.5, accent_hi), (1.0, theme.accent)],
+                    );
                 } else if hovered {
                     self.fill_rounded(dc, brush, x, ty + 1.0, tw, th - 4.0, 6.0, theme.tab_hover_bg);
                 } else if slot + 1 < metrics.tab_count_drawn && metrics.tab_indices[slot + 1] != ui.active_tab {
@@ -3563,6 +3740,35 @@ impl ScreenPainter {
                     } else {
                         self.fill_rect(dc, brush, pane.text_x, y, pane.text_area_w, blk.height, theme.md_code_bg);
                         if let Some(ref l) = blk.layout {
+                            if let Some((ref target_w, own_s, own_e)) = word_hi {
+                                if blk.line_end_b > blk.line_start_b {
+                                    let raw_bytes = tab.engine.slice_bytes(blk.line_start_b, blk.line_end_b.min(blk.line_start_b + MAX_RENDER_LINE_BYTES));
+                                    if let Ok(raw_str) = std::str::from_utf8(&raw_bytes) {
+                                        for (ws, we) in slate_core::find_word_occurrences_in_line(raw_str, target_w) {
+                                            let abs_s = blk.line_start_b + ws;
+                                            let abs_e = blk.line_start_b + we;
+                                            if abs_s == own_s && abs_e == own_e { continue; }
+                                            let d_s = tab.engine.byte_to_utf16(abs_s).saturating_sub(tab.engine.byte_to_utf16(blk.line_start_b)) as u32;
+                                            let d_e = tab.engine.byte_to_utf16(abs_e).saturating_sub(tab.engine.byte_to_utf16(blk.line_start_b)) as u32;
+                                            if d_e > d_s {
+                                                self.draw_range_rects(dc, brush, l, text_x, y, d_s, d_e - d_s, theme.tab_hover_bg);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if matches!(ui.overlay, OverlayKind::Find | OverlayKind::Replace) && !ui.find.matches.is_empty() {
+                                let s_idx = ui.find.matches.partition_point(|m| m.end <= blk.line_start_b);
+                                let e_idx = ui.find.matches.partition_point(|m| m.start < blk.line_end_b);
+                                for mi in s_idx..e_idx {
+                                    let m = ui.find.matches[mi];
+                                    let d_s = tab.engine.byte_to_utf16(m.start.max(blk.line_start_b)).saturating_sub(tab.engine.byte_to_utf16(blk.line_start_b)) as u32;
+                                    let d_e = tab.engine.byte_to_utf16(m.end.min(blk.line_end_b)).saturating_sub(tab.engine.byte_to_utf16(blk.line_start_b)) as u32;
+                                    if d_e > d_s {
+                                        self.draw_range_rects(dc, brush, l, text_x, y, d_s, d_e - d_s, if ui.find.active_match == Some(mi) { theme.find_active } else { theme.find_match });
+                                    }
+                                }
+                            }
                             brush.SetColor(&theme.md_code);
                             dc.DrawTextLayout(pt(text_x, y), l, brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
                         }
@@ -3573,7 +3779,7 @@ impl ScreenPainter {
                 }
                 BlockKind::TableRow { is_header, cells } => {
                     let cols = cells.len().max(1);
-                    let col_w = (pane.text_area_w / cols as f32).max(48.0);
+                    let col_w = (pane.text_area_w / cols as f32).max(24.0);
                     if *is_header {
                         self.fill_rect(dc, brush, pane.text_x, y, pane.text_area_w, blk.height, theme.table_header_bg);
                         self.fill_rect(dc, brush, pane.text_x, y, pane.text_area_w, 1.0, theme.border_subtle);
@@ -3584,15 +3790,69 @@ impl ScreenPainter {
                         self.fill_rect(dc, brush, pane.text_x, y + blk.height - 1.0, pane.text_area_w, 1.0, theme.border_subtle);
                     }
                     self.fill_rect(dc, brush, pane.text_x, y, 1.0, blk.height, theme.border_subtle);
+                    let line_base_u16 = tab.engine.byte_to_utf16(blk.line_start_b);
+                    let caret_u16_on_row = if blk.line_idx == caret_line {
+                        Some(tab.engine.byte_to_utf16(tab.cursor).saturating_sub(line_base_u16))
+                    } else {
+                        None
+                    };
+                    let active_ci = caret_u16_on_row.map(|cu| {
+                        cells.iter().position(|c| cu <= c.raw_end_u16).unwrap_or(cells.len() - 1)
+                    });
                     for (ci, cell) in cells.iter().enumerate() {
                         let cx = pane.text_x + ci as f32 * col_w;
+                        if active_ci == Some(ci) {
+                            self.fill_rect(dc, brush, cx + 1.0, y + 1.0, (col_w - 2.0).max(1.0), (blk.height - 2.0).max(1.0), D2D1_COLOR_F { a: 0.08, ..theme.accent });
+                            self.stroke_rounded(dc, brush, cx + 0.5, y + 0.5, (col_w - 1.0).max(1.0), (blk.height - 1.0).max(1.0), 2.0, D2D1_COLOR_F { a: 0.55, ..theme.accent }, 1.1);
+                        }
                         self.fill_rect(dc, brush, cx + col_w - 1.0, y, 1.0, blk.height, theme.border_subtle);
                         if let Some(ref l) = cell.layout {
                             for &(hs, hlen) in &cell.highlight_ranges {
                                 self.draw_range_rects(dc, brush, l, cx + 10.0, y + 7.0, hs, hlen, theme.md_highlight_bg);
                             }
-                            let cell_start_u16 = tab.engine.byte_to_utf16(blk.line_start_b) + cell.raw_start_u16;
-                            let cell_end_u16 = tab.engine.byte_to_utf16(blk.line_start_b) + cell.raw_end_u16;
+                            let cell_start_u16 = line_base_u16 + cell.raw_start_u16;
+                            let cell_end_u16 = line_base_u16 + cell.raw_end_u16;
+                            if let Some((ref target_w, own_s, own_e)) = word_hi {
+                                if blk.line_end_b > blk.line_start_b {
+                                    let raw_bytes = tab.engine.slice_bytes(blk.line_start_b, blk.line_end_b.min(blk.line_start_b + MAX_RENDER_LINE_BYTES));
+                                    if let Ok(raw_str) = std::str::from_utf8(&raw_bytes) {
+                                        for (ws, we) in slate_core::find_word_occurrences_in_line(raw_str, target_w) {
+                                            let abs_s = blk.line_start_b + ws;
+                                            let abs_e = blk.line_start_b + we;
+                                            if abs_s == own_s && abs_e == own_e { continue; }
+                                            let su = tab.engine.byte_to_utf16(abs_s);
+                                            let eu = tab.engine.byte_to_utf16(abs_e);
+                                            if eu > cell_start_u16 && su < cell_end_u16 {
+                                                let ls_u16 = su.saturating_sub(cell_start_u16);
+                                                let le_u16 = eu.min(cell_end_u16).saturating_sub(cell_start_u16);
+                                                let ds = cell.raw_to_disp_u16.get(ls_u16).copied().unwrap_or(0) as u32;
+                                                let de = cell.raw_to_disp_u16.get(le_u16).copied().unwrap_or(cell.disp_u16_len as u16) as u32;
+                                                if de > ds {
+                                                    self.draw_range_rects(dc, brush, l, cx + 10.0, y + 7.0, ds, de - ds, theme.tab_hover_bg);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if matches!(ui.overlay, OverlayKind::Find | OverlayKind::Replace) && !ui.find.matches.is_empty() {
+                                let s_idx = ui.find.matches.partition_point(|m| m.end <= blk.line_start_b);
+                                let e_idx = ui.find.matches.partition_point(|m| m.start < blk.line_end_b);
+                                for mi in s_idx..e_idx {
+                                    let m = ui.find.matches[mi];
+                                    let su = tab.engine.byte_to_utf16(m.start);
+                                    let eu = tab.engine.byte_to_utf16(m.end);
+                                    if eu > cell_start_u16 && su < cell_end_u16 {
+                                        let ls_u16 = su.saturating_sub(cell_start_u16);
+                                        let le_u16 = eu.min(cell_end_u16).saturating_sub(cell_start_u16);
+                                        let ds = cell.raw_to_disp_u16.get(ls_u16).copied().unwrap_or(0) as u32;
+                                        let de = cell.raw_to_disp_u16.get(le_u16).copied().unwrap_or(cell.disp_u16_len as u16) as u32;
+                                        if de > ds {
+                                            self.draw_range_rects(dc, brush, l, cx + 10.0, y + 7.0, ds, de - ds, if ui.find.active_match == Some(mi) { theme.find_active } else { theme.find_match });
+                                        }
+                                    }
+                                }
+                            }
                             for &(cc, ca) in &carets {
                                 if cc == ca {
                                     continue;
@@ -3612,12 +3872,43 @@ impl ScreenPainter {
                             dc.DrawTextLayout(pt(cx + 10.0, y + 7.0), l, brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
                         }
                     }
+                    // Subtle +Col pill at first row & +Row pill at last row when caret is inside this table
+                    let caret_in_same_table = {
+                        let mut same = blk.line_idx == caret_line;
+                        if !same {
+                            if let Some(ci_b) = doc.blocks.iter().position(|b| b.line_idx == caret_line) {
+                                if matches!(doc.blocks[ci_b].kind, BlockKind::TableRow { .. } | BlockKind::TableSep) {
+                                    let lo = i.min(ci_b);
+                                    let hi = i.max(ci_b);
+                                    same = doc.blocks[lo..=hi].iter().all(|b| matches!(b.kind, BlockKind::TableRow { .. } | BlockKind::TableSep));
+                                }
+                            }
+                        }
+                        same
+                    };
+                    if caret_in_same_table {
+                        let prev_is_tbl = i > 0 && matches!(doc.blocks[i - 1].kind, BlockKind::TableRow { .. } | BlockKind::TableSep);
+                        let next_is_tbl = i + 1 < doc.blocks.len() && matches!(doc.blocks[i + 1].kind, BlockKind::TableRow { .. } | BlockKind::TableSep);
+                        if let Some(ref ufmt) = self.ui_micro_fmt {
+                            if !prev_is_tbl {
+                                let cx = pane.text_x + pane.text_area_w + 4.0;
+                                self.fill_rounded(dc, brush, cx, y + 4.0, 24.0, (blk.height - 8.0).clamp(18.0, 24.0), 5.0, theme.accent_soft);
+                                self.draw_ui_text(dc, brush, ufmt, "+C", cx, y, cx + 24.0, y + blk.height, theme.accent, DWRITE_TEXT_ALIGNMENT_CENTER);
+                            }
+                            if !next_is_tbl {
+                                let ry = y + blk.height + 2.0;
+                                let rx = pane.text_x + pane.text_area_w * 0.5 - 24.0;
+                                self.fill_rounded(dc, brush, rx, ry, 48.0, 16.0, 8.0, theme.accent_soft);
+                                self.draw_ui_text(dc, brush, ufmt, "+ Row", rx, ry, rx + 48.0, ry + 16.0, theme.accent, DWRITE_TEXT_ALIGNMENT_CENTER);
+                            }
+                        }
+                    }
                 }
-                BlockKind::Image { .. } => {
+                BlockKind::Image { alt, .. } => {
                     if let Some(rect) = Self::image_box_rect(blk, pane, scroll_y, ui) {
                         let [ix, iy, w, h] = rect;
                         if let Some(Some((bmp, _, _))) = loaded_images.get(i) {
-                            self.fill_rounded(dc, brush, ix + 1.0, iy + 3.0, w, h, 10.0, theme.shadow);
+                            self.fill_soft_shadow_rounded(dc, brush, ix, iy, w, h, 10.0, 6.0);
                             self.draw_rounded_bitmap(
                                 dc,
                                 bmp,
@@ -3635,6 +3926,22 @@ impl ScreenPainter {
                                 if selected_media { theme.accent } else { theme.border },
                                 if selected_media { 2.2 } else { 1.0 },
                             );
+                            if !alt.is_empty() {
+                                if let Some(ref cfmt) = self.ui_micro_fmt {
+                                    self.draw_ui_text(
+                                        dc,
+                                        brush,
+                                        cfmt,
+                                        alt,
+                                        ix + 4.0,
+                                        iy + h + 3.0,
+                                        ix + w - 4.0,
+                                        iy + h + 21.0,
+                                        theme.text_muted,
+                                        DWRITE_TEXT_ALIGNMENT_CENTER,
+                                    );
+                                }
+                            }
                             if selected_media {
                                 selected_img_rect = Some(rect);
                             }
@@ -3948,6 +4255,10 @@ impl ScreenPainter {
                     let icon = match act {
                         ImageAction::AlignLeft => IconKind::AlignLeft,
                         ImageAction::AlignCenter => IconKind::AlignCenter,
+                        ImageAction::AlignRight => IconKind::AlignRight,
+                        ImageAction::EditCaption => IconKind::Edit,
+                        ImageAction::Crop => IconKind::Crop,
+                        ImageAction::OpenFullscreen => IconKind::ExternalLink,
                         ImageAction::Copy => IconKind::Copy,
                         ImageAction::SaveAs => IconKind::SaveAs,
                         ImageAction::Delete => IconKind::Trash,
@@ -4289,12 +4600,25 @@ impl ScreenPainter {
         }
         let Some(ref sfmt) = self.ui_micro_fmt else { return };
         let theme = self.theme;
-        let bx0 = pane.x + if pane.gutter_w > 0.0 { pane.gutter_w + 1.0 } else { 0.0 };
-        let bw = (pane.x + pane.w - bx0).max(40.0);
-        let by = pane.y;
+        let sheet_framed = pane.w > pane.text_area_w + 68.0;
+        let bx0 = if sheet_framed {
+            (pane.text_x - 36.0) + 1.0
+        } else {
+            pane.x + if pane.gutter_w > 0.0 { pane.gutter_w + 1.0 } else { 0.0 }
+        };
+        let bw = if sheet_framed {
+            pane.text_area_w + 70.0
+        } else {
+            (pane.x + pane.w - bx0).max(40.0)
+        };
+        let by = pane.y + if sheet_framed { 9.0 } else { 0.0 };
         let bh = 24.0;
         let bg = D2D1_COLOR_F { a: 0.94, ..theme.drawer_bg };
-        self.fill_rect(dc, brush, bx0, by, bw, bh, bg);
+        if sheet_framed {
+            self.fill_rounded(dc, brush, bx0, by, bw, bh, 8.0, bg);
+        } else {
+            self.fill_rect(dc, brush, bx0, by, bw, bh, bg);
+        }
         self.fill_rect(dc, brush, bx0, by + bh - 1.0, bw, 1.0, theme.border_subtle);
 
         let mut x = (pane.text_x).max(bx0 + 10.0);
@@ -4449,12 +4773,19 @@ impl ScreenPainter {
         let left_parts = format!("Ln {ln}, Col {col}");
         self.draw_ui_text(dc, brush, fmt, &left_parts, 14.0, top, 280.0, height, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
 
-        let zoom_pct = ((ui.font_size / 14.5) * 100.0).round() as i32;
+        let zoom_pct = ((ui.font_size / 16.0) * 100.0).round() as i32;
         let mut rx = width - 10.0;
+        let mode_lbl = if !tab.is_markdown {
+            "Markdown"
+        } else if tab.view_source {
+            "Rich View"
+        } else {
+            "Source"
+        };
         let items: [(StatusAction, String, f32, bool); 6] = [
             (StatusAction::Help, "?".to_owned(), 24.0, false),
             (StatusAction::Theme, theme.kind.label().to_owned(), 58.0, false),
-            (StatusAction::CleanMd, if tab.view_source { "Rich View" } else { "Source" }.to_owned(), 64.0, tab.view_source),
+            (StatusAction::CleanMd, mode_lbl.to_owned(), 68.0, tab.view_source),
             (StatusAction::Wrap, "Wrap".to_owned(), 42.0, ui.word_wrap),
             (StatusAction::Zoom, format!("{zoom_pct}%"), 42.0, false),
             (StatusAction::Eol, tab.line_ending.label().to_owned(), 38.0, false),
@@ -4488,14 +4819,13 @@ impl ScreenPainter {
     unsafe fn draw_find_pill(&self, dc: &ID2D1DeviceContext, brush: &ID2D1SolidColorBrush, ui: &UiSnapshot, metrics: &LayoutMetrics) {
         let theme = self.theme;
         let [x, y, w, h] = metrics.find_rect;
-        self.fill_rounded(dc, brush, x + 1.0, y + 4.0, w, h, 8.0, theme.shadow);
-        self.fill_rounded(dc, brush, x, y, w, h, 8.0, theme.overlay_bg);
-        self.stroke_rounded(dc, brush, x, y, w, h, 8.0, theme.overlay_border, 1.0);
+        self.fill_soft_shadow_rounded(dc, brush, x, y, w, h, 8.0, 7.0);
+        self.fill_elevated_surface(dc, brush, x, y, w, h, 8.0, theme.overlay_bg, theme.overlay_border);
         self.draw_top_glass_rim(dc, brush, x, y, w, 8.0);
         let Some(ref fmt) = self.ui_fmt else { return };
         let Some(ref sfmt) = self.ui_small_fmt else { return };
 
-        let q_w = w - 178.0;
+        let q_w = (w - 178.0).max(74.0);
         let q_x = x + 8.0;
         let q_y = y + 8.0;
         let not_found = !ui.find.query.is_empty() && ui.find.matches.is_empty();
@@ -4511,15 +4841,16 @@ impl ScreenPainter {
             if not_found { theme.danger } else if !ui.find.focus_replace { theme.accent } else { theme.border },
             1.1,
         );
+        let count_s = if ui.find.error.is_some() { "err".to_owned() } else if ui.find.query.is_empty() { String::new() } else if ui.find.matches.is_empty() { "0".to_owned() } else { format!("{}/{}", ui.find.active_match.map(|i| i + 1).unwrap_or(0), ui.find.matches.len()) };
+        let count_pad = if count_s.is_empty() { 8.0 } else { 46.0 };
         let q_disp = if ui.find.query.is_empty() { "Find" } else { &ui.find.query };
-        self.draw_ui_text(dc, brush, fmt, q_disp, q_x + 8.0, q_y, q_x + q_w - 50.0, q_y + 28.0, if ui.find.query.is_empty() { theme.text_muted } else { theme.text }, DWRITE_TEXT_ALIGNMENT_LEADING);
+        self.draw_ui_text(dc, brush, fmt, q_disp, q_x + 8.0, q_y, (q_x + q_w - count_pad).max(q_x + 18.0), q_y + 28.0, if ui.find.query.is_empty() { theme.text_muted } else { theme.text }, DWRITE_TEXT_ALIGNMENT_LEADING);
         if !ui.find.focus_replace {
-            self.draw_input_caret(dc, brush, fmt, &ui.find.query, q_x + 8.0, q_y, q_y + 28.0, q_x + q_w - 52.0, ui.caret_visible, theme.accent);
+            self.draw_input_caret(dc, brush, fmt, &ui.find.query, q_x + 8.0, q_y, q_y + 28.0, (q_x + q_w - count_pad - 2.0).max(q_x + 18.0), ui.caret_visible, theme.accent);
         }
 
-        let count_s = if ui.find.error.is_some() { "err".to_owned() } else if ui.find.query.is_empty() { String::new() } else if ui.find.matches.is_empty() { "0".to_owned() } else { format!("{}/{}", ui.find.active_match.map(|i| i + 1).unwrap_or(0), ui.find.matches.len()) };
         if !count_s.is_empty() {
-            self.draw_ui_text(dc, brush, sfmt, &count_s, q_x + q_w - 52.0, q_y, q_x + q_w - 6.0, q_y + 28.0, if ui.find.error.is_some() { theme.warn } else { theme.text_muted }, DWRITE_TEXT_ALIGNMENT_TRAILING);
+            self.draw_ui_text(dc, brush, sfmt, &count_s, (q_x + q_w - 46.0).max(q_x + 8.0), q_y, q_x + q_w - 6.0, q_y + 28.0, if ui.find.error.is_some() { theme.warn } else { theme.text_muted }, DWRITE_TEXT_ALIGNMENT_TRAILING);
         }
 
         let mut bx = q_x + q_w + 6.0;
@@ -4761,9 +5092,8 @@ impl ScreenPainter {
         let (w, h) = (460.0f32.min(width - 40.0), 236.0);
         let x = (width - w) * 0.5;
         let y = (height - h) * 0.5;
-        self.fill_rounded(dc, brush, x + 2.0, y + 8.0, w, h, 10.0, theme.shadow);
-        self.fill_rounded(dc, brush, x, y, w, h, 10.0, theme.overlay_bg);
-        self.stroke_rounded(dc, brush, x, y, w, h, 10.0, theme.overlay_border, 1.0);
+        self.fill_soft_shadow_rounded(dc, brush, x, y, w, h, 10.0, 9.0);
+        self.fill_elevated_surface(dc, brush, x, y, w, h, 10.0, theme.overlay_bg, theme.overlay_border);
         self.draw_top_glass_rim(dc, brush, x, y, w, 10.0);
         if let (Some(bfmt), Some(sfmt)) = (&self.ui_bold_fmt, &self.ui_small_fmt) {
             self.draw_ui_text(dc, brush, bfmt, "Keyboard Shortcuts", x + 18.0, y + 10.0, x + w - 18.0, y + 34.0, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -4802,7 +5132,10 @@ impl ScreenPainter {
         let h = 28.0;
         let x = (width - w) * 0.5;
         let y = height - 42.0;
-        self.fill_rounded(dc, brush, x, y, w, h, 14.0, D2D1_COLOR_F { a: theme.overlay_bg.a * a, ..theme.overlay_bg });
+        let top_c = color_mix(D2D1_COLOR_F { a: theme.overlay_bg.a * a, ..theme.overlay_bg }, D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: theme.overlay_bg.a * a }, if theme.kind.is_dark() { 0.06 } else { 0.30 });
+        let bot_c = D2D1_COLOR_F { a: theme.overlay_bg.a * a, ..theme.overlay_bg };
+        self.fill_rounded(dc, brush, x, y + 3.0, w, h, 14.0, D2D1_COLOR_F { a: theme.shadow.a * a * 0.7, ..theme.shadow });
+        self.fill_linear_gradient_rounded(dc, x, y, w, h, 14.0, (x, y), (x, y + h), &[(0.0, top_c), (1.0, bot_c)]);
         self.stroke_rounded(dc, brush, x, y, w, h, 14.0, D2D1_COLOR_F { a, ..theme.overlay_border }, 1.0);
         brush.SetColor(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: a * 0.25 });
         dc.DrawLine(pt(x + 12.0, y + 1.0), pt(x + w - 12.0, y + 1.0), brush, 1.0, None);
@@ -4921,7 +5254,7 @@ impl ScreenPainter {
         if ui.overlay == OverlayKind::Find || ui.overlay == OverlayKind::Replace {
             let [fx, fy, fw, fh] = m.find_rect;
             if x >= fx && x <= fx + fw && y >= fy && y <= fy + fh {
-                let q_w = fw - 178.0;
+                let q_w = (fw - 178.0).max(74.0);
                 let q_x = fx + 8.0;
                 let q_y = fy + 8.0;
                 if y >= q_y && y <= q_y + 28.0 {
@@ -5021,7 +5354,7 @@ impl ScreenPainter {
         if m.show_status_bar && y >= height - STATUSBAR_H {
             if x <= 140.0 { return HitRegion::Status(StatusAction::LineCol); }
             let mut rx = width - 10.0;
-            for (act, w) in [(StatusAction::Help, 24.0), (StatusAction::Theme, 58.0), (StatusAction::CleanMd, 64.0), (StatusAction::Wrap, 42.0), (StatusAction::Zoom, 42.0), (StatusAction::Eol, 38.0)] {
+            for (act, w) in [(StatusAction::Help, 24.0), (StatusAction::Theme, 58.0), (StatusAction::CleanMd, 68.0), (StatusAction::Wrap, 42.0), (StatusAction::Zoom, 42.0), (StatusAction::Eol, 38.0)] {
                 let x0 = rx - w;
                 if x >= x0 && x <= rx { return HitRegion::Status(act); }
                 rx = x0;
@@ -5073,6 +5406,12 @@ impl ScreenPainter {
         }
         if let Some(sec) = m.secondary {
             if x >= sec.x {
+                if m.action_bar_h > 1.0 && y >= m.editor_top && y < m.editor_top + m.action_bar_h {
+                    if x >= sec.x + sec.w - 30.0 {
+                        return HitRegion::SplitPaneClose;
+                    }
+                    return HitRegion::SplitPaneFocus;
+                }
                 return if sec.gutter_w > 0.0 && x <= sec.x + sec.gutter_w { HitRegion::Gutter(1) } else { HitRegion::EditorPane(1) };
             }
         }
@@ -5109,29 +5448,404 @@ impl ScreenPainter {
         rect: D2D_RECT_F,
         radius: f32,
     ) {
-        if let Ok(rgeom) = self.d2d_factory.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT {
-            rect,
-            radiusX: radius,
-            radiusY: radius,
-        }) {
-            if let Ok(geom) = Interface::cast::<ID2D1Geometry>(&rgeom) {
-                let params = D2D1_LAYER_PARAMETERS1 {
-                    contentBounds: rect,
-                    geometricMask: ManuallyDrop::new(Some(geom)),
-                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                    maskTransform: windows_numerics::Matrix3x2::identity(),
-                    opacity: 1.0,
-                    opacityBrush: ManuallyDrop::new(None),
-                    layerOptions: D2D1_LAYER_OPTIONS1(0),
-                };
-                dc.PushLayer(&params, None);
-                dc.DrawBitmap(bmp, Some(&rect), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
-                dc.PopLayer();
-                drop(ManuallyDrop::into_inner(params.geometricMask));
-                return;
-            }
+        let rw = (rect.right - rect.left).max(1.0);
+        let rh = (rect.bottom - rect.top).max(1.0);
+        let sz = bmp.GetSize();
+        let sx = rw / sz.width.max(1.0);
+        let sy = rh / sz.height.max(1.0);
+        let bprops = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+            extendModeX: D2D1_EXTEND_MODE_CLAMP,
+            extendModeY: D2D1_EXTEND_MODE_CLAMP,
+            interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+        };
+        let props = D2D1_BRUSH_PROPERTIES {
+            opacity: 1.0,
+            transform: windows_numerics::Matrix3x2::scale(sx, sy)
+                * windows_numerics::Matrix3x2::translation(rect.left, rect.top),
+        };
+        let base_bmp: &ID2D1Bitmap = bmp;
+        if let Ok(bbrush) = dc.CreateBitmapBrush(base_bmp, Some(&bprops), Some(&props)) {
+            let prev_aa = dc.GetAntialiasMode();
+            dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            dc.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT { rect, radiusX: radius, radiusY: radius },
+                &bbrush,
+            );
+            dc.SetAntialiasMode(prev_aa);
+            return;
         }
         dc.DrawBitmap(bmp, Some(&rect), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+    }
+
+    pub(crate) unsafe fn fill_soft_shadow_rounded(
+        &self,
+        dc: &ID2D1DeviceContext,
+        brush: &ID2D1SolidColorBrush,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        spread: f32,
+    ) {
+        let sh = self.theme.shadow;
+        let outer = D2D1_COLOR_F { a: (sh.a * 0.42).clamp(0.02, 0.45), ..sh };
+        let inner = D2D1_COLOR_F { a: (sh.a * 0.78).clamp(0.04, 0.65), ..sh };
+        self.fill_rounded(
+            dc,
+            brush,
+            x - spread * 0.35,
+            y + spread * 0.45,
+            w + spread * 0.7,
+            h + spread * 0.7,
+            r + spread * 0.4,
+            outer,
+        );
+        self.fill_rounded(
+            dc,
+            brush,
+            x + 0.5,
+            y + (spread * 0.25).max(1.5),
+            w,
+            h,
+            r,
+            inner,
+        );
+    }
+
+    pub(crate) unsafe fn fill_elevated_surface(
+        &self,
+        dc: &ID2D1DeviceContext,
+        brush: &ID2D1SolidColorBrush,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        base: D2D1_COLOR_F,
+        border_col: D2D1_COLOR_F,
+    ) {
+        let top_sheen = if self.theme.kind.is_dark() {
+            color_mix(base, hex(0xFFFFFF, base.a), 0.045)
+        } else {
+            color_mix(base, hex(0xFFFFFF, base.a), 0.28)
+        };
+        let bot_shade = if self.theme.kind.is_dark() {
+            color_mix(base, hex(0x000000, base.a), 0.06)
+        } else {
+            color_mix(base, hex(0x0F172A, base.a), 0.015)
+        };
+        self.fill_linear_gradient_rounded(
+            dc,
+            x,
+            y,
+            w,
+            h,
+            r,
+            (x, y),
+            (x, y + h.max(1.0)),
+            &[(0.0, top_sheen), (1.0, bot_shade)],
+        );
+        self.stroke_rounded(dc, brush, x, y, w, h, r, border_col, 1.0);
+    }
+
+    pub(crate) unsafe fn fill_linear_gradient_rounded(
+        &self,
+        dc: &ID2D1DeviceContext,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        start: (f32, f32),
+        end: (f32, f32),
+        stops: &[(f32, D2D1_COLOR_F)],
+    ) {
+        if let Some(gbrush) = self.cached_linear_gradient_brush(dc, start, end, stops) {
+            dc.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h },
+                    radiusX: r,
+                    radiusY: r,
+                },
+                &gbrush,
+            );
+        } else if let Some((_, col)) = stops.first() {
+            if let Ok(fb) = dc.CreateSolidColorBrush(col, None) {
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h },
+                        radiusX: r,
+                        radiusY: r,
+                    },
+                    &fb,
+                );
+            }
+        }
+    }
+
+    pub(crate) unsafe fn fill_linear_gradient_rect(
+        &self,
+        dc: &ID2D1DeviceContext,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        start: (f32, f32),
+        end: (f32, f32),
+        stops: &[(f32, D2D1_COLOR_F)],
+    ) {
+        if let Some(gbrush) = self.cached_linear_gradient_brush(dc, start, end, stops) {
+            dc.FillRectangle(
+                &D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h },
+                &gbrush,
+            );
+        } else if let Some((_, col)) = stops.first() {
+            if let Ok(fb) = dc.CreateSolidColorBrush(col, None) {
+                dc.FillRectangle(
+                    &D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h },
+                    &fb,
+                );
+            }
+        }
+    }
+
+    unsafe fn cached_linear_gradient_brush(
+        &self,
+        dc: &ID2D1DeviceContext,
+        start: (f32, f32),
+        end: (f32, f32),
+        stops: &[(f32, D2D1_COLOR_F)],
+    ) -> Option<ID2D1LinearGradientBrush> {
+        let mut h = DefaultHasher::new();
+        stops.len().hash(&mut h);
+        for &(pos, c) in stops {
+            pos.to_bits().hash(&mut h);
+            c.r.to_bits().hash(&mut h);
+            c.g.to_bits().hash(&mut h);
+            c.b.to_bits().hash(&mut h);
+            c.a.to_bits().hash(&mut h);
+        }
+        let key = h.finish();
+        if let Some(b) = self.linear_grad_cache.borrow().get(&key).cloned() {
+            b.SetStartPoint(pt(start.0, start.1));
+            b.SetEndPoint(pt(end.0, end.1));
+            return Some(b);
+        }
+        let d2d_stops: Vec<D2D1_GRADIENT_STOP> = stops
+            .iter()
+            .map(|&(pos, color)| D2D1_GRADIENT_STOP { position: pos, color })
+            .collect();
+        let rt: &ID2D1RenderTarget = dc;
+        let stop_coll = rt
+            .CreateGradientStopCollection(&d2d_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            .ok()?;
+        let gprops = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: pt(start.0, start.1),
+            endPoint: pt(end.0, end.1),
+        };
+        let b = dc
+            .CreateLinearGradientBrush(&gprops, None, &stop_coll)
+            .ok()?;
+        let mut cache = self.linear_grad_cache.borrow_mut();
+        if cache.len() > 96 {
+            cache.clear();
+        }
+        cache.insert(key, b.clone());
+        Some(b)
+    }
+
+    pub(crate) unsafe fn draw_spectrum_bitmap(
+        &self,
+        dc: &ID2D1DeviceContext,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    ) {
+        if self.spectrum_bmp.borrow().is_none() {
+            let bw = 192u32;
+            let bh = 16u32;
+            let mut px = vec![0u8; (bw * bh * 4) as usize];
+            for r in 0..bh {
+                let fy = (r as f32 + 0.5) / bh as f32;
+                for c in 0..bw {
+                    let fx = (c as f32 + 0.5) / bw as f32;
+                    let rgb = slate_core::spectrum_bar_pick(fx, fy);
+                    let idx = ((r * bw + c) * 4) as usize;
+                    px[idx] = (rgb & 0xFF) as u8;
+                    px[idx + 1] = ((rgb >> 8) & 0xFF) as u8;
+                    px[idx + 2] = ((rgb >> 16) & 0xFF) as u8;
+                    px[idx + 3] = 255;
+                }
+            }
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS(0),
+                ..Default::default()
+            };
+            if let Ok(bmp) = dc.CreateBitmap(D2D_SIZE_U { width: bw, height: bh }, Some(px.as_ptr() as *const _), bw * 4, &props) {
+                *self.spectrum_bmp.borrow_mut() = Some(bmp);
+            }
+        }
+        if let Some(ref bmp) = *self.spectrum_bmp.borrow() {
+            dc.DrawBitmap(
+                bmp,
+                Some(&D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }),
+                1.0,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                None,
+                None,
+            );
+        }
+    }
+
+    pub(crate) unsafe fn draw_hue_bitmap(
+        &self,
+        dc: &ID2D1DeviceContext,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    ) {
+        if self.hue_bmp.borrow().is_none() {
+            let bw = 2u32;
+            let bh = 180u32;
+            let mut px = vec![0u8; (bw * bh * 4) as usize];
+            for r in 0..bh {
+                let hue = ((r as f32 + 0.5) / bh as f32) * 360.0;
+                let rgb = slate_core::hsv_to_rgb(hue, 1.0, 1.0);
+                for c in 0..bw {
+                    let idx = ((r * bw + c) * 4) as usize;
+                    px[idx] = (rgb & 0xFF) as u8;
+                    px[idx + 1] = ((rgb >> 8) & 0xFF) as u8;
+                    px[idx + 2] = ((rgb >> 16) & 0xFF) as u8;
+                    px[idx + 3] = 255;
+                }
+            }
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS(0),
+                ..Default::default()
+            };
+            if let Ok(bmp) = dc.CreateBitmap(D2D_SIZE_U { width: bw, height: bh }, Some(px.as_ptr() as *const _), bw * 4, &props) {
+                *self.hue_bmp.borrow_mut() = Some(bmp);
+            }
+        }
+        if let Some(ref bmp) = *self.hue_bmp.borrow() {
+            dc.DrawBitmap(
+                bmp,
+                Some(&D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }),
+                1.0,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                None,
+                None,
+            );
+        }
+    }
+
+    pub(crate) unsafe fn fill_checkerboard_rect(
+        &self,
+        dc: &ID2D1DeviceContext,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    ) {
+        if self.checker_bmp.borrow().is_none() {
+            let cell = 4u32;
+            let sz = cell * 2;
+            let mut px = vec![0u8; (sz * sz * 4) as usize];
+            for r in 0..sz {
+                for c in 0..sz {
+                    let light = ((r / cell) + (c / cell)) % 2 == 0;
+                    let rgb = if light { 0xE2E8F0u32 } else { 0x94A3B8u32 };
+                    let idx = ((r * sz + c) * 4) as usize;
+                    px[idx] = (rgb & 0xFF) as u8;
+                    px[idx + 1] = ((rgb >> 8) & 0xFF) as u8;
+                    px[idx + 2] = ((rgb >> 16) & 0xFF) as u8;
+                    px[idx + 3] = 255;
+                }
+            }
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: windows::Win32::Graphics::Direct2D::D2D1_BITMAP_OPTIONS(0),
+                ..Default::default()
+            };
+            if let Ok(bmp) = dc.CreateBitmap(D2D_SIZE_U { width: sz, height: sz }, Some(px.as_ptr() as *const _), sz * 4, &props) {
+                let bprops = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                    extendModeX: D2D1_EXTEND_MODE_WRAP,
+                    extendModeY: D2D1_EXTEND_MODE_WRAP,
+                    interpolationMode: D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                };
+                let base_bmp: &ID2D1Bitmap = &bmp;
+                if let Ok(cb) = dc.CreateBitmapBrush(base_bmp, Some(&bprops), None) {
+                    *self.checker_bmp.borrow_mut() = Some((bmp, cb));
+                }
+            }
+        }
+        if let Some((_, ref cb)) = *self.checker_bmp.borrow() {
+            dc.FillRectangle(&D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }, cb);
+        }
+    }
+
+    pub(crate) unsafe fn cached_pdf_text_fmt(&self, font_px: f32) -> Option<IDWriteTextFormat> {
+        let key = (font_px.clamp(8.5, 56.0) * 2.0).round() as u32;
+        if let Some(fmt) = self.pdf_text_fmts.borrow().get(&key).cloned() {
+            return Some(fmt);
+        }
+        let fsize = key as f32 * 0.5;
+        let fmt = unsafe {
+            self.dwrite.CreateTextFormat(
+                w!("Segoe UI"),
+                None,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                fsize,
+                w!(""),
+            )
+            .ok()?
+        };
+        let _ = unsafe { fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP) };
+        let _ = unsafe { fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING) };
+        let _ = unsafe { fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR) };
+        let mut cache = self.pdf_text_fmts.borrow_mut();
+        if cache.len() > 64 {
+            cache.clear();
+        }
+        cache.insert(key, fmt.clone());
+        Some(fmt)
+    }
+
+    pub(crate) unsafe fn measure_text_width(&self, fmt: &IDWriteTextFormat, text: &str) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let w = to_wide_str(text);
+        let len = w.len().saturating_sub(1);
+        if let Ok(layout) = self.dwrite.CreateTextLayout(&w[..len], fmt, 2000.0, 48.0) {
+            let mut tm = DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut tm).is_ok() {
+                return tm.widthIncludingTrailingWhitespace;
+            }
+        }
+        text.chars().count() as f32 * 6.5
     }
 
     pub(crate) unsafe fn stroke_rounded(&self, dc: &ID2D1DeviceContext, brush: &ID2D1SolidColorBrush, x: f32, y: f32, w: f32, h: f32, r: f32, color: D2D1_COLOR_F, stroke: f32) {
@@ -5214,79 +5928,113 @@ impl ScreenPainter {
         sy: f32,
         sw: f32,
         sh: f32,
+        scroll_px: f32,
     ) {
         let theme = self.theme;
+        dc.PushAxisAlignedClip(
+            &D2D_RECT_F { left: sx + 2.0, top: sy + 4.0, right: sx + sw - 2.0, bottom: sy + sh - 4.0 },
+            D2D1_ANTIALIAS_MODE_ALIASED,
+        );
         match style {
             "ruled" => {
-                let mut ry = sy + 40.0;
+                let step = 28.0f32;
+                let off = scroll_px.rem_euclid(step);
+                let mut ry = sy + 40.0 - off;
                 while ry < sy + sh - 12.0 {
-                    self.fill_rect(dc, brush, sx + 22.0, ry, sw - 44.0, 1.0, theme.dot_grid);
-                    ry += 28.0;
+                    if ry >= sy + 14.0 {
+                        self.fill_rect(dc, brush, sx + 22.0, ry, sw - 44.0, 1.0, theme.dot_grid);
+                    }
+                    ry += step;
                 }
             }
             "wide" => {
                 self.fill_rect(dc, brush, sx + 56.0, sy + 14.0, 1.2, (sh - 28.0).max(0.0), hex(0xEF4444, 0.25));
-                let mut ry = sy + 44.0;
+                let step = 36.0f32;
+                let off = scroll_px.rem_euclid(step);
+                let mut ry = sy + 44.0 - off;
                 while ry < sy + sh - 12.0 {
-                    self.fill_rect(dc, brush, sx + 22.0, ry, sw - 44.0, 1.0, theme.dot_grid);
-                    ry += 36.0;
+                    if ry >= sy + 14.0 {
+                        self.fill_rect(dc, brush, sx + 22.0, ry, sw - 44.0, 1.0, theme.dot_grid);
+                    }
+                    ry += step;
                 }
             }
             "grid" => {
-                let mut ry = sy + 20.0;
+                let step = 24.0f32;
+                let off = scroll_px.rem_euclid(step);
+                let mut ry = sy + 20.0 - off;
                 while ry < sy + sh - 8.0 {
-                    self.fill_rect(dc, brush, sx + 12.0, ry, sw - 24.0, 1.0, theme.dot_grid);
-                    ry += 24.0;
+                    if ry >= sy + 8.0 {
+                        self.fill_rect(dc, brush, sx + 12.0, ry, sw - 24.0, 1.0, theme.dot_grid);
+                    }
+                    ry += step;
                 }
                 let mut rx = sx + 24.0;
                 while rx < sx + sw - 12.0 {
                     self.fill_rect(dc, brush, rx, sy + 12.0, 1.0, sh - 24.0, theme.dot_grid);
-                    rx += 24.0;
+                    rx += step;
                 }
             }
             "dots" => {
                 brush.SetColor(&theme.dot_grid);
-                let mut ry = sy + 24.0;
+                let step = 24.0f32;
+                let off = scroll_px.rem_euclid(step);
+                let mut ry = sy + 24.0 - off;
                 while ry < sy + sh - 10.0 {
-                    let mut rx = sx + 24.0;
-                    while rx < sx + sw - 12.0 {
-                        dc.FillRectangle(&D2D_RECT_F { left: rx, top: ry, right: rx + 1.8, bottom: ry + 1.8 }, brush);
-                        rx += 24.0;
+                    if ry >= sy + 10.0 {
+                        let mut rx = sx + 24.0;
+                        while rx < sx + sw - 12.0 {
+                            dc.FillRectangle(&D2D_RECT_F { left: rx, top: ry, right: rx + 1.8, bottom: ry + 1.8 }, brush);
+                            rx += step;
+                        }
                     }
-                    ry += 24.0;
+                    ry += step;
                 }
             }
             "cornell" => {
                 self.fill_rect(dc, brush, sx + 20.0, sy + 72.0, sw - 40.0, 1.5, theme.border);
                 self.fill_rect(dc, brush, sx + 132.0, sy + 72.0, 1.5, (sh - 160.0).max(20.0), theme.border);
-                let mut ry = sy + 100.0;
+                let step = 28.0f32;
+                let off = scroll_px.rem_euclid(step);
+                let mut ry = sy + 100.0 - off;
                 while ry < sy + sh - 92.0 {
-                    self.fill_rect(dc, brush, sx + 22.0, ry, sw - 44.0, 1.0, theme.dot_grid);
-                    ry += 28.0;
+                    if ry >= sy + 76.0 {
+                        self.fill_rect(dc, brush, sx + 22.0, ry, sw - 44.0, 1.0, theme.dot_grid);
+                    }
+                    ry += step;
                 }
                 if sh > 140.0 {
                     self.fill_rect(dc, brush, sx + 20.0, sy + sh - 84.0, sw - 40.0, 1.5, theme.border);
                 }
             }
             "todo" => {
-                let mut ry = sy + 42.0;
+                let step = 30.0f32;
+                let off = scroll_px.rem_euclid(step);
+                let mut ry = sy + 42.0 - off;
                 while ry < sy + sh - 12.0 {
-                    self.stroke_rounded(dc, brush, sx + 24.0, ry - 15.0, 11.0, 11.0, 2.5, theme.dot_grid, 1.0);
-                    self.fill_rect(dc, brush, sx + 42.0, ry, sw - 64.0, 1.0, theme.dot_grid);
-                    ry += 30.0;
+                    if ry >= sy + 20.0 {
+                        self.stroke_rounded(dc, brush, sx + 24.0, ry - 15.0, 11.0, 11.0, 2.5, theme.dot_grid, 1.0);
+                        self.fill_rect(dc, brush, sx + 42.0, ry, sw - 64.0, 1.0, theme.dot_grid);
+                    }
+                    ry += step;
                 }
             }
             "music" => {
-                let mut staff_y = sy + 38.0;
+                let step = 42.0f32;
+                let off = scroll_px.rem_euclid(step);
+                let mut staff_y = sy + 38.0 - off;
                 while staff_y + 24.0 < sy + sh - 14.0 {
-                    for line in 0..5 {
-                        self.fill_rect(dc, brush, sx + 22.0, staff_y + line as f32 * 5.0, sw - 44.0, 1.0, theme.dot_grid);
+                    if staff_y >= sy + 12.0 {
+                        for line in 0..5 {
+                            self.fill_rect(dc, brush, sx + 22.0, staff_y + line as f32 * 5.0, sw - 44.0, 1.0, theme.dot_grid);
+                        }
                     }
-                    staff_y += 42.0;
+                    staff_y += step;
                 }
             }
             _ => {}
         }
+        dc.PopAxisAlignedClip();
     }
 }
 
@@ -5473,6 +6221,10 @@ mod tests {
             popup: Default::default(),
             selected_media_line: None,
             image_resize: None,
+            lightbox_line: None,
+            lightbox_crop_mode: false,
+            lightbox_crop: [0.08, 0.08, 0.92, 0.92],
+            move_folder_scroll: 0,
             context_menu: Default::default(),
             pending_bold: false,
             pending_italic: false,

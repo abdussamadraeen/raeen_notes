@@ -822,3 +822,75 @@ fn security_and_robustness_regressions() {
     assert!(unclosed.contains("hello"));
 }
 
+#[test]
+fn bug_fix_regressions_phase1_to_3() {
+    // 1. Encrypted note metadata preserves redacted safe excerpt
+    let enc_meta = slate_core::parse_note_metadata(
+        "---\nencrypted: true\ntitle: Secret\n---\n\nTopSecretBody123\n",
+        "Fallback",
+    );
+    assert!(enc_meta.encrypted);
+    assert_eq!(enc_meta.title, "Secret");
+    assert_eq!(enc_meta.excerpt, "Encrypted note — unlock with passphrase");
+
+    // 2. Single pipe line in prose does not falsely turn into a TableRow without a neighbor table line
+    let single_pipe = slate_core::parse_rich_doc("| a single pipe line\n");
+    assert!(matches!(single_pipe.blocks[0].kind, slate_core::RichBlockKind::Prose));
+
+    let tbl = slate_core::parse_rich_doc("| A | B |\n| --- | --- |\n| 1 | 2 |\n");
+    assert!(matches!(tbl.blocks[0].kind, slate_core::RichBlockKind::TableRow { is_header: true, .. }));
+    assert!(matches!(tbl.blocks[1].kind, slate_core::RichBlockKind::TableSep));
+    assert!(matches!(tbl.blocks[2].kind, slate_core::RichBlockKind::TableRow { is_header: false, .. }));
+
+    // 3. UTF-8 byte cell boundaries in split_table_cell_ranges
+    let utf_row = "| 😀 | β |";
+    let ranges = slate_core::split_table_cell_ranges(utf_row);
+    assert_eq!(ranges.len(), 2);
+    assert_eq!(utf_row[ranges[0].0..ranges[0].1].trim(), "😀");
+    assert_eq!(utf_row[ranges[1].0..ranges[1].1].trim(), "β");
+
+    // 4. Desktop sticky callout marker (> [!STICKY]) maps to callout == 3
+    let sticky_doc = slate_core::parse_rich_doc("> [!STICKY] Remember milk\n");
+    assert!(matches!(sticky_doc.blocks[0].kind, slate_core::RichBlockKind::Quote { callout: 3 }));
+    assert_eq!(sticky_doc.blocks[0].text.display, "Remember milk");
+
+    // 5. Combined ***bold italic*** inline spans emit both Bold and Italic
+    let bi_doc = slate_core::parse_rich_doc("***both***\n");
+    let styles: Vec<_> = bi_doc.blocks[0].text.spans.iter().map(|s| s.style).collect();
+    assert_eq!(bi_doc.blocks[0].text.display, "both");
+    assert!(styles.contains(&slate_core::RichSpanStyle::Bold));
+    assert!(styles.contains(&slate_core::RichSpanStyle::Italic));
+
+    // 6. Smart Enter task continuation for `* [ ]` and `* [X]`
+    assert_eq!(slate_core::smart_enter_continuation("* [ ] todo"), Some("* [ ] ".to_owned()));
+    assert_eq!(slate_core::smart_enter_continuation("* [X] done"), Some("* [ ] ".to_owned()));
+    assert_eq!(slate_core::smart_enter_continuation("* [ ] "), None);
+
+    // 7. Inline close advance & enclosing span detection
+    assert_eq!(slate_core::enclosing_inline_span("**bold**", 4, "**"), Some((0, 8)));
+    assert_eq!(slate_core::inline_close_advance("**bold**", 6), 2);
+
+    // 8. Table row/col header & separator protection
+    let table_lines = vec![
+        "| H1 | H2 |".to_owned(),
+        "| --- | --- |".to_owned(),
+        "| r1c1 | r1c2 |".to_owned(),
+        "| r2c1 | r2c2 |".to_owned(),
+    ];
+    assert!(slate_core::table_modify_row_col(&table_lines, 0, 0, "del_row").is_none());
+    assert!(slate_core::table_modify_row_col(&table_lines, 1, 0, "del_row").is_none());
+    let (s, e, after_add) = slate_core::table_modify_row_col(&table_lines, 0, 0, "add_row").unwrap();
+    assert_eq!((s, e), (0, 4));
+    assert_eq!(after_add.len(), 5);
+    assert!(after_add[2].trim().starts_with('|'));
+    assert!(slate_core::table_modify_row_col(&table_lines, 2, 0, "del_row").is_some());
+
+    // 9. Theme tokens contrast sanity on Paper & Oled
+    let paper = slate_core::theme_tokens(slate_core::ThemeId::Paper);
+    let oled = slate_core::theme_tokens(slate_core::ThemeId::Oled);
+    assert!(!slate_core::ThemeId::Paper.is_dark());
+    assert!(slate_core::ThemeId::Oled.is_dark());
+    assert_ne!(paper.text.to_argb_u32(), paper.canvas_bg.to_argb_u32());
+    assert_ne!(oled.text.to_argb_u32(), oled.canvas_bg.to_argb_u32());
+}
+
