@@ -76,11 +76,111 @@ pub enum RichBlockKind {
     Audio { target: String, label: String },
 }
 
+/// Paragraph / block alignment persisted losslessly as a Clean Markdown trailing comment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+    Justify,
+}
+
+impl TextAlign {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Center => "center",
+            Self::Right => "right",
+            Self::Justify => "justify",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "left" => Some(Self::Left),
+            "center" | "centre" => Some(Self::Center),
+            "right" => Some(Self::Right),
+            "justify" | "justified" => Some(Self::Justify),
+            _ => None,
+        }
+    }
+}
+
+/// Splits an optional trailing `<!-- align:... -->` marker from a Markdown line.
+/// Returns `(visible_line_prefix, alignment)`. Preserves user-typed trailing spaces.
+pub fn split_align_comment(raw: &str) -> (&str, TextAlign) {
+    let trimmed_end = raw.trim_end_matches(|c: char| c == ' ' || c == '\t');
+    if let Some(body_no_close) = trimmed_end.strip_suffix("-->") {
+        if let Some(open_idx) = body_no_close.rfind("<!--") {
+            let inside = body_no_close[open_idx + 4..].trim();
+            if let Some(rest) = inside
+                .strip_prefix("align:")
+                .or_else(|| inside.strip_prefix("ALIGN:"))
+            {
+                if let Some(align) = TextAlign::from_str(rest) {
+                    let prefix = &trimmed_end[..open_idx];
+                    let clean_prefix = prefix.strip_suffix(' ').unwrap_or(prefix);
+                    return (clean_prefix, align);
+                }
+            }
+        }
+    }
+    (raw, TextAlign::Left)
+}
+
+/// Applies or updates a line's trailing alignment directive without disturbing its text.
+pub fn set_line_alignment(raw: &str, align: TextAlign) -> String {
+    let (vis, _) = split_align_comment(raw);
+    match align {
+        TextAlign::Left => vis.to_owned(),
+        _ => {
+            if vis.is_empty() {
+                format!("<!-- align:{} -->", align.as_str())
+            } else {
+                format!("{vis} <!-- align:{} -->", align.as_str())
+            }
+        }
+    }
+}
+
+/// Parses GFM column alignments (`:---`, `:---:`, `---:`) from a Markdown table separator row.
+pub fn table_col_alignments(sep_line: &str) -> Vec<TextAlign> {
+    parse_table_cells(sep_line)
+        .into_iter()
+        .map(|cell| {
+            let c = cell.trim();
+            let left = c.starts_with(':');
+            let right = c.ends_with(':');
+            match (left, right) {
+                (true, true) => TextAlign::Center,
+                (false, true) => TextAlign::Right,
+                _ => TextAlign::Left,
+            }
+        })
+        .collect()
+}
+
+/// Updates one column's alignment token inside a Markdown pipe table separator row.
+pub fn set_table_col_alignment(sep_line: &str, col_idx: usize, align: TextAlign) -> String {
+    let mut cells = parse_table_cells(sep_line);
+    if col_idx >= cells.len() {
+        return sep_line.to_owned();
+    }
+    cells[col_idx] = match align {
+        TextAlign::Center => ":---:".to_owned(),
+        TextAlign::Right => "---:".to_owned(),
+        TextAlign::Left | TextAlign::Justify => "---".to_owned(),
+    };
+    format_table_row(&cells)
+}
+
 #[derive(Clone, Debug)]
 pub struct RichBlock {
     pub line_idx: usize,
     pub raw: String,
     pub trim_prefix_bytes: usize,
+    pub align: TextAlign,
     pub kind: RichBlockKind,
     pub text: StrippedRichText,
 }
@@ -210,19 +310,21 @@ pub fn rich_link_at_line_byte(raw: &str, byte_in_line: usize) -> Option<String> 
 /// Strips inline Markdown (`**bold**`, `*italic*`, `~~strike~~`, `==highlight==`, `` `code` ``,
 /// `[[wiki]]`, `[label](url)`) while keeping exact bidirectional UTF-16 index maps.
 pub fn strip_inline_rich(raw: &str, trim_prefix_bytes: usize) -> StrippedRichText {
-    let raw_bytes = raw.as_bytes();
+    let (vis_raw, _) = split_align_comment(raw);
+    let raw_bytes = vis_raw.as_bytes();
     let total_raw_u16: usize = raw.encode_utf16().count();
+    let vis_raw_u16: usize = vis_raw.encode_utf16().count();
     let mut raw_to_disp_u16 = vec![0u16; total_raw_u16 + 1];
-    let mut disp_to_raw_u16 = Vec::with_capacity(total_raw_u16 + 1);
-    let mut display = String::with_capacity(raw.len());
+    let mut disp_to_raw_u16 = Vec::with_capacity(vis_raw_u16 + 1);
+    let mut display = String::with_capacity(vis_raw.len());
     let mut spans = Vec::new();
     let mut highlight_ranges = Vec::new();
 
     let mut i = trim_prefix_bytes.min(raw_bytes.len());
-    while i > 0 && !raw.is_char_boundary(i) {
+    while i > 0 && !vis_raw.is_char_boundary(i) {
         i -= 1;
     }
-    let mut raw_u16_idx = raw[..i].encode_utf16().count();
+    let mut raw_u16_idx = vis_raw[..i].encode_utf16().count();
     let mut disp_u16_idx = 0usize;
 
     let push_char = |ch: char,
@@ -264,11 +366,11 @@ pub fn strip_inline_rich(raw: &str, trim_prefix_bytes: usize) -> StrippedRichTex
     while i < raw_bytes.len() {
         // ***bold italic***
         if raw_bytes[i..].starts_with(b"***") {
-            if let Some(rel_end) = raw[i + 3..].find("***") {
+            if let Some(rel_end) = vis_raw[i + 3..].find("***") {
                 if rel_end > 0 {
                     skip_u16(3, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
                     let start_d = disp_u16_idx as u32;
-                    for ch in raw[i + 3..i + 3 + rel_end].chars() {
+                    for ch in vis_raw[i + 3..i + 3 + rel_end].chars() {
                         push_char(ch, &mut raw_u16_idx, &mut disp_u16_idx, &mut display, &mut raw_to_disp_u16, &mut disp_to_raw_u16);
                     }
                     let len_d = (disp_u16_idx as u32).saturating_sub(start_d);
@@ -292,7 +394,7 @@ pub fn strip_inline_rich(raw: &str, trim_prefix_bytes: usize) -> StrippedRichTex
         }
         // **bold**
         if raw_bytes[i..].starts_with(b"**") {
-            if let Some(rel_end) = raw[i + 2..].find("**") {
+            if let Some(rel_end) = vis_raw[i + 2..].find("**") {
                 if rel_end == 0 {
                     skip_u16(4, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
                     i += 4;
@@ -301,7 +403,7 @@ pub fn strip_inline_rich(raw: &str, trim_prefix_bytes: usize) -> StrippedRichTex
                 if rel_end > 0 {
                     skip_u16(2, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
                     let start_d = disp_u16_idx as u32;
-                    for ch in raw[i + 2..i + 2 + rel_end].chars() {
+                    for ch in vis_raw[i + 2..i + 2 + rel_end].chars() {
                         push_char(ch, &mut raw_u16_idx, &mut disp_u16_idx, &mut display, &mut raw_to_disp_u16, &mut disp_to_raw_u16);
                     }
                     spans.push(RichSpan {
@@ -318,7 +420,7 @@ pub fn strip_inline_rich(raw: &str, trim_prefix_bytes: usize) -> StrippedRichTex
         }
         // ~~strikethrough~~
         if raw_bytes[i..].starts_with(b"~~") {
-            if let Some(rel_end) = raw[i + 2..].find("~~") {
+            if let Some(rel_end) = vis_raw[i + 2..].find("~~") {
                 if rel_end == 0 {
                     skip_u16(4, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
                     i += 4;
@@ -327,7 +429,7 @@ pub fn strip_inline_rich(raw: &str, trim_prefix_bytes: usize) -> StrippedRichTex
                 if rel_end > 0 {
                     skip_u16(2, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
                     let start_d = disp_u16_idx as u32;
-                    for ch in raw[i + 2..i + 2 + rel_end].chars() {
+                    for ch in vis_raw[i + 2..i + 2 + rel_end].chars() {
                         push_char(ch, &mut raw_u16_idx, &mut disp_u16_idx, &mut display, &mut raw_to_disp_u16, &mut disp_to_raw_u16);
                     }
                     spans.push(RichSpan {
@@ -344,7 +446,7 @@ pub fn strip_inline_rich(raw: &str, trim_prefix_bytes: usize) -> StrippedRichTex
         }
         // ==highlight==
         if raw_bytes[i..].starts_with(b"==") {
-            if let Some(rel_end) = raw[i + 2..].find("==") {
+            if let Some(rel_end) = vis_raw[i + 2..].find("==") {
                 if rel_end == 0 {
                     skip_u16(4, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
                     i += 4;
@@ -353,7 +455,7 @@ pub fn strip_inline_rich(raw: &str, trim_prefix_bytes: usize) -> StrippedRichTex
                 if rel_end > 0 {
                     skip_u16(2, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
                     let start_d = disp_u16_idx as u32;
-                    for ch in raw[i + 2..i + 2 + rel_end].chars() {
+                    for ch in vis_raw[i + 2..i + 2 + rel_end].chars() {
                         push_char(ch, &mut raw_u16_idx, &mut disp_u16_idx, &mut display, &mut raw_to_disp_u16, &mut disp_to_raw_u16);
                     }
                     let len_d = (disp_u16_idx as u32).saturating_sub(start_d);
@@ -374,11 +476,11 @@ pub fn strip_inline_rich(raw: &str, trim_prefix_bytes: usize) -> StrippedRichTex
         if raw_bytes[i] == b'*'
             && raw_bytes.get(i + 1).copied().map(|b| b != b' ' && b != b'*').unwrap_or(false)
         {
-            if let Some(rel_end) = raw[i + 1..].find('*') {
-                if rel_end > 0 && !raw[i + 1..i + 1 + rel_end].ends_with(' ') {
+            if let Some(rel_end) = vis_raw[i + 1..].find('*') {
+                if rel_end > 0 && !vis_raw[i + 1..i + 1 + rel_end].ends_with(' ') {
                     skip_u16(1, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
                     let start_d = disp_u16_idx as u32;
-                    for ch in raw[i + 1..i + 1 + rel_end].chars() {
+                    for ch in vis_raw[i + 1..i + 1 + rel_end].chars() {
                         push_char(ch, &mut raw_u16_idx, &mut disp_u16_idx, &mut display, &mut raw_to_disp_u16, &mut disp_to_raw_u16);
                     }
                     spans.push(RichSpan {
@@ -395,11 +497,11 @@ pub fn strip_inline_rich(raw: &str, trim_prefix_bytes: usize) -> StrippedRichTex
         }
         // `inline code`
         if raw_bytes[i] == b'`' {
-            if let Some(rel_end) = raw[i + 1..].find('`') {
+            if let Some(rel_end) = vis_raw[i + 1..].find('`') {
                 if rel_end > 0 {
                     skip_u16(1, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
                     let start_d = disp_u16_idx as u32;
-                    for ch in raw[i + 1..i + 1 + rel_end].chars() {
+                    for ch in vis_raw[i + 1..i + 1 + rel_end].chars() {
                         push_char(ch, &mut raw_u16_idx, &mut disp_u16_idx, &mut display, &mut raw_to_disp_u16, &mut disp_to_raw_u16);
                     }
                     spans.push(RichSpan {
@@ -416,9 +518,9 @@ pub fn strip_inline_rich(raw: &str, trim_prefix_bytes: usize) -> StrippedRichTex
         }
         // [[WikiLink]]
         if raw_bytes[i..].starts_with(b"[[") {
-            if let Some(rel_end) = raw[i + 2..].find("]]") {
+            if let Some(rel_end) = vis_raw[i + 2..].find("]]") {
                 if rel_end > 0 {
-                    let inner = &raw[i + 2..i + 2 + rel_end];
+                    let inner = &vis_raw[i + 2..i + 2 + rel_end];
                     let link_target = inner
                         .split('|')
                         .next()
@@ -446,14 +548,14 @@ pub fn strip_inline_rich(raw: &str, trim_prefix_bytes: usize) -> StrippedRichTex
         }
         // [Label](url)
         if raw_bytes[i] == b'[' && !raw_bytes[i..].starts_with(b"![") {
-            if let Some(mid) = raw[i + 1..].find("](") {
+            if let Some(mid) = vis_raw[i + 1..].find("](") {
                 let url_start = i + 1 + mid + 2;
                 if mid > 0 {
-                    if let Some(url_rel_end) = raw[url_start..].find(')') {
-                        let url = raw[url_start..url_start + url_rel_end].trim();
+                    if let Some(url_rel_end) = vis_raw[url_start..].find(')') {
+                        let url = vis_raw[url_start..url_start + url_rel_end].trim();
                         skip_u16(1, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
                         let start_d = disp_u16_idx as u32;
-                        for ch in raw[i + 1..i + 1 + mid].chars() {
+                        for ch in vis_raw[i + 1..i + 1 + mid].chars() {
                             push_char(ch, &mut raw_u16_idx, &mut disp_u16_idx, &mut display, &mut raw_to_disp_u16, &mut disp_to_raw_u16);
                         }
                         spans.push(RichSpan {
@@ -462,7 +564,7 @@ pub fn strip_inline_rich(raw: &str, trim_prefix_bytes: usize) -> StrippedRichTex
                             style: RichSpanStyle::Link,
                             target: Some(url.to_owned()),
                         });
-                        let suffix_u16 = raw[i + 1 + mid..=url_start + url_rel_end]
+                        let suffix_u16 = vis_raw[i + 1 + mid..=url_start + url_rel_end]
                             .encode_utf16()
                             .count();
                         skip_u16(suffix_u16, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
@@ -473,7 +575,7 @@ pub fn strip_inline_rich(raw: &str, trim_prefix_bytes: usize) -> StrippedRichTex
             }
         }
 
-        if let Some(ch) = raw[i..].chars().next() {
+        if let Some(ch) = vis_raw[i..].chars().next() {
             push_char(ch, &mut raw_u16_idx, &mut disp_u16_idx, &mut display, &mut raw_to_disp_u16, &mut disp_to_raw_u16);
             i += ch.len_utf8();
         } else {
@@ -481,8 +583,10 @@ pub fn strip_inline_rich(raw: &str, trim_prefix_bytes: usize) -> StrippedRichTex
         }
     }
 
-    raw_to_disp_u16[total_raw_u16] = disp_u16_idx as u16;
-    disp_to_raw_u16.push(total_raw_u16 as u16);
+    for slot in raw_to_disp_u16.iter_mut().skip(vis_raw_u16) {
+        *slot = disp_u16_idx.min(u16::MAX as usize) as u16;
+    }
+    disp_to_raw_u16.push(vis_raw_u16.min(u16::MAX as usize) as u16);
 
     StrippedRichText {
         display,
@@ -495,7 +599,7 @@ pub fn strip_inline_rich(raw: &str, trim_prefix_bytes: usize) -> StrippedRichTex
 
 /// Strips Markdown formatting into clean plain text for previews, excerpts, and sharing.
 pub fn clean_markdown_text(raw: &str, strip_leading_markers: bool) -> String {
-    let mut s = raw.trim().to_owned();
+    let mut s = split_align_comment(raw).0.trim().to_owned();
     if strip_leading_markers {
         loop {
             let trimmed = s.trim_start();
@@ -629,6 +733,7 @@ pub fn parse_rich_doc(markdown: &str) -> RichDocument {
                     line_idx,
                     raw: raw.to_owned(),
                     trim_prefix_bytes: raw.len(),
+                    align: TextAlign::Left,
                     kind: RichBlockKind::CodeFenceOpen { lang },
                     text: empty_text(raw_u16_len),
                 });
@@ -638,6 +743,7 @@ pub fn parse_rich_doc(markdown: &str) -> RichDocument {
                     line_idx,
                     raw: raw.to_owned(),
                     trim_prefix_bytes: raw.len(),
+                    align: TextAlign::Left,
                     kind: RichBlockKind::CodeFenceClose,
                     text: empty_text(raw_u16_len),
                 });
@@ -651,6 +757,7 @@ pub fn parse_rich_doc(markdown: &str) -> RichDocument {
                 line_idx,
                 raw: raw.to_owned(),
                 trim_prefix_bytes: 0,
+                align: TextAlign::Left,
                 kind: RichBlockKind::CodeLine,
                 text: StrippedRichText {
                     display: raw.to_owned(),
@@ -663,29 +770,34 @@ pub fn parse_rich_doc(markdown: &str) -> RichDocument {
             continue;
         }
 
-        if trimmed.is_empty() {
+        let (vis_raw, align) = split_align_comment(raw);
+        let vis_trimmed = vis_raw.trim();
+
+        if vis_trimmed.is_empty() && align == TextAlign::Left {
             blocks.push(RichBlock {
                 line_idx,
                 raw: String::new(),
                 trim_prefix_bytes: 0,
+                align: TextAlign::Left,
                 kind: RichBlockKind::Blank,
                 text: empty_text(0),
             });
             continue;
         }
 
-        if trimmed == "---" || trimmed == "***" {
+        if vis_trimmed == "---" || vis_trimmed == "***" {
             blocks.push(RichBlock {
                 line_idx,
                 raw: raw.to_owned(),
                 trim_prefix_bytes: raw.len(),
+                align: TextAlign::Left,
                 kind: RichBlockKind::Divider,
                 text: empty_text(raw_u16_len),
             });
             continue;
         }
 
-        if trimmed.starts_with('|') && trimmed.matches('|').count() >= 2 {
+        if vis_trimmed.starts_with('|') && vis_trimmed.matches('|').count() >= 2 {
             let neighbor_is_pipe = lines
                 .get(line_idx.saturating_sub(1))
                 .filter(|_| line_idx > 0)
@@ -695,11 +807,12 @@ pub fn parse_rich_doc(markdown: &str) -> RichDocument {
                     .get(line_idx + 1)
                     .map(|l| l.trim_start().starts_with('|') && l.matches('|').count() >= 2)
                     .unwrap_or(false);
-            if is_table_separator(trimmed) {
+            if is_table_separator(vis_trimmed) {
                 blocks.push(RichBlock {
                     line_idx,
                     raw: raw.to_owned(),
                     trim_prefix_bytes: raw.len(),
+                    align: TextAlign::Left,
                     kind: RichBlockKind::TableSep,
                     text: empty_text(raw_u16_len),
                 });
@@ -710,12 +823,12 @@ pub fn parse_rich_doc(markdown: &str) -> RichDocument {
                     .get(line_idx + 1)
                     .map(|l| is_table_separator(l))
                     .unwrap_or(false);
-                let ranges = split_table_cell_ranges(raw);
+                let ranges = split_table_cell_ranges(vis_raw);
                 if !ranges.is_empty() {
                     let cells = ranges
                         .into_iter()
                         .map(|(cs, ce)| {
-                            let stripped = strip_inline_rich(&raw[cs..ce], 0);
+                            let stripped = strip_inline_rich(&vis_raw[cs..ce], 0);
                             word_count += stripped.display.split_whitespace().count();
                             RichTableCell {
                                 raw_start_b: cs,
@@ -728,6 +841,7 @@ pub fn parse_rich_doc(markdown: &str) -> RichDocument {
                         line_idx,
                         raw: raw.to_owned(),
                         trim_prefix_bytes: 0,
+                        align: TextAlign::Left,
                         kind: RichBlockKind::TableRow {
                             is_header: next_is_sep,
                             cells,
@@ -739,7 +853,7 @@ pub fn parse_rich_doc(markdown: &str) -> RichDocument {
             }
         }
 
-        if let Some((alt_raw, target)) = parse_media_embed(trimmed) {
+        if let Some((alt_raw, target)) = parse_media_embed(vis_trimmed) {
             let attrs = parse_media_attrs(alt_raw);
             let low = target.to_ascii_lowercase();
             let kind = if low.ends_with(".wav") || low.ends_with(".mp3") || low.ends_with(".m4a") {
@@ -768,14 +882,15 @@ pub fn parse_rich_doc(markdown: &str) -> RichDocument {
                 line_idx,
                 raw: raw.to_owned(),
                 trim_prefix_bytes: raw.len(),
+                align: TextAlign::Left,
                 kind,
                 text: empty_text(raw_u16_len),
             });
             continue;
         }
 
-        let leading = raw.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
-        let after = &raw[leading..];
+        let leading = vis_raw.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+        let after = &vis_raw[leading..];
         let indent = (leading / 2).min(4);
 
         let (kind, trim_prefix_bytes) = if let Some(rest) = after.strip_prefix("# ") {
@@ -825,6 +940,7 @@ pub fn parse_rich_doc(markdown: &str) -> RichDocument {
             line_idx,
             raw: raw.to_owned(),
             trim_prefix_bytes,
+            align,
             kind,
             text,
         });
@@ -1202,6 +1318,9 @@ pub fn rich_doc_to_json(doc: &RichDocument) -> String {
             let mut o = Json::obj();
             o.insert("line".to_owned(), Json::Int(b.line_idx as i64));
             o.insert("display".to_owned(), Json::Str(b.text.display.clone()));
+            if b.align != TextAlign::Left {
+                o.insert("align".to_owned(), Json::Str(b.align.as_str().to_owned()));
+            }
             let spans: Vec<Json> = b
                 .text
                 .spans

@@ -152,7 +152,8 @@ pub fn parse_note_metadata(text: &str, fallback_title: &str) -> ParsedNote {
     let mut excerpt_buf = String::new();
 
     for (idx, &line) in lines.iter().enumerate().skip(body_start) {
-        let trimmed = line.trim();
+        let (vis_line, _) = crate::rich_doc::split_align_comment(line);
+        let trimmed = vis_line.trim();
         if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
             in_fence = !in_fence;
             continue;

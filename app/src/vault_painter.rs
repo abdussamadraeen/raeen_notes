@@ -1122,14 +1122,6 @@ impl ScreenPainter {
             {
                 return Some(HitRegion::TitleCommandPill);
             }
-            if m.sticky_btn[2] > 0.0
-                && x >= m.sticky_btn[0]
-                && x <= m.sticky_btn[0] + m.sticky_btn[2]
-                && y >= m.sticky_btn[1]
-                && y <= m.sticky_btn[1] + m.sticky_btn[3]
-            {
-                return Some(HitRegion::TitleStickyBtn);
-            }
             if m.split_btn[2] > 0.0
                 && x >= m.split_btn[0]
                 && x <= m.split_btn[0] + m.split_btn[2]

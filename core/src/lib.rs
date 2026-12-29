@@ -47,12 +47,13 @@ pub use rich_doc::{
     expand_selection_range, extract_outline_headings, find_matching_bracket,
     inline_close_advance, inline_styles_at_cursor, is_table_separator, join_lines_smart,
     parse_numbered_prefix, parse_rich_doc, renumber_numbered_list_lines, rich_doc_to_json,
-    rich_link_at_line_byte, should_delete_empty_pair, smart_code_newline_plan,
-    smart_enter_continuation, sort_lines_smart, split_table_cell_ranges, sticky_heading_trail,
-    strip_inline_rich, table_modify_row_col, toggle_comments_lines, toggle_inline_wrap_text,
+    rich_link_at_line_byte, set_line_alignment, set_table_col_alignment,
+    should_delete_empty_pair, smart_code_newline_plan, smart_enter_continuation, sort_lines_smart,
+    split_align_comment, split_table_cell_ranges, sticky_heading_trail, strip_inline_rich,
+    table_col_alignments, table_modify_row_col, toggle_comments_lines, toggle_inline_wrap_text,
     transform_text_case, trim_trailing_ws_lines, AutoPairOutcome, CaseTransform, OutlineHeading,
     RichBlock, RichBlockKind, RichDocument, RichSpan, RichSpanStyle, RichTableCell,
-    StrippedRichText,
+    StrippedRichText, TextAlign,
 };
 pub use safety_log::{crc32c, crc32c_update, path_hash_hex, LogOp, RecoveredDoc, SafetyLog};
 pub use syntax_hint::{highlight_markdown_line, SpanKind, StyleSpan};

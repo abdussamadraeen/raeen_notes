@@ -313,10 +313,14 @@ fn layout_action_buttons(
         dropped_any = true;
     }
 
-    let fmt_items: [(&str, Option<IconKind>, f32, HitRegion); 9] = [
+    let fmt_items: [(&str, Option<IconKind>, f32, HitRegion); 13] = [
         ("", Some(IconKind::Bold), 24.0, HitRegion::FmtBold),
         ("", Some(IconKind::Italic), 24.0, HitRegion::FmtItalic),
         ("", Some(IconKind::Highlighter), 25.0, HitRegion::FmtHighlight),
+        ("", Some(IconKind::AlignLeft), 22.0, HitRegion::FmtAlignLeft),
+        ("", Some(IconKind::AlignCenter), 22.0, HitRegion::FmtAlignCenter),
+        ("", Some(IconKind::AlignRight), 22.0, HitRegion::FmtAlignRight),
+        ("", Some(IconKind::AlignJustify), 22.0, HitRegion::FmtAlignJustify),
         ("", Some(IconKind::Bullet), 24.0, HitRegion::FmtBullet),
         ("", Some(IconKind::NumberedList), 24.0, HitRegion::FmtNumbered),
         ("", Some(IconKind::Tasks), 24.0, HitRegion::FmtChecklist),
@@ -343,7 +347,7 @@ fn layout_action_buttons(
             label: lbl,
             icon: ico,
         });
-        let extra_gap = if matches!(reg, HitRegion::FmtHighlight | HitRegion::FmtDivider) { 6.0 } else { 2.0 };
+        let extra_gap = if matches!(reg, HitRegion::FmtHighlight | HitRegion::FmtAlignJustify | HitRegion::FmtDivider) { 6.0 } else { 2.0 };
         lx += bw + extra_gap;
     }
 
@@ -415,6 +419,7 @@ pub(crate) fn layout_action_bar_anchors(
 #[derive(Default)]
 struct LineActiveFlags {
     style_idx: u8,
+    align: slate_core::TextAlign,
     bold: bool,
     italic: bool,
     highlight: bool,
@@ -432,7 +437,31 @@ fn current_line_active_flags(tab: &TabDoc) -> LineActiveFlags {
     }
     let (l, col_b) = tab.engine.byte_to_line_col(tab.cursor);
     let lt = tab.engine.line_text(l);
-    let tr = lt.trim_start();
+    let (vis_lt, align) = slate_core::split_align_comment(&lt);
+    f.align = align;
+    let tr = vis_lt.trim_start();
+    if let Some((alt_raw, _)) = slate_core::parse_media_embed(tr.trim()) {
+        f.align = match slate_core::parse_media_attrs(alt_raw).align {
+            slate_core::MediaAlign::Center => slate_core::TextAlign::Center,
+            slate_core::MediaAlign::Right => slate_core::TextAlign::Right,
+            slate_core::MediaAlign::Left => slate_core::TextAlign::Left,
+        };
+    } else if tr.starts_with('|') && tr.matches('|').count() >= 2 && !crate::media_store::is_table_separator(tr) {
+        let mut t0 = l;
+        while t0 > 0 && tab.engine.line_text(t0 - 1).trim_start().starts_with('|') {
+            t0 -= 1;
+        }
+        if t0 + 1 < tab.engine.line_count() {
+            let sep = tab.engine.line_text(t0 + 1);
+            if crate::media_store::is_table_separator(&sep) {
+                let pipes: Vec<usize> = lt.match_indices('|').map(|(i, _)| i).collect();
+                let ci = pipes.windows(2).position(|w| col_b <= w[1]).unwrap_or(0);
+                if let Some(&ca) = slate_core::table_col_alignments(&sep).get(ci) {
+                    f.align = ca;
+                }
+            }
+        }
+    }
     if tr.starts_with("# ") {
         f.style_idx = 0;
     } else if tr.starts_with("### ") {
@@ -472,11 +501,14 @@ pub(crate) fn chrome_tooltip(reg: HitRegion) -> Option<&'static str> {
         HitRegion::TabScrollLeft => "Previous Tabs",
         HitRegion::TabScrollRight => "Next Tabs",
         HitRegion::TitleSplitBtn => "Split View (Ctrl+Alt+S)",
-        HitRegion::TitleStickyBtn => "Pop Out Desktop Sticky Note (Ctrl+Alt+D)",
         HitRegion::FmtTextStyleBtn => "Text Style (Title / Heading / Body)",
         HitRegion::FmtBold => "Bold (Ctrl+B)",
         HitRegion::FmtItalic => "Italic (Ctrl+I)",
         HitRegion::FmtHighlight => "Highlight",
+        HitRegion::FmtAlignLeft => "Align Left (Ctrl+L)",
+        HitRegion::FmtAlignCenter => "Align Center (Ctrl+E)",
+        HitRegion::FmtAlignRight => "Align Right (Ctrl+R)",
+        HitRegion::FmtAlignJustify => "Justify Paragraph (Ctrl+Shift+J)",
         HitRegion::FmtBullet => "Bullet List",
         HitRegion::FmtNumbered => "Numbered List",
         HitRegion::FmtChecklist => "Checklist",
@@ -790,6 +822,10 @@ impl ScreenPainter {
                         HitRegion::FmtBold => active_flags.bold || ui.pending_bold,
                         HitRegion::FmtItalic => active_flags.italic || ui.pending_italic,
                         HitRegion::FmtHighlight => active_flags.highlight || ui.pending_highlight,
+                        HitRegion::FmtAlignLeft => active_flags.align == slate_core::TextAlign::Left,
+                        HitRegion::FmtAlignCenter => active_flags.align == slate_core::TextAlign::Center,
+                        HitRegion::FmtAlignRight => active_flags.align == slate_core::TextAlign::Right,
+                        HitRegion::FmtAlignJustify => active_flags.align == slate_core::TextAlign::Justify,
                         HitRegion::FmtBullet => active_flags.bullet,
                         HitRegion::FmtNumbered => active_flags.numbered,
                         HitRegion::FmtChecklist => active_flags.task,
@@ -816,7 +852,7 @@ impl ScreenPainter {
                     }
                 }
             }
-            if matches!(b.region, HitRegion::FmtHighlight | HitRegion::FmtDivider) {
+            if matches!(b.region, HitRegion::FmtHighlight | HitRegion::FmtAlignJustify | HitRegion::FmtDivider) {
                 self.fill_rect(dc, brush, bx + bw + 4.5, by + 6.0, 1.0, bh - 12.0, theme.border_subtle);
             }
         }
@@ -1346,14 +1382,18 @@ impl ScreenPainter {
             PopoverKind::ActionOverflow => {
                 let items = [
                     (0u8, IconKind::Bold, "Bold / Italic / Highlight"),
-                    (1, IconKind::Bullet, "Bullet / Checklist"),
-                    (2, IconKind::Table, "Insert Table…"),
-                    (3, IconKind::Plus, "Insert Photo / Sketch / PDF"),
-                    (4, IconKind::Palette, "Note Style & Paper"),
-                    (5, IconKind::Folder, "Move to Folder…"),
+                    (1, IconKind::AlignLeft, "Align Left (Ctrl+L)"),
+                    (2, IconKind::AlignCenter, "Align Center (Ctrl+E)"),
+                    (3, IconKind::AlignRight, "Align Right (Ctrl+R)"),
+                    (4, IconKind::AlignJustify, "Justify Paragraph"),
+                    (5, IconKind::Bullet, "Bullet / Checklist"),
+                    (6, IconKind::Table, "Insert Table…"),
+                    (7, IconKind::Plus, "Insert Photo / Sketch / PDF"),
+                    (8, IconKind::Palette, "Note Style & Paper"),
+                    (9, IconKind::Folder, "Move to Folder…"),
                 ];
                 let pw = 228.0;
-                let row_h = 31.0;
+                let row_h = 29.0;
                 let ph = items.len() as f32 * row_h + 12.0;
                 let anchor_x = if metrics.overflow_btn[2] > 0.0 { metrics.overflow_btn[0] } else { metrics.vault_w + 14.0 };
                 let px = anchor_x.clamp(12.0, (ui.width - pw - 12.0).max(12.0));
@@ -2376,15 +2416,15 @@ impl ScreenPainter {
             }
             PopoverKind::ActionOverflow => {
                 let pw = 228.0;
-                let row_h = 31.0;
-                let ph = 6.0 * row_h + 12.0;
+                let row_h = 29.0;
+                let ph = 10.0 * row_h + 12.0;
                 let anchor_x = if m.overflow_btn[2] > 0.0 { m.overflow_btn[0] } else { m.vault_w + 14.0 };
                 let px = anchor_x.clamp(12.0, (width - pw - 12.0).max(12.0));
                 let py = m.editor_top + m.action_bar_h + 4.0;
                 if x >= px && x <= px + pw && y >= py && y <= py + ph {
                     if y >= py + 6.0 {
                         let slot = ((y - (py + 6.0)) / row_h).floor() as usize;
-                        if slot < 6 {
+                        if slot < 10 {
                             return Some(HitRegion::ActionOverflowItem(slot as u8));
                         }
                     }

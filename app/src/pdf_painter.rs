@@ -11,8 +11,8 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_CLIP;
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_HIT_TEST_METRICS, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
@@ -497,18 +497,19 @@ impl ScreenPainter {
             dc.DrawTextLayout(pt(tx, ty), &layout, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
         if editing && caret_visible {
-            let mut hx = 0.0f32;
-            let mut hy = 0.0f32;
-            let mut htm = DWRITE_HIT_TEST_METRICS::default();
-            if layout
-                .HitTestTextPosition(u16s.len() as u32, false, &mut hx, &mut hy, &mut htm)
-                .is_ok()
-            {
-                let ch = htm.height.max(fsize * 1.15);
-                self.fill_rect(dc, brush, tx + hx, ty + hy, 1.8, ch, hex(color_rgb, 0.95));
-            } else {
-                self.fill_rect(dc, brush, tx, ty, 1.8, fsize * 1.15, hex(color_rgb, 0.95));
-            }
+            let (hx, hy, ch) = unsafe {
+                crate::screen_painter::layout_caret_metrics(
+                    &self.dwrite,
+                    Some(&fmt),
+                    &layout,
+                    &u16s,
+                    u16s.len(),
+                    (box_w - 8.0).max(40.0),
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    fsize * 1.15,
+                )
+            };
+            self.fill_rect(dc, brush, tx + hx, ty + hy, 1.8, ch, hex(color_rgb, 0.95));
         }
     }
 

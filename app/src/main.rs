@@ -14,7 +14,6 @@ mod pdf_export;
 mod pdf_painter;
 mod pdf_viewer;
 mod screen_painter;
-mod sticky_win;
 mod storage_dir;
 mod theme;
 mod vault_painter;

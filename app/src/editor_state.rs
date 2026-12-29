@@ -197,6 +197,10 @@ pub const PALETTE_COMMANDS: &[PaletteItem] = &[
     PaletteItem { id: "vault_toggle", label: "Show / Hide Folders Sidebar", shortcut: "Ctrl+\\" },
     PaletteItem { id: "focus_mode", label: "Focus Mode (Dim Unfocused)", shortcut: "Ctrl+Alt+Z" },
     PaletteItem { id: "toggle_link", label: "Insert / Edit Link", shortcut: "Ctrl+K" },
+    PaletteItem { id: "align_left", label: "Align Left", shortcut: "Ctrl+L" },
+    PaletteItem { id: "align_center", label: "Align Center", shortcut: "Ctrl+E" },
+    PaletteItem { id: "align_right", label: "Align Right", shortcut: "Ctrl+R" },
+    PaletteItem { id: "align_justify", label: "Justify Paragraph", shortcut: "Ctrl+Shift+J" },
     PaletteItem { id: "clear_format", label: "Clear Inline Formatting", shortcut: "" },
     PaletteItem { id: "insert_image", label: "Insert Photo…", shortcut: "" },
     PaletteItem { id: "import_pdf", label: "Import PDF as Note…", shortcut: "" },
@@ -231,7 +235,6 @@ pub const PALETTE_COMMANDS: &[PaletteItem] = &[
     PaletteItem { id: "save", label: "Save", shortcut: "Ctrl+S" },
     PaletteItem { id: "save_as", label: "Save As…", shortcut: "Ctrl+Shift+S" },
     PaletteItem { id: "toggle_split", label: "Toggle Split View", shortcut: "Ctrl+Alt+S" },
-    PaletteItem { id: "sticky_desktop", label: "Pop Out Desktop Sticky Note", shortcut: "Ctrl+Alt+D" },
     PaletteItem { id: "vertical_tabs", label: "Toggle Vertical Tabs", shortcut: "Ctrl+Alt+V" },
     PaletteItem { id: "reopen_closed", label: "Reopen Recently Closed Tab", shortcut: "" },
     PaletteItem { id: "switch_tab", label: "Switch Open Tabs", shortcut: "Ctrl+Shift+A" },
@@ -253,7 +256,7 @@ pub const PALETTE_COMMANDS: &[PaletteItem] = &[
     PaletteItem { id: "zoom_out", label: "Zoom Out", shortcut: "Ctrl+-" },
     PaletteItem { id: "zoom_reset", label: "Reset Zoom", shortcut: "Ctrl+0" },
     PaletteItem { id: "shortcuts", label: "Keyboard Shortcuts", shortcut: "F1" },
-    PaletteItem { id: "exit_app", label: "Exit Raeen Notes (Close Stickies & Quit)", shortcut: "" },
+    PaletteItem { id: "exit_app", label: "Exit Raeen Notes", shortcut: "" },
 ];
 
 #[derive(Clone, Debug)]
@@ -512,7 +515,6 @@ pub enum HitRegion {
     VaultToggleBtn,
     TitleCommandPill,
     TitleSplitBtn,
-    TitleStickyBtn,
     TitleShareBtn,
     TitleThemeBtn,
     TabScrollLeft,
@@ -575,6 +577,10 @@ pub enum HitRegion {
     FmtBold,
     FmtItalic,
     FmtHighlight,
+    FmtAlignLeft,
+    FmtAlignCenter,
+    FmtAlignRight,
+    FmtAlignJustify,
     FmtBullet,
     FmtNumbered,
     FmtChecklist,
@@ -701,7 +707,6 @@ pub struct LayoutMetrics {
     pub vault_w: f32,
     pub action_bar_h: f32,
     pub cmd_pill: [f32; 4],
-    pub sticky_btn: [f32; 4],
     pub split_btn: [f32; 4],
     pub share_btn: [f32; 4],
     pub theme_btn: [f32; 4],
@@ -758,7 +763,6 @@ impl Default for LayoutMetrics {
             vault_w: 0.0,
             action_bar_h: 38.0,
             cmd_pill: [0.0; 4],
-            sticky_btn: [0.0; 4],
             split_btn: [0.0; 4],
             share_btn: [0.0; 4],
             theme_btn: [0.0; 4],
@@ -840,7 +844,9 @@ mod tests {
         assert_eq!(t.display_title(), "Untitled");
         assert!(filter_palette("new tab").iter().any(|p| p.id == "new_tab"));
         assert!(filter_palette("split").iter().any(|p| p.id == "toggle_split"));
-        assert!(filter_palette("sticky").iter().any(|p| p.id == "sticky_desktop"));
+        assert!(filter_palette("sticky").iter().any(|p| p.id == "sticky_note"));
+        assert!(!PALETTE_COMMANDS.iter().any(|p| p.id == "sticky_desktop"));
+        assert!(filter_palette("align center").iter().any(|p| p.id == "align_center"));
     }
 
     #[test]

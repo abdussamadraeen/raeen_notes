@@ -66,12 +66,12 @@ pub(crate) enum IconKind {
     AlignLeft,
     AlignCenter,
     AlignRight,
+    AlignJustify,
     Crop,
     MoreDots,
     ExternalLink,
     Split,
     Zap,
-    StickyWindow,
     FountainPen,
     Pencil,
     PaintBrush,
@@ -465,6 +465,12 @@ pub(crate) unsafe fn draw_icon(
             line(6.5, 8.0, 13.5, 8.0);
             line(4.5, 12.0, 13.5, 12.0);
         }
+        IconKind::AlignJustify => {
+            line(2.5, 4.0, 13.5, 4.0);
+            line(2.5, 7.2, 13.5, 7.2);
+            line(2.5, 10.4, 13.5, 10.4);
+            line(2.5, 13.2, 13.5, 13.2);
+        }
         IconKind::Crop => {
             line(4.5, 2.2, 4.5, 11.5);
             line(4.5, 11.5, 13.8, 11.5);
@@ -498,12 +504,6 @@ pub(crate) unsafe fn draw_icon(
             line(6.4, 13.8, 11.6, 7.4);
             line(11.6, 7.4, 7.9, 7.4);
             line(7.9, 7.4, 9.6, 2.2);
-        }
-        IconKind::StickyWindow => {
-            dc.DrawRoundedRectangle(&rrect(2.6, 2.6, 10.8, 10.8, 1.8), brush, stroke_w, round_stroke);
-            line(2.8, 5.8, 13.2, 5.8);
-            line(5.2, 8.6, 10.6, 8.6);
-            line(5.2, 10.8, 8.6, 10.8);
         }
         IconKind::FountainPen => {
             line(8.0, 2.2, 4.5, 8.2);

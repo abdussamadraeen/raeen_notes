@@ -892,5 +892,26 @@ fn bug_fix_regressions_phase1_to_3() {
     assert!(slate_core::ThemeId::Oled.is_dark());
     assert_ne!(paper.text.to_argb_u32(), paper.canvas_bg.to_argb_u32());
     assert_ne!(oled.text.to_argb_u32(), oled.canvas_bg.to_argb_u32());
+
+    // 10. Block & table alignment persistence + trailing-space preservation
+    use slate_core::TextAlign;
+    let centered = slate_core::set_line_alignment("Hello ", TextAlign::Center);
+    assert_eq!(centered, "Hello  <!-- align:center -->");
+    let (vis_sp, al) = slate_core::split_align_comment(&centered);
+    assert_eq!(vis_sp, "Hello ");
+    assert_eq!(al, TextAlign::Center);
+
+    let stripped_c = slate_core::strip_inline_rich(&centered, 0);
+    assert_eq!(stripped_c.display, "Hello ");
+    let disp_end = stripped_c.display.encode_utf16().count();
+    assert_eq!(stripped_c.disp_to_raw_u16[disp_end] as usize, "Hello ".len());
+
+    assert_eq!(slate_core::set_line_alignment(&centered, TextAlign::Left), "Hello ");
+    let sep = slate_core::set_table_col_alignment("| --- | --- |", 1, TextAlign::Right);
+    assert_eq!(slate_core::table_col_alignments(&sep), vec![TextAlign::Left, TextAlign::Right]);
+    let aligned_doc = slate_core::parse_rich_doc("# Title <!-- align:center -->\n\nBody <!-- align:justify -->\n");
+    assert_eq!(aligned_doc.blocks[0].align, TextAlign::Center);
+    assert_eq!(aligned_doc.blocks[0].text.display, "Title");
+    assert_eq!(aligned_doc.blocks[2].align, TextAlign::Justify);
 }
 

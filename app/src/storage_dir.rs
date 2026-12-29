@@ -11,7 +11,6 @@ pub struct AppPaths {
     pub recovery_dir: PathBuf,
     pub settings_file: PathBuf,
     pub session_file: PathBuf,
-    pub sticky_file: PathBuf,
     pub vault_db_file: PathBuf,
 }
 
@@ -24,7 +23,6 @@ impl AppPaths {
         let recovery_dir = root.join("recovery");
         let settings_file = root.join("settings.json");
         let session_file = root.join("session.json");
-        let sticky_file = root.join("sticky_notes.json");
         let vault_db_file = root.join("vault-index.db");
         let _ = fs::create_dir_all(&recovery_dir);
         Self {
@@ -32,7 +30,6 @@ impl AppPaths {
             recovery_dir,
             settings_file,
             session_file,
-            sticky_file,
             vault_db_file,
         }
     }

@@ -10,11 +10,12 @@ use slate_core::{
     extract_outline_headings, find_all, find_all_with_word, format_media_embed, fuzzy_match_utf16,
     join_lines_smart, next_grapheme, next_word, parse_media_attrs, parse_media_embed,
     parse_note_metadata, parse_task_prefix, preserve_case_replacement, prev_grapheme, prev_word,
-    replace_all_with_options, set_frontmatter_field, should_delete_empty_pair,
-    smart_code_newline_plan, sort_lines_smart, toggle_comments_lines, toggle_task_line,
-    transform_text_case, trim_trailing_ws_lines, word_range_at, AutoPairOutcome, CardColor,
+    replace_all_with_options, rich_link_at_line_byte, set_frontmatter_field,
+    should_delete_empty_pair, smart_code_newline_plan, sort_lines_smart, toggle_comments_lines,
+    toggle_task_line, transform_text_case, trim_trailing_ws_lines, word_range_at,
+    AutoPairOutcome, CardColor,
     CaseTransform, CoalesceKind, DisplayMap, HistoryTree, Json, LineEnding, MediaAlign, SafetyLog,
-    SearchOptions, TextEngine,
+    SearchOptions, TextAlign, TextEngine,
 };
 use windows::core::{s, w, PCWSTR};
 use windows::Win32::Foundation::{HGLOBAL, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -50,31 +51,25 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F3, VK_F5, VK_HOME, VK_LEFT,
     VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
-use windows::Win32::UI::Shell::{
-    DragAcceptFiles, DragFinish, DragQueryFileW, ShellExecuteW, Shell_NotifyIconW, HDROP,
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
-};
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, ShellExecuteW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
-    GetWindowPlacement, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, LoadImageW,
-    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage,
-    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON, HTBOTTOM, HTBOTTOMLEFT,
-    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
-    IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDNO,
-    IDYES, IMAGE_ICON, LR_SHARED, MB_ICONQUESTION, MB_YESNOCANCEL, MF_SEPARATOR, MF_STRING, MSG,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowPlacement, IsIconic, IsZoomed, KillTimer,
+    LoadCursorW, LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
+    TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON, HTBOTTOM,
+    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP,
+    HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
+    IDC_SIZEWE, IDNO, IDYES, IMAGE_ICON, LR_SHARED, MB_ICONQUESTION, MB_YESNOCANCEL, MSG,
     NCCALCSIZE_PARAMS, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SM_CXICON, SM_CXPADDEDBORDER,
-    SM_CXSIZEFRAME, SM_CXSMICON, SM_CYSIZEFRAME, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW,
-    SW_SHOWMAXIMIZED, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    WINDOWPLACEMENT, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
-    WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_HOTKEY, WM_IME_COMPOSITION,
-    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE,
-    WM_NCRBUTTONUP, WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN,
-    WM_TIMER, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX,
-    WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_THICKFRAME,
+    SM_CXSIZEFRAME, SM_CXSMICON, SM_CYSIZEFRAME, SW_MAXIMIZE, SW_RESTORE, SW_SHOW,
+    SW_SHOWMAXIMIZED, SW_SHOWNORMAL, WINDOWPLACEMENT, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
+    WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_HOTKEY, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
+    WM_NCMOUSELEAVE, WM_NCRBUTTONUP, WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_SYSCOMMAND,
+    WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_EX_NOREDIRECTIONBITMAP,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_THICKFRAME,
 };
 
 use crate::crypto_lock::{decrypt_note_markdown, encrypt_note_markdown};
@@ -93,11 +88,7 @@ use crate::media_store::{
 };
 use crate::note_chrome::{filter_slash_options, filter_wikilinks};
 use crate::pdf_export::export_note_to_pdf;
-use crate::screen_painter::{rich_link_at_line_byte, BlockKind, RichHitResult, ScreenPainter};
-use crate::sticky_win::{
-    default_sticky_note_path, load_saved_stickies, save_saved_stickies, StickyWinManager,
-    WM_APP_STICKY_CHANGED, WM_APP_STICKY_CLOSED, WM_APP_STICKY_SAVED, WM_APP_TRAY,
-};
+use crate::screen_painter::{BlockKind, RichHitResult, ScreenPainter};
 use crate::storage_dir::{AppPaths, AppSettings, SessionState, SessionTab};
 use crate::theme::ThemeKind;
 use crate::vault_store::{local_now_parts, VaultStore};
@@ -182,9 +173,6 @@ struct WindowState {
     theme_kind: ThemeKind,
     vault: VaultStore,
     voice: VoiceMemo,
-    sticky_wins: StickyWinManager,
-    tray_icon: HICON,
-    tray_added: bool,
 }
 
 pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
@@ -377,15 +365,10 @@ pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
         theme_kind,
         vault,
         voice: VoiceMemo::new(),
-        sticky_wins: StickyWinManager::new(),
-        tray_icon: icon_sm,
-        tray_added: false,
     });
 
     let had_cli_files = !initial_files.is_empty();
     state.restore_session();
-    state.restore_saved_stickies();
-    state.ensure_tray_icon();
     for path in initial_files {
         state.open_path(&path, true, None);
     }
@@ -661,25 +644,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_APP_IPC => { st.drain_ipc(); LRESULT(0) }
         WM_APP_INDEX_CHUNK => { st.drain_index_chunks(); LRESULT(0) }
-        WM_APP_STICKY_SAVED => { st.on_sticky_saved(); LRESULT(0) }
-        WM_APP_STICKY_CHANGED => { st.persist_sticky_notes(); LRESULT(0) }
-        WM_APP_STICKY_CLOSED => {
-            st.sticky_wins.prune_closed();
-            st.persist_sticky_notes();
-            if !unsafe { IsWindowVisible(hwnd).as_bool() } && !st.sticky_wins.has_open() {
-                st.exit_entire_app();
-            }
-            LRESULT(0)
-        }
-        WM_APP_TRAY => {
-            let ev = lparam.0 as u32;
-            match ev {
-                WM_LBUTTONUP | WM_LBUTTONDBLCLK => st.show_and_focus_main_window(),
-                WM_RBUTTONUP | WM_CONTEXTMENU => st.show_tray_context_menu(),
-                _ => {}
-            }
-            LRESULT(0)
-        }
         WM_DROPFILES => {
             let hdrop = HDROP(wparam.0 as *mut _);
             let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
@@ -1033,27 +997,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_CLOSE => {
-            if st.sticky_wins.has_open() {
-                if st.anim_running {
-                    st.anim_running = false;
-                    set_winmm_timer_period(false);
-                }
-                unsafe {
-                    let _ = KillTimer(Some(hwnd), TIMER_CARET);
-                    let _ = KillTimer(Some(hwnd), TIMER_ANIM);
-                    let _ = ReleaseCapture();
-                    let _ = ShowWindow(hwnd, SW_HIDE);
-                }
-                st.persist_all_before_exit();
-                st.persist_sticky_notes();
-                st.ensure_tray_icon();
-            } else {
-                st.exit_entire_app();
-            }
+            st.exit_entire_app();
             LRESULT(0)
         }
         WM_DESTROY => {
-            st.remove_tray_icon();
             unsafe {
                 let _ = UnregisterHotKey(Some(hwnd), HOTKEY_QUICK_CAPTURE);
                 PostQuitMessage(0);
@@ -1680,7 +1627,6 @@ impl WindowState {
                     | HitRegion::VertTabsMenuBtn
                     | HitRegion::VertTabsPin
                     | HitRegion::TitleSplitBtn
-                    | HitRegion::TitleStickyBtn
                     | HitRegion::VaultNavView(_)
                     | HitRegion::VaultFolderRow(_)
                     | HitRegion::VaultCard(_)
@@ -2134,7 +2080,6 @@ impl WindowState {
             match vk.0 {
                 0x4C /* L */ => { self.run_command("line_nums"); return true; }
                 0x4D /* M */ => { self.run_command("clean_md"); return true; }
-                0x44 /* D */ => { self.open_desktop_sticky_for_active(); return true; }
                 0x4E /* N */ => { self.run_command("vault_new"); return true; }
                 0x53 /* S */ => { self.toggle_split(); return true; }
                 0x56 /* V */ => { self.toggle_vertical_tabs(); return true; }
@@ -2184,6 +2129,22 @@ impl WindowState {
                 }
                 0x4B /* K */ if !shift && self.ui.overlay == OverlayKind::None && self.active_tab().is_markdown => {
                     self.wrap_selection_as_link();
+                    return true;
+                }
+                0x4C /* L */ if !shift && self.ui.overlay == OverlayKind::None && self.active_tab().is_markdown => {
+                    self.set_paragraph_alignment(TextAlign::Left);
+                    return true;
+                }
+                0x45 /* E */ if !shift && self.ui.overlay == OverlayKind::None && self.active_tab().is_markdown => {
+                    self.set_paragraph_alignment(TextAlign::Center);
+                    return true;
+                }
+                0x52 /* R */ if !shift && self.ui.overlay == OverlayKind::None && self.active_tab().is_markdown => {
+                    self.set_paragraph_alignment(TextAlign::Right);
+                    return true;
+                }
+                0x4A /* J */ if shift && self.ui.overlay == OverlayKind::None && self.active_tab().is_markdown => {
+                    self.set_paragraph_alignment(TextAlign::Justify);
                     return true;
                 }
                 0x58 /* X */ if shift && self.ui.overlay == OverlayKind::None && self.active_tab().is_markdown => {
@@ -3091,27 +3052,91 @@ impl WindowState {
                 } else {
                     (eol, EnterPlan::ExitList(line))
                 }
-            } else if let Some((num, rest)) = if !in_code && tab.is_markdown { parse_numbered_prefix(after) } else { None } {
-                if rest.trim().is_empty() {
-                    if !trimmed_ws.is_empty() {
-                        let drop_b = if trimmed_ws.starts_with('\t') { 1 } else { trimmed_ws.len().min(2) };
-                        (eol, EnterPlan::OutdentList(line, drop_b))
+            } else if !in_code && tab.is_markdown {
+                let (vis_lt, line_align) = slate_core::split_align_comment(&lt);
+                if line_align != TextAlign::Left && vis_lt.trim().is_empty() {
+                    // Empty centered/right/justified line: Enter exits alignment back to normal Left.
+                    (eol, EnterPlan::ExitList(line))
+                } else if line_align != TextAlign::Left && self.is_rich_active() && !tab.has_selection() {
+                    let ls = tab.engine.line_start_byte(line);
+                    let le = tab.engine.line_end_byte(line, false);
+                    let split_at = col_b.min(vis_lt.len());
+                    let before_s = &vis_lt[..split_at];
+                    let after_s = &vis_lt[split_at..];
+                    let is_heading = after.starts_with('#');
+                    let next_cont = if !is_heading && (after.starts_with("- [ ] ") || after.starts_with("- [x] ") || after.starts_with("- [X] ")) {
+                        format!("{trimmed_ws}- [ ] ")
+                    } else if !is_heading && (after.starts_with("* [ ] ") || after.starts_with("* [x] ") || after.starts_with("* [X] ")) {
+                        format!("{trimmed_ws}* [ ] ")
+                    } else if !is_heading && after.starts_with("- ") {
+                        format!("{trimmed_ws}- ")
+                    } else if !is_heading && after.starts_with("* ") {
+                        format!("{trimmed_ws}* ")
+                    } else if !is_heading && after.starts_with("> ") {
+                        format!("{trimmed_ws}> ")
+                    } else if !is_heading {
+                        trimmed_ws.clone()
                     } else {
-                        (eol, EnterPlan::ExitList(line))
+                        String::new()
+                    };
+                    let top_line = slate_core::set_line_alignment(before_s, line_align);
+                    let bot_body = format!("{next_cont}{after_s}");
+                    let bot_line = if is_heading {
+                        bot_body
+                    } else {
+                        slate_core::set_line_alignment(&bot_body, line_align)
+                    };
+                    let combined = format!("{top_line}{eol}{bot_line}");
+                    let new_cur = ls + top_line.len() + eol.len() + next_cont.len();
+                    let tab_m = self.active_tab_mut();
+                    let old_lines = tab_m.engine.line_count();
+                    let _ = tab_m.engine.replace(ls, le, &combined);
+                    tab_m.cursor = new_cur;
+                    tab_m.anchor = new_cur;
+                    let new_lines = tab_m.engine.line_count();
+                    tab_m.display.adjust_for_line_delta(line, new_lines as isize - old_lines as isize);
+                    tab_m.preferred_x = None;
+                    tab_m.revision += 1;
+                    tab_m.history.record(tab_m.engine.clone(), new_cur, new_cur, "Newline", CoalesceKind::None);
+                    self.ensure_caret_visible();
+                    self.reset_caret_blink();
+                    self.arm_wal_timer();
+                    self.update_inline_popup();
+                    self.sync_window_title();
+                    self.request_redraw();
+                    return;
+                } else if let Some((num, rest)) = parse_numbered_prefix(after) {
+                    if rest.trim().is_empty() {
+                        if !trimmed_ws.is_empty() {
+                            let drop_b = if trimmed_ws.starts_with('\t') { 1 } else { trimmed_ws.len().min(2) };
+                            (eol, EnterPlan::OutdentList(line, drop_b))
+                        } else {
+                            (eol, EnterPlan::ExitList(line))
+                        }
+                    } else {
+                        (eol, EnterPlan::Continue(format!("{trimmed_ws}{}. ", num + 1), Some(line + 1)))
+                    }
+                } else if after.starts_with("- [ ] ") || after.starts_with("- [x] ") || after.starts_with("- [X] ") {
+                    (eol, EnterPlan::Continue(format!("{trimmed_ws}- [ ] "), None))
+                } else if after.starts_with("* [ ] ") || after.starts_with("* [x] ") || after.starts_with("* [X] ") {
+                    (eol, EnterPlan::Continue(format!("{trimmed_ws}* [ ] "), None))
+                } else if after.starts_with("- ") {
+                    (eol, EnterPlan::Continue(format!("{trimmed_ws}- "), None))
+                } else if after.starts_with("* ") {
+                    (eol, EnterPlan::Continue(format!("{trimmed_ws}* "), None))
+                } else if after.starts_with("> ") {
+                    (eol, EnterPlan::Continue(format!("{trimmed_ws}> "), None))
+                } else if in_code && !tab.has_selection() && col_b <= lt.len() && lt.is_char_boundary(col_b) {
+                    let unit = auto_detect_indent_unit(&tab.engine);
+                    let (before_ws, after_ws) = smart_code_newline_plan(&lt[..col_b], &lt[col_b..], unit);
+                    if let Some(close_ws) = after_ws {
+                        (eol, EnterPlan::DoubleBreak { indent_inner: before_ws, indent_close: close_ws })
+                    } else {
+                        (eol, EnterPlan::Continue(before_ws, None))
                     }
                 } else {
-                    (eol, EnterPlan::Continue(format!("{trimmed_ws}{}. ", num + 1), Some(line + 1)))
+                    (eol, EnterPlan::Continue(trimmed_ws, None))
                 }
-            } else if !in_code && tab.is_markdown && (after.starts_with("- [ ] ") || after.starts_with("- [x] ") || after.starts_with("- [X] ")) {
-                (eol, EnterPlan::Continue(format!("{trimmed_ws}- [ ] "), None))
-            } else if !in_code && tab.is_markdown && (after.starts_with("* [ ] ") || after.starts_with("* [x] ") || after.starts_with("* [X] ")) {
-                (eol, EnterPlan::Continue(format!("{trimmed_ws}* [ ] "), None))
-            } else if !in_code && tab.is_markdown && after.starts_with("- ") {
-                (eol, EnterPlan::Continue(format!("{trimmed_ws}- "), None))
-            } else if !in_code && tab.is_markdown && after.starts_with("* ") {
-                (eol, EnterPlan::Continue(format!("{trimmed_ws}* "), None))
-            } else if !in_code && tab.is_markdown && after.starts_with("> ") {
-                (eol, EnterPlan::Continue(format!("{trimmed_ws}> "), None))
             } else if in_code && !tab.has_selection() && col_b <= lt.len() && lt.is_char_boundary(col_b) {
                 let unit = auto_detect_indent_unit(&tab.engine);
                 let (before_ws, after_ws) = smart_code_newline_plan(&lt[..col_b], &lt[col_b..], unit);
@@ -3352,6 +3377,64 @@ impl WindowState {
 
     fn delete_direction(&mut self, forward: bool, word: bool) {
         if self.active_tab().read_only { return; }
+        // In Clean Rich mode, keep hidden `<!-- align:... -->` directives safe across line joins.
+        if !word && self.is_rich_active() && self.active_tab().extra_carets.is_empty() && !self.active_tab().has_selection() {
+            let tab_r = self.active_tab();
+            let (l, col_b) = tab_r.engine.byte_to_line_col(tab_r.cursor);
+            let lt = tab_r.engine.line_text(l);
+            let (vis_cur, cur_align) = slate_core::split_align_comment(&lt);
+            if forward && cur_align != TextAlign::Left && col_b >= vis_cur.len() && l + 1 < tab_r.engine.line_count() {
+                let ls = tab_r.engine.line_start_byte(l);
+                let next_le = tab_r.engine.line_end_byte(l + 1, false);
+                let next_lt = tab_r.engine.line_text(l + 1);
+                let (next_vis, _) = slate_core::split_align_comment(&next_lt);
+                let merged = slate_core::set_line_alignment(&format!("{vis_cur}{next_vis}"), cur_align);
+                let new_cur = ls + vis_cur.len();
+                let tab = self.active_tab_mut();
+                let old_lines = tab.engine.line_count();
+                let _ = tab.engine.replace(ls, next_le, &merged);
+                tab.cursor = new_cur;
+                tab.anchor = new_cur;
+                tab.display.adjust_for_line_delta(l, tab.engine.line_count() as isize - old_lines as isize);
+                tab.revision += 1;
+                tab.preferred_x = None;
+                tab.history.record(tab.engine.clone(), new_cur, new_cur, "Delete", CoalesceKind::Deleting);
+                self.ensure_caret_visible();
+                self.reset_caret_blink();
+                self.arm_wal_timer();
+                self.update_inline_popup();
+                self.sync_window_title();
+                self.request_redraw();
+                return;
+            }
+            if !forward && col_b == 0 && l > 0 {
+                let prev_lt = tab_r.engine.line_text(l - 1);
+                let (prev_vis, prev_align) = slate_core::split_align_comment(&prev_lt);
+                if prev_align != TextAlign::Left || cur_align != TextAlign::Left {
+                    let prev_ls = tab_r.engine.line_start_byte(l - 1);
+                    let cur_le = tab_r.engine.line_end_byte(l, false);
+                    let keep_align = if prev_vis.is_empty() { cur_align } else { prev_align };
+                    let merged = slate_core::set_line_alignment(&format!("{prev_vis}{vis_cur}"), keep_align);
+                    let new_cur = prev_ls + prev_vis.len();
+                    let tab = self.active_tab_mut();
+                    let old_lines = tab.engine.line_count();
+                    let _ = tab.engine.replace(prev_ls, cur_le, &merged);
+                    tab.cursor = new_cur;
+                    tab.anchor = new_cur;
+                    tab.display.adjust_for_line_delta(l - 1, tab.engine.line_count() as isize - old_lines as isize);
+                    tab.revision += 1;
+                    tab.preferred_x = None;
+                    tab.history.record(tab.engine.clone(), new_cur, new_cur, "Delete", CoalesceKind::Deleting);
+                    self.ensure_caret_visible();
+                    self.reset_caret_blink();
+                    self.arm_wal_timer();
+                    self.update_inline_popup();
+                    self.sync_window_title();
+                    self.request_redraw();
+                    return;
+                }
+            }
+        }
         {
             let tab = self.active_tab_mut();
             let old_lines = tab.engine.line_count();
@@ -3526,13 +3609,10 @@ impl WindowState {
         let cur = self.tabs[idx].cursor;
         let cur_x = self.tabs[idx].preferred_x.unwrap_or_else(|| self.painter.caret_visual_x(&self.tabs[idx], cur, &self.ui, &self.vault.vault_root));
         let new_pos = {
-            let t = &self.tabs[idx];
-            let (cur_line, _) = t.engine.byte_to_line_col(cur);
-            let tgt_line = t.display.step_visible_line(cur_line, delta_lines, t.engine.line_count());
-            let ls = t.engine.line_start_byte(tgt_line);
-            let le = t.engine.line_end_byte(tgt_line, false);
-            let approx_u16 = ((cur_x / (self.ui.font_size * 0.60)).round().max(0.0)) as usize;
-            t.engine.line_utf16_to_byte(tgt_line, approx_u16).clamp(ls, le)
+            let cur_line = self.tabs[idx].engine.byte_to_line_col(cur).0;
+            let total_lines = self.tabs[idx].engine.line_count();
+            let tgt_line = self.tabs[idx].display.step_visible_line(cur_line, delta_lines, total_lines);
+            self.painter.hit_test_source_at_x(&self.tabs[idx], tgt_line, cur_x, &self.ui)
         };
 
         let tab = self.active_tab_mut();
@@ -3560,6 +3640,7 @@ impl WindowState {
     }
 
     fn move_home_end(&mut self, end: bool, ctrl: bool, shift: bool) {
+        let rich = self.is_rich_active();
         let tab = self.active_tab_mut();
         let calc = |eng: &TextEngine, pos: usize| -> usize {
             if ctrl {
@@ -3567,9 +3648,9 @@ impl WindowState {
             } else {
                 let (line, col_b) = eng.byte_to_line_col(pos);
                 let ls = eng.line_start_byte(line);
-                let le = eng.line_end_byte(line, false);
-                if end { le } else {
-                    let lt = eng.line_text(line);
+                let lt = eng.line_text(line);
+                let vis_end = if rich { ls + slate_core::split_align_comment(&lt).0.len() } else { eng.line_end_byte(line, false) };
+                if end { vis_end } else {
                     let first_non_ws = lt.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
                     if col_b == first_non_ws && first_non_ws > 0 { ls } else { ls + first_non_ws }
                 }
@@ -4403,8 +4484,9 @@ impl WindowState {
             let ls = tab.engine.line_start_byte(l);
             let le = tab.engine.line_end_byte(l, false);
             let line_s = tab.engine.line_text(l);
-            let lead_len = line_s.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
-            let after = &line_s[lead_len..];
+            let (vis_line_s, line_align) = slate_core::split_align_comment(&line_s);
+            let lead_len = vis_line_s.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+            let after = &vis_line_s[lead_len..];
             let body = after
                 .strip_prefix("###### ")
                 .or_else(|| after.strip_prefix("##### "))
@@ -4421,11 +4503,12 @@ impl WindowState {
                 .or_else(|| parse_numbered_prefix(after).map(|(_, rest)| rest))
                 .unwrap_or(after);
             let cur_col = tab.cursor.saturating_sub(ls);
-            let removed = line_s.len() - body.len();
-            let new_line = format!("{prefix}{body}");
-            let end = tab.engine.replace(ls, le, &new_line);
+            let removed = vis_line_s.len() - body.len();
+            let new_vis = format!("{prefix}{body}");
+            let new_line = slate_core::set_line_alignment(&new_vis, line_align);
+            let _end = tab.engine.replace(ls, le, &new_line);
             if sl == el {
-                let np = (ls + prefix.len() + cur_col.saturating_sub(removed)).min(end);
+                let np = (ls + prefix.len() + cur_col.saturating_sub(removed)).min(ls + new_vis.len());
                 tab.cursor = np;
                 tab.anchor = np;
             }
@@ -4489,35 +4572,37 @@ impl WindowState {
                 let le = tab.engine.line_end_byte(l, false);
                 let cur_col = tab.cursor.saturating_sub(ls);
                 let line_s = tab.engine.line_text(l);
-                let lead_len = line_s.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
-                let lead = &line_s[..lead_len];
-                let after = &line_s[lead_len..];
+                let (vis_line_s, line_align) = slate_core::split_align_comment(&line_s);
+                let lead_len = vis_line_s.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+                let lead = &vis_line_s[..lead_len];
+                let after = &vis_line_s[lead_len..];
                 let already_match = if is_numbered {
-                    parse_numbered_prefix(after).map(|(_, rest)| (line_s.len() - rest.len(), format!("{lead}{rest}")))
+                    parse_numbered_prefix(after).map(|(_, rest)| (vis_line_s.len() - rest.len(), format!("{lead}{rest}")))
                 } else {
                     after.strip_prefix(prefix).map(|rest| (prefix.len(), format!("{lead}{rest}")))
                 };
-                let (new_line, new_col) = if let Some((plen, rest_line)) = already_match {
+                let (new_vis, new_col) = if let Some((plen, rest_line)) = already_match {
                     (rest_line, cur_col.saturating_sub(plen))
                 } else if is_numbered {
-                    let (removed, body) = strip_any_prefix(&line_s);
+                    let (removed, body) = strip_any_prefix(vis_line_s);
                     let nl = format!("{lead}1. {body}");
                     let rel = cur_col.saturating_sub(removed);
                     (nl, lead.len() + 3 + rel)
                 } else {
-                    let (removed, body) = strip_any_prefix(&line_s);
+                    let (removed, body) = strip_any_prefix(vis_line_s);
                     let nl = format!("{prefix}{body}");
                     let rel = cur_col.saturating_sub(removed);
                     (nl, prefix.len() + rel)
                 };
-                let end = tab.engine.replace(ls, le, &new_line);
-                tab.cursor = (ls + new_col).min(end);
+                let new_line = slate_core::set_line_alignment(&new_vis, line_align);
+                let _end = tab.engine.replace(ls, le, &new_line);
+                tab.cursor = (ls + new_col).min(ls + new_vis.len());
                 tab.anchor = tab.cursor;
             } else {
                 let mut all_have = true;
                 for l in start_line..=end_line {
                     let txt = tab.engine.line_text(l);
-                    let tr = txt.trim_start();
+                    let tr = slate_core::split_align_comment(&txt).0.trim_start();
                     let matches = if is_numbered { parse_numbered_prefix(tr).is_some() } else { tr.starts_with(prefix) };
                     if !matches {
                         all_have = false;
@@ -4528,23 +4613,25 @@ impl WindowState {
                     let ls = tab.engine.line_start_byte(l);
                     let le = tab.engine.line_end_byte(l, false);
                     let line_s = tab.engine.line_text(l);
-                    let lead_len = line_s.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
-                    let lead = &line_s[..lead_len];
-                    let after = &line_s[lead_len..];
-                    let new_line = if all_have {
+                    let (vis_line_s, line_align) = slate_core::split_align_comment(&line_s);
+                    let lead_len = vis_line_s.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+                    let lead = &vis_line_s[..lead_len];
+                    let after = &vis_line_s[lead_len..];
+                    let new_vis = if all_have {
                         if is_numbered {
-                            parse_numbered_prefix(after).map(|(_, r)| format!("{lead}{r}")).unwrap_or(line_s.clone())
+                            parse_numbered_prefix(after).map(|(_, r)| format!("{lead}{r}")).unwrap_or_else(|| vis_line_s.to_owned())
                         } else {
                             format!("{lead}{}", after.strip_prefix(prefix).unwrap_or(after))
                         }
                     } else if is_numbered {
-                        let (_, body) = strip_any_prefix(&line_s);
+                        let (_, body) = strip_any_prefix(vis_line_s);
                         let n = (l - start_line) + 1;
                         format!("{lead}{n}. {body}")
                     } else {
-                        let (_, body) = strip_any_prefix(&line_s);
+                        let (_, body) = strip_any_prefix(vis_line_s);
                         format!("{prefix}{body}")
                     };
+                    let new_line = slate_core::set_line_alignment(&new_vis, line_align);
                     let _ = tab.engine.replace(ls, le, &new_line);
                 }
                 let ns = tab.engine.line_start_byte(start_line);
@@ -4561,6 +4648,128 @@ impl WindowState {
         self.ensure_caret_visible();
         self.reset_caret_blink();
         self.arm_wal_timer();
+        self.request_redraw();
+    }
+
+    fn set_paragraph_alignment(&mut self, align: TextAlign) {
+        if self.active_tab().read_only {
+            return;
+        }
+        // Align selected image block directly if one is active
+        if let Some(img_line) = self.ui.selected_media_line {
+            let ma = match align {
+                TextAlign::Center => MediaAlign::Center,
+                TextAlign::Right => MediaAlign::Right,
+                TextAlign::Left | TextAlign::Justify => MediaAlign::Left,
+            };
+            self.commit_image_attrs(img_line, None, Some(ma));
+            return;
+        }
+
+        let (sl, el, col_b_cur) = {
+            let tab = self.active_tab();
+            if let Some((s, e)) = tab.selection_range() {
+                let (sl, _) = tab.engine.byte_to_line_col(s);
+                let (mut el, ec) = tab.engine.byte_to_line_col(e);
+                if ec == 0 && el > sl {
+                    el -= 1;
+                }
+                (sl, el, tab.cursor.saturating_sub(tab.engine.line_start_byte(sl)))
+            } else {
+                let (l, cb) = tab.engine.byte_to_line_col(tab.cursor);
+                (l, l, cb)
+            }
+        };
+
+        // Single-line image embed under caret: sync image alignment tag cleanly
+        if sl == el {
+            let lt = self.active_tab().engine.line_text(sl);
+            let tr = slate_core::split_align_comment(&lt).0.trim();
+            if let Some((_, target)) = parse_media_embed(tr) {
+                let low = target.to_ascii_lowercase();
+                if !low.ends_with(".ink.json") && !low.ends_with(".wav") && !low.ends_with(".mp3") && !low.ends_with(".m4a") {
+                    let ma = match align {
+                        TextAlign::Center => MediaAlign::Center,
+                        TextAlign::Right => MediaAlign::Right,
+                        TextAlign::Left | TextAlign::Justify => MediaAlign::Left,
+                    };
+                    self.commit_image_attrs(sl, None, Some(ma));
+                    return;
+                }
+            }
+            // Active Markdown table cell: update column alignment in the table separator row
+            if !is_line_in_fence(&self.active_tab().engine, sl)
+                && tr.starts_with('|')
+                && tr.matches('|').count() >= 2
+                && !slate_core::is_table_separator(tr)
+            {
+                let mut t0 = sl;
+                while t0 > 0 && self.active_tab().engine.line_text(t0 - 1).trim_start().starts_with('|') {
+                    t0 -= 1;
+                }
+                let sep_line = t0 + 1;
+                if sep_line < self.active_tab().engine.line_count() {
+                    let sep_s = self.active_tab().engine.line_text(sep_line);
+                    if slate_core::is_table_separator(&sep_s) {
+                        let pipes: Vec<usize> = lt.match_indices('|').map(|(i, _)| i).collect();
+                        let ci = pipes.windows(2).position(|w| col_b_cur <= w[1]).unwrap_or(0);
+                        let new_sep = slate_core::set_table_col_alignment(&sep_s, ci, align);
+                        let tab = self.active_tab_mut();
+                        let sep_start = tab.engine.line_start_byte(sep_line);
+                        let sep_end = tab.engine.line_end_byte(sep_line, false);
+                        let _ = tab.engine.replace(sep_start, sep_end, &new_sep);
+                        tab.revision += 1;
+                        tab.history.record(tab.engine.clone(), tab.cursor, tab.anchor, "Table Align", CoalesceKind::None);
+                        self.ensure_caret_visible();
+                        self.reset_caret_blink();
+                        self.arm_wal_timer();
+                        self.request_redraw();
+                        return;
+                    }
+                }
+            }
+        }
+
+        let total_lines = self.active_tab().engine.line_count();
+        for l in (sl..=el.min(total_lines.saturating_sub(1))).rev() {
+            if is_line_in_fence(&self.active_tab().engine, l) {
+                continue;
+            }
+            let lt = self.active_tab().engine.line_text(l);
+            let tr = lt.trim();
+            if tr == "---" || tr == "***" || slate_core::is_table_separator(tr) || tr.starts_with('|') {
+                continue;
+            }
+            if sl != el && tr.is_empty() {
+                continue;
+            }
+            let (vis_lt, _) = slate_core::split_align_comment(&lt);
+            let new_line = slate_core::set_line_alignment(&lt, align);
+            let tab = self.active_tab_mut();
+            let ls = tab.engine.line_start_byte(l);
+            let le = tab.engine.line_end_byte(l, false);
+            let _ = tab.engine.replace(ls, le, &new_line);
+            if sl == el {
+                let np = ls + col_b_cur.min(vis_lt.len());
+                tab.cursor = tab.engine.snap_byte(np);
+                tab.anchor = tab.cursor;
+            }
+        }
+        {
+            let tab = self.active_tab_mut();
+            if sl != el {
+                tab.anchor = tab.engine.line_start_byte(sl);
+                let end_lt = tab.engine.line_text(el);
+                let end_vis = slate_core::split_align_comment(&end_lt).0.len();
+                tab.cursor = tab.engine.line_start_byte(el) + end_vis;
+            }
+            tab.revision += 1;
+            tab.history.record(tab.engine.clone(), tab.cursor, tab.anchor, "Align Text", CoalesceKind::None);
+        }
+        self.ensure_caret_visible();
+        self.reset_caret_blink();
+        self.arm_wal_timer();
+        self.sync_window_title();
         self.request_redraw();
     }
 
@@ -5857,6 +6066,10 @@ impl WindowState {
             "new_tab" => self.new_tab(false),
             "new_private" => self.new_tab(true),
             "toggle_link" => self.wrap_selection_as_link(),
+            "align_left" => self.set_paragraph_alignment(TextAlign::Left),
+            "align_center" => self.set_paragraph_alignment(TextAlign::Center),
+            "align_right" => self.set_paragraph_alignment(TextAlign::Right),
+            "align_justify" => self.set_paragraph_alignment(TextAlign::Justify),
             "clear_format" => self.clear_inline_formatting(),
             "toggle_split" => self.toggle_split(),
             "reopen_closed" => self.reopen_closed_tab(0),
@@ -5917,7 +6130,6 @@ impl WindowState {
             "quick_capture" => self.open_quick_capture_from_hotkey(),
             "vault_tasks" => { self.ui.vault.open = true; self.ui.vault.view = VaultView::Tasks; let _ = self.refresh_vault(true); self.request_redraw(); }
             "insert_table" => self.insert_table_template(),
-            "sticky_desktop" => self.open_desktop_sticky_for_active(),
             "sticky_note" => {
                 let eol = self.active_tab().line_ending.as_str().to_owned();
                 self.insert_user_text(&format!("{eol}> [!STICKY] Note here…{eol}"));
@@ -6552,7 +6764,6 @@ impl WindowState {
     fn handle_ui_action(&mut self, hit: HitRegion, click_x: f32, click_y: f32) {
         match hit {
             HitRegion::TitleCommandPill => self.open_overlay(OverlayKind::Palette),
-            HitRegion::TitleStickyBtn => self.open_desktop_sticky_for_active(),
             HitRegion::TitleThemeBtn => {
                 self.ui.popover = if self.ui.popover == PopoverKind::ThemeMenu { PopoverKind::None } else { PopoverKind::ThemeMenu };
                 self.request_redraw();
@@ -6702,10 +6913,14 @@ impl WindowState {
                 self.ui.popover = PopoverKind::None;
                 match slot {
                     0 => self.toggle_inline_wrap("**"),
-                    1 => self.toggle_line_prefix("- [ ] "),
-                    2 => { self.ui.popover = PopoverKind::TablePicker; self.request_redraw(); }
-                    3 => { self.ui.popover = PopoverKind::InsertMenu; self.request_redraw(); }
-                    4 => { self.ui.popover = PopoverKind::NoteStyle; self.request_redraw(); }
+                    1 => self.set_paragraph_alignment(TextAlign::Left),
+                    2 => self.set_paragraph_alignment(TextAlign::Center),
+                    3 => self.set_paragraph_alignment(TextAlign::Right),
+                    4 => self.set_paragraph_alignment(TextAlign::Justify),
+                    5 => self.toggle_line_prefix("- [ ] "),
+                    6 => { self.ui.popover = PopoverKind::TablePicker; self.request_redraw(); }
+                    7 => { self.ui.popover = PopoverKind::InsertMenu; self.request_redraw(); }
+                    8 => { self.ui.popover = PopoverKind::NoteStyle; self.request_redraw(); }
                     _ => {
                         let _ = self.vault.sync_vault(true);
                         self.ui.vault.folders = self.vault.list_folders();
@@ -6718,6 +6933,10 @@ impl WindowState {
             HitRegion::FmtBold => self.toggle_inline_wrap("**"),
             HitRegion::FmtItalic => self.toggle_inline_wrap("*"),
             HitRegion::FmtHighlight => self.toggle_inline_wrap("=="),
+            HitRegion::FmtAlignLeft => self.set_paragraph_alignment(TextAlign::Left),
+            HitRegion::FmtAlignCenter => self.set_paragraph_alignment(TextAlign::Center),
+            HitRegion::FmtAlignRight => self.set_paragraph_alignment(TextAlign::Right),
+            HitRegion::FmtAlignJustify => self.set_paragraph_alignment(TextAlign::Justify),
             HitRegion::FmtBullet => self.toggle_line_prefix("- "),
             HitRegion::FmtNumbered => self.toggle_line_prefix("1. "),
             HitRegion::FmtChecklist => self.toggle_line_prefix("- [ ] "),
@@ -7626,7 +7845,6 @@ impl WindowState {
                     kind: ContextMenuKind::NoteCard(idx),
                     items: vec![
                         ContextMenuItem { action_id: "open", label: "Open Note", shortcut: "", danger: false },
-                        ContextMenuItem { action_id: "sticky_desktop", label: "Stick to Desktop", shortcut: "Ctrl+Alt+D", danger: false },
                         ContextMenuItem { action_id: "pin", label: if n.pinned { "Unpin Note" } else { "Pin Note" }, shortcut: "", danger: false },
                         ContextMenuItem { action_id: "export_pdf", label: "Export as PDF…", shortcut: "", danger: false },
                         ContextMenuItem { action_id: "trash", label: if n.trashed { "Restore Note" } else { "Move to Trash" }, shortcut: "", danger: !n.trashed },
@@ -7767,12 +7985,6 @@ impl WindowState {
         match kind {
             ContextMenuKind::NoteCard(card_i) => match item.action_id {
                 "open" => self.handle_ui_action(HitRegion::VaultCard(card_i), 0.0, 0.0),
-                "sticky_desktop" => {
-                    if let Some(n) = self.ui.vault.notes.get(card_i).cloned() {
-                        let body = std::fs::read_to_string(&n.abs_path).unwrap_or_default();
-                        self.open_desktop_sticky_for_note(Some(n.abs_path), n.title, body);
-                    }
-                }
                 "pin" => self.handle_ui_action(HitRegion::VaultCardPin(card_i), 0.0, 0.0),
                 "export_pdf" => {
                     if let Some(n) = self.ui.vault.notes.get(card_i).cloned() {
@@ -8162,80 +8374,6 @@ impl WindowState {
         self.insert_user_text(&tpl);
     }
 
-    fn open_desktop_sticky_for_active(&mut self) {
-        let tab_idx = self.editing_tab_idx();
-        let len_bytes = self.tabs[tab_idx].engine.len_bytes();
-        if len_bytes > 2 * 1024 * 1024 {
-            self.show_toast("Note too large for desktop sticky (>2 MB)");
-            return;
-        }
-        let (path_opt, title, body) = {
-            let t = &self.tabs[tab_idx];
-            (t.path.clone(), t.title.clone(), t.engine.slice_to_string(0, len_bytes))
-        };
-        if let Some(ref p) = path_opt {
-            if self.tabs[tab_idx].is_dirty() {
-                self.save_tab_to_path(tab_idx, p);
-            }
-        }
-        self.open_desktop_sticky_for_note(path_opt, title, body);
-    }
-
-    fn open_desktop_sticky_for_note(&mut self, abs_path: Option<PathBuf>, title: String, initial_body: String) {
-        let file_path = abs_path.unwrap_or_else(|| {
-            let p = default_sticky_note_path(&self.vault.vault_root);
-            let _ = slate_core::save_file_atomic(&p, &initial_body);
-            p
-        });
-        let display_title = title.trim_end_matches(".md").trim_end_matches(".txt").to_owned();
-        match self.sticky_wins.open_note(self.hwnd, file_path, display_title, initial_body) {
-            Ok(_) => {
-                self.ensure_tray_icon();
-                self.persist_sticky_notes();
-                let _ = self.refresh_vault(false);
-                self.show_toast("Pinned to Desktop (stays open when window closes)");
-            }
-            Err(e) => self.show_toast(e),
-        }
-    }
-
-    fn create_new_desktop_sticky(&mut self) {
-        let p = default_sticky_note_path(&self.vault.vault_root);
-        let title = p
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Sticky Note")
-            .to_owned();
-        let _ = slate_core::save_file_atomic(&p, "");
-        self.open_desktop_sticky_for_note(Some(p), title, String::new());
-    }
-
-    fn restore_saved_stickies(&mut self) {
-        let items = load_saved_stickies(&self.paths.sticky_file);
-        for item in items {
-            let p = PathBuf::from(&item.file_path);
-            if !p.exists() {
-                continue;
-            }
-            let Ok(body) = std::fs::read_to_string(&p) else {
-                continue;
-            };
-            let _ = self.sticky_wins.open_note_with_opts(
-                self.hwnd,
-                p,
-                item.title.clone(),
-                body,
-                Some(&item),
-                false,
-            );
-        }
-    }
-
-    fn persist_sticky_notes(&mut self) {
-        let snap = self.sticky_wins.snapshot();
-        save_saved_stickies(&self.paths.sticky_file, &snap);
-    }
-
     fn show_and_focus_main_window(&mut self) {
         unsafe {
             let cmd = if IsZoomed(self.hwnd).as_bool() {
@@ -8255,88 +8393,7 @@ impl WindowState {
         self.request_redraw();
     }
 
-    fn ensure_tray_icon(&mut self) {
-        if self.tray_added {
-            return;
-        }
-        let mut nid = NOTIFYICONDATAW::default();
-        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-        nid.hWnd = self.hwnd;
-        nid.uID = 1;
-        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-        nid.uCallbackMessage = WM_APP_TRAY;
-        nid.hIcon = self.tray_icon;
-        let tip = "Raeen Notes — Desktop Stickies";
-        for (i, ch) in tip.encode_utf16().take(nid.szTip.len() - 1).enumerate() {
-            nid.szTip[i] = ch;
-        }
-        if unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool() {
-            self.tray_added = true;
-        }
-    }
-
-    fn remove_tray_icon(&mut self) {
-        if !self.tray_added {
-            return;
-        }
-        let mut nid = NOTIFYICONDATAW::default();
-        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-        nid.hWnd = self.hwnd;
-        nid.uID = 1;
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
-        }
-        self.tray_added = false;
-    }
-
-    fn show_tray_context_menu(&mut self) {
-        let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
-            return;
-        };
-        let has_stickies = self.sticky_wins.has_open();
-        unsafe {
-            let _ = AppendMenuW(menu, MF_STRING, 1, w!("Open Raeen Notes"));
-            let _ = AppendMenuW(menu, MF_STRING, 2, w!("New Desktop Sticky Note"));
-            if has_stickies {
-                let _ = AppendMenuW(menu, MF_STRING, 3, w!("Pin All Stickies on Top"));
-                let _ = AppendMenuW(menu, MF_STRING, 4, w!("Send Stickies to Wallpaper"));
-            }
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, 5, w!("Exit Raeen Notes"));
-
-            let _ = SetForegroundWindow(self.hwnd);
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let cmd = TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_NONOTIFY,
-                pt.x,
-                pt.y,
-                Some(0),
-                self.hwnd,
-                None,
-            );
-            let _ = DestroyMenu(menu);
-            let _ = PostMessageW(Some(self.hwnd), 0, WPARAM(0), LPARAM(0));
-            match cmd.0 {
-                1 => self.show_and_focus_main_window(),
-                2 => self.create_new_desktop_sticky(),
-                3 => {
-                    self.sticky_wins.set_all_topmost(true);
-                    self.persist_sticky_notes();
-                }
-                4 => {
-                    self.sticky_wins.set_all_topmost(false);
-                    self.persist_sticky_notes();
-                }
-                5 => self.exit_entire_app(),
-                _ => {}
-            }
-        }
-    }
-
     fn exit_entire_app(&mut self) {
-        self.persist_sticky_notes();
         if self.anim_running {
             self.anim_running = false;
             set_winmm_timer_period(false);
@@ -8349,30 +8406,10 @@ impl WindowState {
             let _ = KillTimer(Some(self.hwnd), TIMER_VTABS_HOVER);
             let _ = ReleaseCapture();
         }
-        self.sticky_wins.close_all();
         self.persist_all_before_exit();
-        self.remove_tray_icon();
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }
-    }
-
-    fn on_sticky_saved(&mut self) {
-        let mut changed_paths = Vec::new();
-        for tab in &self.tabs {
-            if !tab.is_dirty() {
-                if let Some(ref p) = tab.path {
-                    if file_stamp(p) != tab.disk_stamp {
-                        changed_paths.push(p.clone());
-                    }
-                }
-            }
-        }
-        for p in changed_paths {
-            self.reload_tab_from_disk(&p);
-        }
-        let _ = self.refresh_vault(false);
-        self.request_redraw();
     }
 
     fn toggle_voice_memo(&mut self) {
