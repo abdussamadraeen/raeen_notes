@@ -4,6 +4,22 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+#[inline]
+pub(crate) fn parse_hex_color(s: &str) -> Option<D2D1_COLOR_F> {
+    let trimmed = s.trim();
+    if trimmed.len() == 7 && trimmed.starts_with('#') {
+        let val = u32::from_str_radix(&trimmed[1..], 16).ok()?;
+        Some(hex(val, 1.0))
+    } else {
+        None
+    }
+}
+
+#[inline]
+pub(crate) fn with_alpha(c: D2D1_COLOR_F, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F { r: c.r, g: c.g, b: c.b, a }
+}
+
 use slate_core::{
     frontmatter_body_start_line, parse_media_attrs, parse_media_embed, split_align_comment,
     strip_inline_rich, table_col_alignments, MediaAlign, RichSpanStyle, SpanKind,
@@ -1095,7 +1111,7 @@ impl ScreenPainter {
 
         // Compute exact action-bar button anchors (fixes misaligned dropdown popovers!)
         let folder_lbl = crate::note_chrome::active_folder_label(active, vault_root);
-        let (text_style_btn, folder_btn, table_btn, insert_btn, style_btn, overflow_btn) = crate::note_chrome::layout_action_bar_anchors(
+        let (text_style_btn, text_color_btn, folder_btn, table_btn, insert_btn, style_btn, overflow_btn) = crate::note_chrome::layout_action_bar_anchors(
             vault_w,
             primary.x + primary.w,
             editor_top,
@@ -1134,6 +1150,7 @@ impl ScreenPainter {
             share_btn,
             theme_btn,
             text_style_btn,
+            text_color_btn,
             folder_btn,
             table_btn,
             insert_btn,
@@ -1490,6 +1507,7 @@ impl ScreenPainter {
         let sticky_ink_brush = unsafe { dc.CreateSolidColorBrush(&hex(0x2B2412, 1.0), None).ok() };
         let sticky_code_brush = unsafe { dc.CreateSolidColorBrush(&hex(0x78350F, 1.0), None).ok() };
         let sticky_link_brush = unsafe { dc.CreateSolidColorBrush(&hex(0x1D4ED8, 1.0), None).ok() };
+        let mut color_brush_cache: HashMap<String, ID2D1SolidColorBrush> = HashMap::new();
 
         let total_lines = tab.engine.line_count().max(1);
         let head_len = tab.engine.len_bytes().min(2048);
@@ -1520,7 +1538,7 @@ impl ScreenPainter {
 
         let dwrite = self.dwrite.clone();
         let mono_family_w = to_wide_str(&self.mono_family);
-        let build_styled_layout = |stripped: &StrippedRichText,
+        let mut build_styled_layout = |stripped: &StrippedRichText,
                                    fmt: Option<&IDWriteTextFormat>,
                                    max_w: f32,
                                    align: TextAlign,
@@ -1557,12 +1575,27 @@ impl ScreenPainter {
                                 RichSpanStyle::Italic => {
                                     let _ = l.SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range);
                                 }
+                                RichSpanStyle::Underline => {
+                                    let _ = l.SetUnderline(true, range);
+                                }
                                 RichSpanStyle::Strike => {
                                     let _ = l.SetStrikethrough(true, range);
                                     let _ = l.SetDrawingEffect(ink_muted, range);
                                 }
                                 RichSpanStyle::Highlight => {
                                     let _ = l.SetDrawingEffect(ink_text, range);
+                                }
+                                RichSpanStyle::Color => {
+                                    if let Some(ref hex_s) = sp.target {
+                                        if let Some(col) = parse_hex_color(hex_s) {
+                                            let key = hex_s.to_ascii_uppercase();
+                                            let br = color_brush_cache.entry(key).or_insert_with(|| {
+                                                dc.CreateSolidColorBrush(&col, None)
+                                                    .unwrap_or_else(|_| md_text_brush.clone())
+                                            });
+                                            let _ = l.SetDrawingEffect(&*br, range);
+                                        }
+                                    }
                                 }
                                 RichSpanStyle::Code => {
                                     let _ = l.SetFontFamilyName(PCWSTR(mono_family_w.as_ptr()), range);
@@ -6165,7 +6198,10 @@ mod tests {
             context_menu: Default::default(),
             pending_bold: false,
             pending_italic: false,
+            pending_underline: false,
+            pending_strike: false,
             pending_highlight: false,
+            pending_text_color: None,
             focus_mode: false,
             selecting: false,
             hover_sel_btn: None,

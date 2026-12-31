@@ -321,7 +321,10 @@ pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
         context_menu: ContextMenuState::default(),
         pending_bold: false,
         pending_italic: false,
+        pending_underline: false,
+        pending_strike: false,
         pending_highlight: false,
+        pending_text_color: None,
         focus_mode: false,
         selecting: false,
         hover_sel_btn: None,
@@ -1489,6 +1492,7 @@ impl WindowState {
             HitRegion::VaultCard(i) | HitRegion::VaultCardPin(i) | HitRegion::VaultCardTrash(i) => { self.ui.vault.hover_card = Some(i); IDC_ARROW }
             HitRegion::VaultFolderRow(i) | HitRegion::VaultFolderRename(i) | HitRegion::VaultFolderDelete(i) => { self.ui.vault.hover_folder = Some(i); IDC_ARROW }
             HitRegion::VaultNavView(v) => { self.ui.vault.hover_nav = Some(v); IDC_ARROW }
+            HitRegion::VaultDailyNote | HitRegion::VaultSearchScopeToggle => IDC_HAND,
             HitRegion::StickyHeading(_) | HitRegion::GutterFold(_) => IDC_HAND,
             HitRegion::VaultSearchBox | HitRegion::VaultTaskInput => IDC_IBEAM,
             HitRegion::EditorPane(0) if self.is_rich_active() => {
@@ -1585,6 +1589,9 @@ impl WindowState {
                     | HitRegion::ReopenClosedTab(_)
                     | HitRegion::FmtFolderBtn
                     | HitRegion::FmtTextStyleBtn
+                    | HitRegion::FmtTextColor
+                    | HitRegion::TextColorOption(_)
+                    | HitRegion::TemplateOption(_)
                     | HitRegion::FmtTable
                     | HitRegion::FmtInsertBtn
                     | HitRegion::ActionOverflowBtn
@@ -1628,6 +1635,7 @@ impl WindowState {
                     | HitRegion::VertTabsPin
                     | HitRegion::TitleSplitBtn
                     | HitRegion::VaultNavView(_)
+                    | HitRegion::VaultDailyNote
                     | HitRegion::VaultFolderRow(_)
                     | HitRegion::VaultCard(_)
                     | HitRegion::VaultNewNote
@@ -2082,6 +2090,7 @@ impl WindowState {
                 0x4D /* M */ => { self.run_command("clean_md"); return true; }
                 0x4E /* N */ => { self.run_command("vault_new"); return true; }
                 0x53 /* S */ => { self.toggle_split(); return true; }
+                0x54 /* T */ => { self.open_daily_note(); return true; }
                 0x56 /* V */ => { self.toggle_vertical_tabs(); return true; }
                 0x5A /* Z */ => { self.run_command("focus_mode"); return true; }
                 0x20 /* SPACE */ => { self.open_quick_capture_from_hotkey(); return true; }
@@ -2093,6 +2102,7 @@ impl WindowState {
                 VK_UP => { self.add_column_caret(false); return true; }
                 VK_DOWN => { self.add_column_caret(true); return true; }
                 VIRTUAL_KEY(0x45) /* E */ => { self.expand_selection(); return true; }
+                VIRTUAL_KEY(0x46) /* F */ => { self.run_smart_format(); return true; }
                 _ => {}
             }
         }
@@ -2109,6 +2119,7 @@ impl WindowState {
             match vk {
                 VK_UP => { self.move_current_line(false); return true; }
                 VK_DOWN => { self.move_current_line(true); return true; }
+                VIRTUAL_KEY(0x55) /* U */ if self.ui.overlay == OverlayKind::None => { self.soft_undo_cursor(); return true; }
                 VIRTUAL_KEY(0x5A) /* Z */ => { self.toggle_wrap(); return true; }
                 _ => {}
             }
@@ -2125,6 +2136,10 @@ impl WindowState {
                 }
                 0x49 /* I */ if self.ui.overlay == OverlayKind::None && self.active_tab().is_markdown => {
                     self.toggle_inline_wrap("*");
+                    return true;
+                }
+                0x55 /* U */ if self.ui.overlay == OverlayKind::None && self.active_tab().is_markdown => {
+                    self.toggle_inline_wrap_pair("<u>", "</u>");
                     return true;
                 }
                 0x4B /* K */ if !shift && self.ui.overlay == OverlayKind::None && self.active_tab().is_markdown => {
@@ -2290,7 +2305,6 @@ impl WindowState {
                     return true;
                 }
                 0x4A /* J */ if self.ui.overlay == OverlayKind::None => { self.join_selected_lines(); return true; }
-                0x55 /* U */ if self.ui.overlay == OverlayKind::None => { self.soft_undo_cursor(); return true; }
                 0xBF /* / */ if self.ui.overlay == OverlayKind::None => { self.toggle_comment(); return true; }
                 0xDB /* [ */ if shift && self.ui.overlay == OverlayKind::None => { self.toggle_fold_at_caret(); return true; }
                 0xDD /* ] */ if shift && self.ui.overlay == OverlayKind::None => { self.unfold_at_caret(); return true; }
@@ -2629,23 +2643,40 @@ impl WindowState {
     fn clear_pending_styles(&mut self) {
         self.ui.pending_bold = false;
         self.ui.pending_italic = false;
+        self.ui.pending_underline = false;
+        self.ui.pending_strike = false;
         self.ui.pending_highlight = false;
+        self.ui.pending_text_color = None;
     }
 
     fn insert_user_text(&mut self, text: &str) {
         if text.is_empty() || self.active_tab().read_only { return; }
         self.ui.selected_media_line = None;
-        let has_pending = self.ui.pending_bold || self.ui.pending_italic || self.ui.pending_highlight;
+        let has_pending = self.ui.pending_bold
+            || self.ui.pending_italic
+            || self.ui.pending_underline
+            || self.ui.pending_strike
+            || self.ui.pending_highlight
+            || self.ui.pending_text_color.is_some();
         let is_word_char = text.chars().all(|c| !c.is_whitespace());
         if has_pending && self.is_rich_active() && self.active_tab().extra_carets.is_empty() && !self.active_tab().has_selection() {
             if is_word_char {
                 let pb = self.ui.pending_bold;
                 let pi = self.ui.pending_italic;
+                let pu = self.ui.pending_underline;
+                let ps = self.ui.pending_strike;
                 let ph = self.ui.pending_highlight;
+                let pc = self.ui.pending_text_color.clone();
                 self.clear_pending_styles();
                 let mut pre = String::new();
                 let mut suf = String::new();
+                if let Some(hex) = pc {
+                    pre.push_str(&format!("<span style=\"color:{hex}\">"));
+                    suf.insert_str(0, "</span>");
+                }
                 if ph { pre.push_str("=="); suf.insert_str(0, "=="); }
+                if ps { pre.push_str("~~"); suf.insert_str(0, "~~"); }
+                if pu { pre.push_str("<u>"); suf.insert_str(0, "</u>"); }
                 if pb { pre.push_str("**"); suf.insert_str(0, "**"); }
                 if pi { pre.push('*'); suf.insert(0, '*'); }
                 let wrapped = format!("{pre}{text}{suf}");
@@ -4354,9 +4385,126 @@ impl WindowState {
                     "**" => self.ui.pending_bold = !self.ui.pending_bold,
                     "*" => self.ui.pending_italic = !self.ui.pending_italic,
                     "==" => self.ui.pending_highlight = !self.ui.pending_highlight,
+                    "~~" => self.ui.pending_strike = !self.ui.pending_strike,
                     _ => {}
                 }
             }
+            self.reset_caret_blink();
+        }
+        self.request_redraw();
+    }
+
+    fn toggle_inline_wrap_pair(&mut self, open: &str, close: &str) {
+        let tab = self.active_tab_mut();
+        if tab.read_only { return; }
+        let olen = open.len();
+        let clen = close.len();
+        let range = if let Some((s, e)) = tab.selection_range() {
+            Some((s, e))
+        } else {
+            let (line_idx, col_b) = tab.engine.byte_to_line_col(tab.cursor);
+            let ls = tab.engine.line_start_byte(line_idx);
+            let line = tab.engine.line_text(line_idx);
+            if let Some((span_s, span_e)) = slate_core::enclosing_inline_pair(&line, col_b, open, close) {
+                Some((ls + span_s, ls + span_e))
+            } else {
+                let b = line.as_bytes();
+                let is_word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80;
+                let mut ws = col_b.min(b.len());
+                while ws > 0 && is_word(b[ws - 1]) { ws -= 1; }
+                let mut we = col_b.min(b.len());
+                while we < b.len() && is_word(b[we]) { we += 1; }
+                if we > ws { Some((ls + ws, ls + we)) } else { None }
+            }
+        };
+        if let Some((s, e)) = range {
+            let full = tab.engine.slice_to_string(0, tab.engine.len_bytes().min(2 * 1024 * 1024));
+            if e <= full.len() {
+                let (rs, re, rep, na, nc) = slate_core::toggle_inline_wrap_pair(&full, s, e, open, close);
+                let _ = tab.engine.replace(rs, re, &rep);
+                tab.anchor = na;
+                tab.cursor = nc;
+            } else {
+                let sel = tab.engine.slice_to_string(s, e);
+                let wrapped = format!("{open}{sel}{close}");
+                let end = tab.engine.replace(s, e, &wrapped);
+                tab.anchor = s + olen;
+                tab.cursor = end - clen;
+            }
+            tab.revision += 1;
+            tab.history.record(tab.engine.clone(), tab.cursor, tab.anchor, "Format", CoalesceKind::None);
+            self.ensure_caret_visible();
+            self.reset_caret_blink();
+            self.arm_wal_timer();
+        } else {
+            let (line_idx, col_b) = tab.engine.byte_to_line_col(tab.cursor);
+            let line = tab.engine.line_text(line_idx);
+            if col_b + clen <= line.len() && line.get(col_b..col_b + clen) == Some(close) {
+                tab.cursor += clen;
+                tab.anchor = tab.cursor;
+            } else if open == "<u>" {
+                self.ui.pending_underline = !self.ui.pending_underline;
+            }
+            self.reset_caret_blink();
+        }
+        self.request_redraw();
+    }
+
+    fn apply_text_color(&mut self, color_hex: Option<&str>) {
+        let tab = self.active_tab_mut();
+        if tab.read_only { return; }
+        let range = if let Some((s, e)) = tab.selection_range() {
+            Some((s, e))
+        } else {
+            let (line_idx, col_b) = tab.engine.byte_to_line_col(tab.cursor);
+            let ls = tab.engine.line_start_byte(line_idx);
+            let line = tab.engine.line_text(line_idx);
+            if let Some((span_s, span_e, _, _)) = slate_core::enclosing_color_span(&line, col_b) {
+                Some((ls + span_s, ls + span_e))
+            } else {
+                let b = line.as_bytes();
+                let is_word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80;
+                let mut ws = col_b.min(b.len());
+                while ws > 0 && is_word(b[ws - 1]) { ws -= 1; }
+                let mut we = col_b.min(b.len());
+                while we < b.len() && is_word(b[we]) { we += 1; }
+                if we > ws { Some((ls + ws, ls + we)) } else { None }
+            }
+        };
+        if let Some((s, e)) = range {
+            let sel = tab.engine.slice_to_string(s, e);
+            let inner = if let Some((open_len, _)) = slate_core::parse_color_span_open(&sel) {
+                if sel.ends_with("</span>") && sel.len() >= open_len + 7 {
+                    sel[open_len..sel.len() - 7].to_owned()
+                } else {
+                    sel
+                }
+            } else {
+                sel
+            };
+            let (rs, re, rep, na, nc) = match color_hex {
+                Some(hex) => {
+                    let open = format!("<span style=\"color:{hex}\">");
+                    let olen = open.len();
+                    let w = format!("{open}{inner}</span>");
+                    let wlen = w.len();
+                    (s, e, w, s + olen, s + wlen - 7)
+                }
+                None => {
+                    let len = inner.len();
+                    (s, e, inner, s, s + len)
+                }
+            };
+            let _ = tab.engine.replace(rs, re, &rep);
+            tab.anchor = na;
+            tab.cursor = nc;
+            tab.revision += 1;
+            tab.history.record(tab.engine.clone(), tab.cursor, tab.anchor, "Text Color", CoalesceKind::None);
+            self.ensure_caret_visible();
+            self.reset_caret_blink();
+            self.arm_wal_timer();
+        } else {
+            self.ui.pending_text_color = color_hex.map(str::to_owned);
             self.reset_caret_blink();
         }
         self.request_redraw();
@@ -4451,6 +4599,13 @@ impl WindowState {
                 if let Some((ss, ee)) = slate_core::enclosing_inline_span(&line, col_b, mk) {
                     found = Some((ls + ss, ls + ee));
                     break;
+                }
+            }
+            if found.is_none() {
+                if let Some((ss, ee)) = slate_core::enclosing_inline_pair(&line, col_b, "<u>", "</u>") {
+                    found = Some((ls + ss, ls + ee));
+                } else if let Some((ss, ee, _, _)) = slate_core::enclosing_color_span(&line, col_b) {
+                    found = Some((ls + ss, ls + ee));
                 }
             }
             let Some(rng) = found else { return; };
@@ -6070,7 +6225,42 @@ impl WindowState {
             "align_center" => self.set_paragraph_alignment(TextAlign::Center),
             "align_right" => self.set_paragraph_alignment(TextAlign::Right),
             "align_justify" => self.set_paragraph_alignment(TextAlign::Justify),
+            "undo" => self.undo(),
+            "redo" => self.redo(),
+            "toggle_underline" => self.toggle_inline_wrap_pair("<u>", "</u>"),
+            "toggle_strike" => self.toggle_inline_wrap("~~"),
+            "text_color" => {
+                self.ui.popover = if self.ui.popover == PopoverKind::TextColorMenu {
+                    PopoverKind::None
+                } else {
+                    PopoverKind::TextColorMenu
+                };
+                self.request_redraw();
+            }
+            "indent" => self.handle_tab(false),
+            "outdent" => self.handle_tab(true),
             "clear_format" => self.clear_inline_formatting(),
+            "smart_format" => self.run_smart_format(),
+            "daily_note" => self.open_daily_note(),
+            "rollover_tasks" => self.rollover_tasks_today(),
+            "new_from_template" => {
+                self.ui.vault.templates = self.vault.list_templates();
+                self.ui.popover = PopoverKind::TemplateMenu;
+                self.request_redraw();
+            }
+            "ocr_image" => {
+                let target_line = self.ui.selected_media_line.or_else(|| {
+                    let t = self.active_tab();
+                    let (li, _) = t.engine.byte_to_line_col(t.cursor);
+                    let lt = t.engine.line_text(li);
+                    parse_media_embed(lt.trim()).map(|_| li)
+                });
+                if let Some(li) = target_line {
+                    self.apply_image_action(li, ImageAction::Ocr);
+                } else {
+                    self.show_toast("Select an image first to run OCR");
+                }
+            }
             "toggle_split" => self.toggle_split(),
             "reopen_closed" => self.reopen_closed_tab(0),
             "new_folder" => self.open_new_folder_modal(),
@@ -6593,13 +6783,19 @@ impl WindowState {
         let tag_ref = self.ui.vault.tag_filter.as_deref();
 
         self.ui.vault.folders = self.vault.list_folders();
+        self.ui.vault.templates = self.vault.list_templates();
+        let scoped_folder = if self.ui.vault.search_in_folder && self.ui.vault.view == VaultView::Folder {
+            self.ui.vault.active_folder.as_deref()
+        } else {
+            None
+        };
         self.ui.vault.notes = if self.ui.vault.view == VaultView::Locked {
             self.vault.list_locked_notes()
         } else if self.ui.vault.search_query.trim().is_empty() {
             self.vault.list_notes_in_folder(folder_ref, pinned_only, trashed_only, tag_ref, 400)
         } else {
             self.vault
-                .search_hybrid(&self.ui.vault.search_query, tag_ref, trashed_only, 300)
+                .search_hybrid_in_folder(&self.ui.vault.search_query, scoped_folder, tag_ref, trashed_only, 300)
                 .into_iter()
                 .map(|h| h.note)
                 .collect()
@@ -6634,6 +6830,107 @@ impl WindowState {
         if self.ui.vault.view == VaultView::Tasks { self.ui.vault.view = VaultView::AllNotes; }
         self.painter.invalidate_cache();
         self.request_redraw();
+    }
+
+    fn run_smart_format(&mut self) {
+        let tab = self.active_tab_mut();
+        if tab.read_only || tab.pdf.is_some() { return; }
+        let len = tab.engine.len_bytes();
+        if len > 2 * 1024 * 1024 {
+            self.show_toast("Note too large for smart format (>2 MB)");
+            return;
+        }
+        let raw = tab.engine.slice_to_string(0, len);
+        let formatted = slate_core::smart_format_note(&raw);
+        if formatted == raw {
+            self.show_toast("Already cleanly formatted");
+            return;
+        }
+        let _ = tab.engine.replace(0, len, &formatted);
+        tab.cursor = tab.cursor.min(tab.engine.len_bytes());
+        tab.anchor = tab.cursor;
+        tab.revision += 1;
+        tab.history.record(tab.engine.clone(), tab.cursor, tab.anchor, "Smart Format", CoalesceKind::None);
+        self.ensure_caret_visible();
+        self.arm_wal_timer();
+        self.sync_window_title();
+        self.show_toast("Smart formatted note");
+        self.request_redraw();
+    }
+
+    fn open_daily_note(&mut self) {
+        let (y, m, d, _, _) = local_now_parts();
+        let date_iso = format!("{y:04}-{m:02}-{d:02}");
+        match self.vault.open_or_create_daily_note(&date_iso) {
+            Ok((path, created, rolled)) => {
+                let _ = self.refresh_vault(false);
+                self.open_vault_note(&path);
+                if created && rolled > 0 {
+                    self.show_toast(format!("Today's note ready ({rolled} tasks rolled over)"));
+                } else if created {
+                    self.show_toast(format!("Created Daily/{date_iso}.md"));
+                } else {
+                    self.show_toast(format!("Opened Daily/{date_iso}.md"));
+                }
+            }
+            Err(e) => self.show_toast(format!("Daily note failed: {e}")),
+        }
+    }
+
+    fn rollover_tasks_today(&mut self) {
+        let (y, m, d, _, _) = local_now_parts();
+        let date_iso = format!("{y:04}-{m:02}-{d:02}");
+        match self.vault.rollover_tasks_to_today(&date_iso) {
+            Ok((path, added)) => {
+                let _ = self.refresh_vault(false);
+                if self.tabs.iter().any(|t| t.path.as_deref() == Some(path.as_path())) {
+                    self.reload_tab_from_disk(&path);
+                }
+                self.open_vault_note(&path);
+                if added > 0 {
+                    self.show_toast(format!("Rolled over {added} unfinished task(s)"));
+                } else {
+                    self.show_toast("No new tasks to roll over");
+                }
+            }
+            Err(e) => self.show_toast(format!("Rollover failed: {e}")),
+        }
+    }
+
+    fn create_note_from_template(&mut self, slot: usize) {
+        let (y, m, d, _, _) = local_now_parts();
+        let date_iso = format!("{y:04}-{m:02}-{d:02}");
+        let folder = if self.ui.vault.view == VaultView::Folder {
+            self.ui.vault.active_folder.as_deref()
+        } else {
+            None
+        };
+        let (title, body) = match slot {
+            0 => {
+                self.open_daily_note();
+                return;
+            }
+            1 => (format!("Meeting {date_iso}"), slate_core::meeting_template(&date_iso)),
+            2 => (format!("Project Brief {date_iso}"), slate_core::project_brief_template()),
+            _ => {
+                let idx = slot - 3;
+                let Some((name, path)) = self.ui.vault.templates.get(idx).cloned() else {
+                    return;
+                };
+                let Ok(raw) = std::fs::read_to_string(&path) else {
+                    self.show_toast("Could not read template file");
+                    return;
+                };
+                let t = format!("{name} {date_iso}");
+                let expanded = slate_core::expand_template(&raw, &date_iso, &t);
+                (t, expanded)
+            }
+        };
+        if let Ok(path) = self.vault.create_note_in_folder(folder, &title, &body, None, CardColor::None, &[]) {
+            let _ = self.refresh_vault(false);
+            self.open_vault_note(&path);
+            self.show_toast(format!("Created from template: {title}"));
+        }
     }
 
     fn create_new_vault_note(&mut self) {
@@ -6912,15 +7209,25 @@ impl WindowState {
             HitRegion::ActionOverflowItem(slot) => {
                 self.ui.popover = PopoverKind::None;
                 match slot {
-                    0 => self.toggle_inline_wrap("**"),
-                    1 => self.set_paragraph_alignment(TextAlign::Left),
-                    2 => self.set_paragraph_alignment(TextAlign::Center),
-                    3 => self.set_paragraph_alignment(TextAlign::Right),
-                    4 => self.set_paragraph_alignment(TextAlign::Justify),
-                    5 => self.toggle_line_prefix("- [ ] "),
-                    6 => { self.ui.popover = PopoverKind::TablePicker; self.request_redraw(); }
-                    7 => { self.ui.popover = PopoverKind::InsertMenu; self.request_redraw(); }
-                    8 => { self.ui.popover = PopoverKind::NoteStyle; self.request_redraw(); }
+                    0 => self.run_smart_format(),
+                    1 => {
+                        self.ui.vault.templates = self.vault.list_templates();
+                        self.ui.popover = PopoverKind::TemplateMenu;
+                        self.request_redraw();
+                    }
+                    2 => {
+                        self.ui.popover = PopoverKind::TextColorMenu;
+                        self.request_redraw();
+                    }
+                    3 => self.clear_inline_formatting(),
+                    4 => self.set_paragraph_alignment(TextAlign::Left),
+                    5 => self.set_paragraph_alignment(TextAlign::Center),
+                    6 => self.set_paragraph_alignment(TextAlign::Right),
+                    7 => self.set_paragraph_alignment(TextAlign::Justify),
+                    8 => self.toggle_line_prefix("- [ ] "),
+                    9 => { self.ui.popover = PopoverKind::TablePicker; self.request_redraw(); }
+                    10 => { self.ui.popover = PopoverKind::InsertMenu; self.request_redraw(); }
+                    11 => { self.ui.popover = PopoverKind::NoteStyle; self.request_redraw(); }
                     _ => {
                         let _ = self.vault.sync_vault(true);
                         self.ui.vault.folders = self.vault.list_folders();
@@ -6930,9 +7237,40 @@ impl WindowState {
                     }
                 }
             }
+            HitRegion::FmtUndo => self.undo(),
+            HitRegion::FmtRedo => self.redo(),
             HitRegion::FmtBold => self.toggle_inline_wrap("**"),
             HitRegion::FmtItalic => self.toggle_inline_wrap("*"),
+            HitRegion::FmtUnderline => self.toggle_inline_wrap_pair("<u>", "</u>"),
+            HitRegion::FmtStrike => self.toggle_inline_wrap("~~"),
             HitRegion::FmtHighlight => self.toggle_inline_wrap("=="),
+            HitRegion::FmtTextColor => {
+                self.ui.popover = if self.ui.popover == PopoverKind::TextColorMenu {
+                    PopoverKind::None
+                } else {
+                    PopoverKind::TextColorMenu
+                };
+                self.request_redraw();
+            }
+            HitRegion::TextColorOption(idx) => {
+                self.ui.popover = PopoverKind::None;
+                let hex = crate::editor_state::TEXT_COLOR_PALETTE.get(idx).map(|&(_, h)| h);
+                self.apply_text_color(hex);
+            }
+            HitRegion::FmtClearFormat => self.clear_inline_formatting(),
+            HitRegion::FmtOutdent => self.handle_tab(true),
+            HitRegion::FmtIndent => self.handle_tab(false),
+            HitRegion::FmtSmartFormat => self.run_smart_format(),
+            HitRegion::TemplateOption(slot) => {
+                self.ui.popover = PopoverKind::None;
+                self.create_note_from_template(slot);
+            }
+            HitRegion::VaultDailyNote => self.open_daily_note(),
+            HitRegion::VaultSearchScopeToggle => {
+                self.ui.vault.search_in_folder = !self.ui.vault.search_in_folder;
+                let _ = self.refresh_vault(false);
+                self.request_redraw();
+            }
             HitRegion::FmtAlignLeft => self.set_paragraph_alignment(TextAlign::Left),
             HitRegion::FmtAlignCenter => self.set_paragraph_alignment(TextAlign::Center),
             HitRegion::FmtAlignRight => self.set_paragraph_alignment(TextAlign::Right),

@@ -8,8 +8,10 @@ use crate::vault_meta::{
 pub enum RichSpanStyle {
     Bold,
     Italic,
+    Underline,
     Strike,
     Highlight,
+    Color,
     Code,
     Link,
 }
@@ -19,12 +21,47 @@ impl RichSpanStyle {
         match self {
             Self::Bold => "bold",
             Self::Italic => "italic",
+            Self::Underline => "underline",
             Self::Strike => "strike",
             Self::Highlight => "highlight",
+            Self::Color => "color",
             Self::Code => "code",
             Self::Link => "link",
         }
     }
+}
+
+/// Parses an exact `<span style="color:#RRGGBB">` opening tag (case-insensitive hex,
+/// optional trailing `;` and spaces) returning `(open_tag_byte_len, "#RRGGBB")`.
+pub fn parse_color_span_open(s: &str) -> Option<(usize, String)> {
+    let prefix = "<span style=\"color:";
+    if s.len() < prefix.len() + 9 {
+        return None;
+    }
+    if !s.is_char_boundary(prefix.len()) || !s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    let rest = &s[prefix.len()..];
+    let rest_trim = rest.trim_start_matches(' ');
+    let lead_ws = rest.len() - rest_trim.len();
+    if rest_trim.len() < 9 || !rest_trim.starts_with('#') {
+        return None;
+    }
+    let hex_bytes = &rest_trim.as_bytes()[1..7];
+    if !hex_bytes.iter().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let tail = &rest_trim[7..];
+    let after_semi = tail.trim_start_matches(' ');
+    let after_semi = after_semi.strip_prefix(';').unwrap_or(after_semi);
+    let after_ws = after_semi.trim_start_matches(' ');
+    let close = after_ws.strip_prefix("\">")?;
+    let consumed = s.len() - close.len();
+    if lead_ws > 8 || consumed > 64 {
+        return None;
+    }
+    let hex_upper = std::str::from_utf8(hex_bytes).ok()?.to_ascii_uppercase();
+    Some((consumed, format!("#{hex_upper}")))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -418,6 +455,58 @@ pub fn strip_inline_rich(raw: &str, trim_prefix_bytes: usize) -> StrippedRichTex
                 }
             }
         }
+        // <u>underline</u>
+        if raw_bytes[i..].starts_with(b"<u>") || raw_bytes[i..].starts_with(b"<U>") {
+            if let Some(rel_end) = vis_raw[i + 3..].find("</u>").or_else(|| vis_raw[i + 3..].find("</U>")) {
+                if rel_end == 0 {
+                    skip_u16(7, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
+                    i += 7;
+                    continue;
+                }
+                skip_u16(3, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
+                let start_d = disp_u16_idx as u32;
+                for ch in vis_raw[i + 3..i + 3 + rel_end].chars() {
+                    push_char(ch, &mut raw_u16_idx, &mut disp_u16_idx, &mut display, &mut raw_to_disp_u16, &mut disp_to_raw_u16);
+                }
+                spans.push(RichSpan {
+                    start_u16: start_d,
+                    len_u16: (disp_u16_idx as u32).saturating_sub(start_d),
+                    style: RichSpanStyle::Underline,
+                    target: None,
+                });
+                skip_u16(4, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
+                i += 3 + rel_end + 4;
+                continue;
+            }
+        }
+        // <span style="color:#RRGGBB">text</span>
+        if raw_bytes[i] == b'<' {
+            if let Some((open_len, color_hex)) = parse_color_span_open(&vis_raw[i..]) {
+                let inner_start = i + open_len;
+                if let Some(rel_end) = vis_raw[inner_start..].find("</span>") {
+                    let open_u16 = vis_raw[i..inner_start].encode_utf16().count();
+                    if rel_end == 0 {
+                        skip_u16(open_u16 + 7, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
+                        i = inner_start + 7;
+                        continue;
+                    }
+                    skip_u16(open_u16, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
+                    let start_d = disp_u16_idx as u32;
+                    for ch in vis_raw[inner_start..inner_start + rel_end].chars() {
+                        push_char(ch, &mut raw_u16_idx, &mut disp_u16_idx, &mut display, &mut raw_to_disp_u16, &mut disp_to_raw_u16);
+                    }
+                    spans.push(RichSpan {
+                        start_u16: start_d,
+                        len_u16: (disp_u16_idx as u32).saturating_sub(start_d),
+                        style: RichSpanStyle::Color,
+                        target: Some(color_hex),
+                    });
+                    skip_u16(7, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
+                    i = inner_start + rel_end + 7;
+                    continue;
+                }
+            }
+        }
         // ~~strikethrough~~
         if raw_bytes[i..].starts_with(b"~~") {
             if let Some(rel_end) = vis_raw[i + 2..].find("~~") {
@@ -656,6 +745,24 @@ pub fn clean_markdown_text(raw: &str, strip_leading_markers: bool) -> String {
                     i = url_start + end + 1;
                     continue;
                 }
+            }
+        }
+        if bytes[i..].starts_with(b"<u>") || bytes[i..].starts_with(b"<U>") {
+            i += 3;
+            continue;
+        }
+        if bytes[i..].starts_with(b"</u>") || bytes[i..].starts_with(b"</U>") {
+            i += 4;
+            continue;
+        }
+        if bytes[i..].starts_with(b"</span>") || bytes[i..].starts_with(b"</SPAN>") {
+            i += 7;
+            continue;
+        }
+        if bytes[i] == b'<' {
+            if let Some((open_len, _)) = parse_color_span_open(&s[i..]) {
+                i += open_len;
+                continue;
             }
         }
         if bytes[i..].starts_with(b"**")
@@ -957,12 +1064,13 @@ pub fn parse_rich_doc(markdown: &str) -> RichDocument {
 }
 
 /// Computes the exact replacement when toggling `**bold**`, `*italic*`, `==highlight==`, etc.
-/// Properly unwraps outer markers around the selection to prevent `****double wrapping****`.
-pub fn toggle_inline_wrap_text(
+/// Properly unwraps outer asymmetric/symmetric markers around the selection to prevent double wrapping.
+pub fn toggle_inline_wrap_pair(
     full_text: &str,
     sel_start_b: usize,
     sel_end_b: usize,
-    marker: &str,
+    open: &str,
+    close: &str,
 ) -> (usize, usize, String, usize, usize) {
     let mut s = sel_start_b.min(sel_end_b).min(full_text.len());
     let mut e = sel_start_b.max(sel_end_b).min(full_text.len());
@@ -972,30 +1080,41 @@ pub fn toggle_inline_wrap_text(
     while e < full_text.len() && !full_text.is_char_boundary(e) {
         e += 1;
     }
-    let mlen = marker.len();
+    let olen = open.len();
+    let clen = close.len();
     if s == e {
-        return (s, s, format!("{marker}{marker}"), s + mlen, s + mlen);
+        return (s, s, format!("{open}{close}"), s + olen, s + olen);
     }
     let sel = &full_text[s..e];
-    let outer = s >= mlen
-        && e + mlen <= full_text.len()
-        && full_text.is_char_boundary(s - mlen)
-        && full_text.is_char_boundary(e + mlen)
-        && &full_text[s - mlen..s] == marker
-        && &full_text[e..e + mlen] == marker;
+    let outer = s >= olen
+        && e + clen <= full_text.len()
+        && full_text.is_char_boundary(s - olen)
+        && full_text.is_char_boundary(e + clen)
+        && &full_text[s - olen..s] == open
+        && &full_text[e..e + clen] == close;
     if outer {
         let rep = sel.to_owned();
         let len = rep.len();
-        (s - mlen, e + mlen, rep, s - mlen, s - mlen + len)
-    } else if sel.starts_with(marker) && sel.ends_with(marker) && sel.len() >= mlen * 2 {
-        let rep = sel[mlen..sel.len() - mlen].to_owned();
+        (s - olen, e + clen, rep, s - olen, s - olen + len)
+    } else if sel.starts_with(open) && sel.ends_with(close) && sel.len() >= olen + clen {
+        let rep = sel[olen..sel.len() - clen].to_owned();
         let len = rep.len();
         (s, e, rep, s, s + len)
     } else {
-        let rep = format!("{marker}{sel}{marker}");
+        let rep = format!("{open}{sel}{close}");
         let len = rep.len();
-        (s, e, rep, s + mlen, s + len - mlen)
+        (s, e, rep, s + olen, s + len - clen)
     }
+}
+
+/// Properly unwraps outer markers around the selection to prevent `****double wrapping****`.
+pub fn toggle_inline_wrap_text(
+    full_text: &str,
+    sel_start_b: usize,
+    sel_end_b: usize,
+    marker: &str,
+) -> (usize, usize, String, usize, usize) {
+    toggle_inline_wrap_pair(full_text, sel_start_b, sel_end_b, marker, marker)
 }
 
 /// Smart Enter continuation identical across Windows and Android (`None` = exit empty list item).
@@ -1075,6 +1194,70 @@ pub fn enclosing_inline_span(line: &str, col_b: usize, marker: &str) -> Option<(
     None
 }
 
+/// If `col_b` lies inside a balanced asymmetric inline span (`<u>...</u>`), returns its outer
+/// byte range `(span_start_b, span_end_b)` on `line`.
+pub fn enclosing_inline_pair(line: &str, col_b: usize, open: &str, close: &str) -> Option<(usize, usize)> {
+    if open == close {
+        return enclosing_inline_span(line, col_b, open);
+    }
+    let c = col_b.min(line.len());
+    let olen = open.len();
+    let clen = close.len();
+    if olen == 0 || clen == 0 {
+        return None;
+    }
+    let mut i = 0usize;
+    while i + olen <= line.len() {
+        if line.as_bytes()[i..].starts_with(open.as_bytes()) {
+            let inner_start = i + olen;
+            if let Some(rel) = line[inner_start..].find(close) {
+                let close_start = inner_start + rel;
+                let close_end = close_start + clen;
+                if c >= inner_start && c <= close_start {
+                    return Some((i, close_end));
+                }
+                i = close_end;
+                continue;
+            }
+        }
+        if let Some(ch) = line[i..].chars().next() {
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+/// If `col_b` lies inside `<span style="color:#RRGGBB">...</span>`, returns
+/// `(outer_start_b, outer_end_b, open_tag_len, "#RRGGBB")`.
+pub fn enclosing_color_span(line: &str, col_b: usize) -> Option<(usize, usize, usize, String)> {
+    let c = col_b.min(line.len());
+    let mut i = 0usize;
+    while i < line.len() {
+        if line.as_bytes()[i] == b'<' {
+            if let Some((open_len, hex)) = parse_color_span_open(&line[i..]) {
+                let inner_start = i + open_len;
+                if let Some(rel) = line[inner_start..].find("</span>") {
+                    let close_start = inner_start + rel;
+                    let close_end = close_start + 7;
+                    if c >= inner_start && c <= close_start {
+                        return Some((i, close_end, open_len, hex));
+                    }
+                    i = close_end;
+                    continue;
+                }
+            }
+        }
+        if let Some(ch) = line[i..].chars().next() {
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    None
+}
+
 /// Detects whether `col_b` sits inside balanced `**bold**`, `*italic*`, or `==highlight==`
 /// (including empty `**|**`, `*|*`, or `==|==` immediately after toggling formatting).
 pub fn inline_styles_at_cursor(line: &str, col_b: usize) -> (bool, bool, bool) {
@@ -1082,6 +1265,15 @@ pub fn inline_styles_at_cursor(line: &str, col_b: usize) -> (bool, bool, bool) {
         enclosing_inline_span(line, col_b, "**").is_some(),
         enclosing_inline_span(line, col_b, "*").is_some(),
         enclosing_inline_span(line, col_b, "==").is_some(),
+    )
+}
+
+/// Detects whether `col_b` sits inside `<u>underline</u>`, `~~strike~~`, or `<span style="color:#RRGGBB">`.
+pub fn inline_extra_styles_at_cursor(line: &str, col_b: usize) -> (bool, bool, Option<String>) {
+    (
+        enclosing_inline_pair(line, col_b, "<u>", "</u>").is_some(),
+        enclosing_inline_span(line, col_b, "~~").is_some(),
+        enclosing_color_span(line, col_b).map(|(_, _, _, hex)| hex),
     )
 }
 
@@ -1125,6 +1317,14 @@ pub fn inline_close_advance(line: &str, col_b: usize) -> usize {
             cur += 1;
         } else if rest.starts_with('`') && count_unmatched_marker(before, "`") % 2 == 1 {
             cur += 1;
+        } else if rest.starts_with("</u>")
+            && before.matches("<u>").count() > before.matches("</u>").count()
+        {
+            cur += 4;
+        } else if rest.starts_with("</span>")
+            && before.matches("<span style=\"color:").count() > before.matches("</span>").count()
+        {
+            cur += 7;
         } else {
             break;
         }

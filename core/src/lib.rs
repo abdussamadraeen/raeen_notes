@@ -22,9 +22,9 @@ pub mod vector_search;
 
 pub use ai_format::smart_format_note;
 pub use commands::{
-    commands_registry_json, fuzzy_match_utf16, meeting_template, project_brief_template,
-    slash_expansion, PaletteCommandSpec, SlashOptionSpec, PALETTE_SPECS, SLASH_COMMANDS,
-    TABLE_TEMPLATE_3X3,
+    build_daily_note_content, commands_registry_json, expand_template, extract_unfinished_tasks,
+    fuzzy_match_utf16, meeting_template, project_brief_template, slash_expansion,
+    PaletteCommandSpec, SlashOptionSpec, PALETTE_SPECS, SLASH_COMMANDS, TABLE_TEMPLATE_3X3,
 };
 pub use diff_engine::{diff_engines, myers_line_diff, DiffKind, DiffRow};
 pub use display_map::{detect_fold_region, DisplayMap, FoldKind, FoldRegion};
@@ -43,15 +43,16 @@ pub use merge_diff::{merge_three_way, MergeResult};
 pub use mindmap::{parse_outline_tree, MindMapEdge, MindMapLayout, MindMapNode};
 pub use rich_doc::{
     auto_detect_indent_unit, auto_pair_action, build_markdown_table, clean_markdown_text,
-    comment_token_for_path, delete_duplicate_lines_smart, enclosing_inline_span,
-    expand_selection_range, extract_outline_headings, find_matching_bracket,
-    inline_close_advance, inline_styles_at_cursor, is_table_separator, join_lines_smart,
+    comment_token_for_path, delete_duplicate_lines_smart, enclosing_color_span,
+    enclosing_inline_pair, enclosing_inline_span, expand_selection_range, extract_outline_headings,
+    find_matching_bracket, inline_close_advance, inline_extra_styles_at_cursor,
+    inline_styles_at_cursor, is_table_separator, join_lines_smart, parse_color_span_open,
     parse_numbered_prefix, parse_rich_doc, renumber_numbered_list_lines, rich_doc_to_json,
     rich_link_at_line_byte, set_line_alignment, set_table_col_alignment,
     should_delete_empty_pair, smart_code_newline_plan, smart_enter_continuation, sort_lines_smart,
     split_align_comment, split_table_cell_ranges, sticky_heading_trail, strip_inline_rich,
-    table_col_alignments, table_modify_row_col, toggle_comments_lines, toggle_inline_wrap_text,
-    transform_text_case, trim_trailing_ws_lines, AutoPairOutcome, CaseTransform, OutlineHeading,
+    table_col_alignments, table_modify_row_col, toggle_comments_lines, toggle_inline_wrap_pair,
+    toggle_inline_wrap_text, transform_text_case, trim_trailing_ws_lines, AutoPairOutcome, CaseTransform, OutlineHeading,
     RichBlock, RichBlockKind, RichDocument, RichSpan, RichSpanStyle, RichTableCell,
     StrippedRichText, TextAlign,
 };

@@ -242,8 +242,8 @@ fn layout_action_buttons(
     y: f32,
     folder_lbl: &str,
     voice_recording: bool,
-) -> (Vec<ActionBtn>, [f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4]) {
-    let mut btns = Vec::with_capacity(24);
+) -> (Vec<ActionBtn>, [f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4]) {
+    let mut btns = Vec::with_capacity(28);
     let by = y + 7.0;
     let bh = 30.0;
 
@@ -290,16 +290,36 @@ fn layout_action_buttons(
         });
     }
 
-    let mut lx = x0 + 12.0;
+    let mut lx = x0 + 10.0;
     let limit = rx - 6.0;
     let mut text_style_rect = [0.0; 4];
+    let mut text_color_rect = [0.0; 4];
     let mut table_rect = [0.0; 4];
     let mut insert_rect = [0.0; 4];
     let mut style_rect = [0.0; 4];
     let mut overflow_rect = [0.0; 4];
     let mut dropped_any = folder_rect[2] <= 0.0;
 
-    let ts_w = 74.0;
+    // Undo / Redo first (Word / Google Docs / Samsung Notes standard)
+    for (ico, reg, extra) in [
+        (IconKind::Undo, HitRegion::FmtUndo, 1.0f32),
+        (IconKind::Redo, HitRegion::FmtRedo, 6.0f32),
+    ] {
+        let bw = 22.0;
+        if lx + bw <= limit {
+            btns.push(ActionBtn {
+                rect: [lx, by, bw, bh],
+                region: reg,
+                label: "",
+                icon: Some(ico),
+            });
+            lx += bw + extra;
+        } else {
+            dropped_any = true;
+        }
+    }
+
+    let ts_w = 68.0;
     if lx + ts_w <= limit {
         text_style_rect = [lx, by, ts_w, bh];
         btns.push(ActionBtn {
@@ -313,26 +333,29 @@ fn layout_action_buttons(
         dropped_any = true;
     }
 
-    let fmt_items: [(&str, Option<IconKind>, f32, HitRegion); 13] = [
-        ("", Some(IconKind::Bold), 24.0, HitRegion::FmtBold),
-        ("", Some(IconKind::Italic), 24.0, HitRegion::FmtItalic),
-        ("", Some(IconKind::Highlighter), 25.0, HitRegion::FmtHighlight),
-        ("", Some(IconKind::AlignLeft), 22.0, HitRegion::FmtAlignLeft),
-        ("", Some(IconKind::AlignCenter), 22.0, HitRegion::FmtAlignCenter),
-        ("", Some(IconKind::AlignRight), 22.0, HitRegion::FmtAlignRight),
-        ("", Some(IconKind::AlignJustify), 22.0, HitRegion::FmtAlignJustify),
-        ("", Some(IconKind::Bullet), 24.0, HitRegion::FmtBullet),
-        ("", Some(IconKind::NumberedList), 24.0, HitRegion::FmtNumbered),
-        ("", Some(IconKind::Tasks), 24.0, HitRegion::FmtChecklist),
-        ("", Some(IconKind::Quote), 24.0, HitRegion::FmtQuote),
-        ("", Some(IconKind::Table), 24.0, HitRegion::FmtTable),
-        ("", Some(IconKind::Divider), 22.0, HitRegion::FmtDivider),
+    let fmt_items: [(&str, Option<IconKind>, f32, HitRegion); 20] = [
+        ("", Some(IconKind::Bold), 22.0, HitRegion::FmtBold),
+        ("", Some(IconKind::Italic), 22.0, HitRegion::FmtItalic),
+        ("", Some(IconKind::Underline), 22.0, HitRegion::FmtUnderline),
+        ("", Some(IconKind::Strikethrough), 22.0, HitRegion::FmtStrike),
+        ("", Some(IconKind::Highlighter), 23.0, HitRegion::FmtHighlight),
+        ("", Some(IconKind::TextColor), 23.0, HitRegion::FmtTextColor),
+        ("", Some(IconKind::ClearFormat), 22.0, HitRegion::FmtClearFormat),
+        ("", Some(IconKind::AlignLeft), 21.0, HitRegion::FmtAlignLeft),
+        ("", Some(IconKind::AlignCenter), 21.0, HitRegion::FmtAlignCenter),
+        ("", Some(IconKind::AlignRight), 21.0, HitRegion::FmtAlignRight),
+        ("", Some(IconKind::AlignJustify), 21.0, HitRegion::FmtAlignJustify),
+        ("", Some(IconKind::Bullet), 22.0, HitRegion::FmtBullet),
+        ("", Some(IconKind::NumberedList), 22.0, HitRegion::FmtNumbered),
+        ("", Some(IconKind::Tasks), 22.0, HitRegion::FmtChecklist),
+        ("", Some(IconKind::Outdent), 21.0, HitRegion::FmtOutdent),
+        ("", Some(IconKind::Indent), 21.0, HitRegion::FmtIndent),
+        ("", Some(IconKind::Quote), 22.0, HitRegion::FmtQuote),
+        ("", Some(IconKind::Table), 22.0, HitRegion::FmtTable),
+        ("", Some(IconKind::Divider), 21.0, HitRegion::FmtDivider),
+        ("", Some(IconKind::Sparkle), 22.0, HitRegion::FmtSmartFormat),
     ];
     for (lbl, ico, bw, reg) in fmt_items {
-        if lx + bw + 30.0 > limit && lx + bw > limit {
-            dropped_any = true;
-            break;
-        }
         if lx + bw > limit {
             dropped_any = true;
             break;
@@ -340,6 +363,8 @@ fn layout_action_buttons(
         let r = [lx, by, bw, bh];
         if reg == HitRegion::FmtTable {
             table_rect = r;
+        } else if reg == HitRegion::FmtTextColor {
+            text_color_rect = r;
         }
         btns.push(ActionBtn {
             rect: r,
@@ -347,13 +372,13 @@ fn layout_action_buttons(
             label: lbl,
             icon: ico,
         });
-        let extra_gap = if matches!(reg, HitRegion::FmtHighlight | HitRegion::FmtAlignJustify | HitRegion::FmtDivider) { 6.0 } else { 2.0 };
+        let extra_gap = if matches!(reg, HitRegion::FmtClearFormat | HitRegion::FmtAlignJustify | HitRegion::FmtSmartFormat) { 6.0 } else { 1.5 };
         lx += bw + extra_gap;
     }
 
-    lx += 4.0;
+    lx += 3.0;
     let ins_lbl = if voice_recording { "Stop Rec" } else { "Insert" };
-    let ins_w = if voice_recording { 88.0 } else { 60.0 };
+    let ins_w = if voice_recording { 84.0 } else { 58.0 };
     if lx + ins_w <= limit {
         insert_rect = [lx, by, ins_w, bh];
         btns.push(ActionBtn {
@@ -362,11 +387,11 @@ fn layout_action_buttons(
             label: ins_lbl,
             icon: Some(if voice_recording { IconKind::Stop } else { IconKind::Plus }),
         });
-        lx += ins_w + 4.0;
+        lx += ins_w + 3.0;
     } else {
         dropped_any = true;
     }
-    let sty_w = 64.0;
+    let sty_w = 56.0;
     if lx + sty_w <= limit {
         style_rect = [lx, by, sty_w, bh];
         btns.push(ActionBtn {
@@ -375,7 +400,7 @@ fn layout_action_buttons(
             label: "Style",
             icon: Some(IconKind::Palette),
         });
-        lx += sty_w + 4.0;
+        lx += sty_w + 3.0;
     } else {
         dropped_any = true;
     }
@@ -401,19 +426,19 @@ fn layout_action_buttons(
     }
 
     btns.extend(right_btns);
-    (btns, text_style_rect, folder_rect, table_rect, insert_rect, style_rect, overflow_rect)
+    (btns, text_style_rect, text_color_rect, folder_rect, table_rect, insert_rect, style_rect, overflow_rect)
 }
 
-/// Shared anchor geometry for `TextStyleMenu`, `MoveFolder`, `TablePicker`, `InsertMenu`, `NoteStyle`, and `ActionOverflow` popovers.
+/// Shared anchor geometry for `TextStyleMenu`, `TextColorMenu`, `MoveFolder`, `TablePicker`, `InsertMenu`, `NoteStyle`, and `ActionOverflow` popovers.
 pub(crate) fn layout_action_bar_anchors(
     x0: f32,
     x1: f32,
     y: f32,
     folder_lbl: &str,
     voice_recording: bool,
-) -> ([f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4]) {
-    let (_, ts, f, t, ins, sty, ov) = layout_action_buttons(x0, x1, y, folder_lbl, voice_recording);
-    (ts, f, t, ins, sty, ov)
+) -> ([f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4]) {
+    let (_, ts, tc, f, t, ins, sty, ov) = layout_action_buttons(x0, x1, y, folder_lbl, voice_recording);
+    (ts, tc, f, t, ins, sty, ov)
 }
 
 #[derive(Default)]
@@ -422,7 +447,10 @@ struct LineActiveFlags {
     align: slate_core::TextAlign,
     bold: bool,
     italic: bool,
+    underline: bool,
+    strike: bool,
     highlight: bool,
+    text_color: Option<String>,
     bullet: bool,
     numbered: bool,
     task: bool,
@@ -486,9 +514,13 @@ fn current_line_active_flags(tab: &TabDoc) -> LineActiveFlags {
         f.quote = true;
     }
     let (b, i, hi) = slate_core::inline_styles_at_cursor(&lt, col_b);
+    let (ul, st, col) = slate_core::inline_extra_styles_at_cursor(&lt, col_b);
     f.bold = b;
     f.italic = i;
     f.highlight = hi;
+    f.underline = ul;
+    f.strike = st;
+    f.text_color = col;
     f
 }
 
@@ -501,10 +533,16 @@ pub(crate) fn chrome_tooltip(reg: HitRegion) -> Option<&'static str> {
         HitRegion::TabScrollLeft => "Previous Tabs",
         HitRegion::TabScrollRight => "Next Tabs",
         HitRegion::TitleSplitBtn => "Split View (Ctrl+Alt+S)",
+        HitRegion::FmtUndo => "Undo (Ctrl+Z)",
+        HitRegion::FmtRedo => "Redo (Ctrl+Y)",
         HitRegion::FmtTextStyleBtn => "Text Style (Title / Heading / Body)",
         HitRegion::FmtBold => "Bold (Ctrl+B)",
         HitRegion::FmtItalic => "Italic (Ctrl+I)",
-        HitRegion::FmtHighlight => "Highlight",
+        HitRegion::FmtUnderline => "Underline (Ctrl+U)",
+        HitRegion::FmtStrike => "Strikethrough (Ctrl+Shift+X)",
+        HitRegion::FmtHighlight => "Highlight (Ctrl+Shift+H)",
+        HitRegion::FmtTextColor => "Text Color",
+        HitRegion::FmtClearFormat => "Clear Formatting",
         HitRegion::FmtAlignLeft => "Align Left (Ctrl+L)",
         HitRegion::FmtAlignCenter => "Align Center (Ctrl+E)",
         HitRegion::FmtAlignRight => "Align Right (Ctrl+R)",
@@ -512,9 +550,14 @@ pub(crate) fn chrome_tooltip(reg: HitRegion) -> Option<&'static str> {
         HitRegion::FmtBullet => "Bullet List",
         HitRegion::FmtNumbered => "Numbered List",
         HitRegion::FmtChecklist => "Checklist",
+        HitRegion::FmtOutdent => "Outdent (Shift+Tab)",
+        HitRegion::FmtIndent => "Indent (Tab)",
         HitRegion::FmtQuote => "Quote Block",
         HitRegion::FmtTable => "Insert Table…",
         HitRegion::FmtDivider => "Horizontal Line",
+        HitRegion::FmtSmartFormat => "Smart Format Note (Alt+Shift+F)",
+        HitRegion::VaultDailyNote => "Today's Daily Note (Ctrl+Alt+T)",
+        HitRegion::VaultSearchScopeToggle => "Toggle Search Scope (This Folder / All Notes)",
         HitRegion::FmtInsertBtn => "Insert (PDF, Photo, Voice, Sketch, Sticky)",
         HitRegion::ActionOverflowBtn => "More Formatting & Actions",
         HitRegion::FmtNoteStyle => "Note Style (Templates & Colors)",
@@ -635,7 +678,9 @@ impl ScreenPainter {
         let encrypted = meta.map(|m| m.encrypted).unwrap_or(false);
 
         let active_flags = current_line_active_flags(tab);
-        let (btns, _, _, _, _, _, _) = layout_action_buttons(x0, x1, y, &folder_lbl, ui.vault.voice_recording);
+        let can_undo = tab.history.current().parent.is_some();
+        let can_redo = !tab.history.current().children.is_empty();
+        let (btns, _, _, _, _, _, _, _) = layout_action_buttons(x0, x1, y, &folder_lbl, ui.vault.voice_recording);
         for b in btns {
             let [bx, by, bw, bh] = b.rect;
             let is_hovered = ui.hover_region == b.region;
@@ -821,7 +866,14 @@ impl ScreenPainter {
                     let is_active = match b.region {
                         HitRegion::FmtBold => active_flags.bold || ui.pending_bold,
                         HitRegion::FmtItalic => active_flags.italic || ui.pending_italic,
+                        HitRegion::FmtUnderline => active_flags.underline || ui.pending_underline,
+                        HitRegion::FmtStrike => active_flags.strike || ui.pending_strike,
                         HitRegion::FmtHighlight => active_flags.highlight || ui.pending_highlight,
+                        HitRegion::FmtTextColor => {
+                            active_flags.text_color.is_some()
+                                || ui.pending_text_color.is_some()
+                                || ui.popover == PopoverKind::TextColorMenu
+                        }
                         HitRegion::FmtAlignLeft => active_flags.align == slate_core::TextAlign::Left,
                         HitRegion::FmtAlignCenter => active_flags.align == slate_core::TextAlign::Center,
                         HitRegion::FmtAlignRight => active_flags.align == slate_core::TextAlign::Right,
@@ -835,25 +887,42 @@ impl ScreenPainter {
                         HitRegion::ActionOverflowBtn => ui.popover == PopoverKind::ActionOverflow,
                         _ => false,
                     };
+                    let disabled = (b.region == HitRegion::FmtUndo && !can_undo)
+                        || (b.region == HitRegion::FmtRedo && !can_redo);
                     if is_active {
                         self.fill_rounded(dc, brush, bx, by, bw, bh, 7.0, theme.accent_soft);
-                    } else if is_hovered {
+                    } else if is_hovered && !disabled {
                         self.fill_rounded(dc, brush, bx, by, bw, bh, 7.0, theme.surface_hover);
                     }
-                    let fg = if is_active { theme.accent } else { theme.text_secondary };
+                    let fg = if disabled {
+                        crate::screen_painter::with_alpha(theme.text_muted, 0.42)
+                    } else if is_active {
+                        theme.accent
+                    } else {
+                        theme.text_secondary
+                    };
                     if b.region == HitRegion::FmtHighlight {
                         draw_icon(dc, brush, rs, IconKind::Highlighter, bx + bw * 0.5, by + bh * 0.5 - 1.5, 13.0, fg, 1.35);
                         self.fill_rounded(dc, brush, bx + 5.0, by + bh - 5.5, bw - 10.0, 2.5, 1.2, hex(0xF59E0B, if is_active { 1.0 } else { 0.72 }));
+                    } else if b.region == HitRegion::FmtTextColor {
+                        let bar_hex = active_flags
+                            .text_color
+                            .as_deref()
+                            .or(ui.pending_text_color.as_deref())
+                            .and_then(crate::screen_painter::parse_hex_color)
+                            .unwrap_or(theme.accent);
+                        draw_icon(dc, brush, rs, IconKind::TextColor, bx + bw * 0.5, by + bh * 0.5 - 1.5, 13.0, fg, 1.35);
+                        self.fill_rounded(dc, brush, bx + 5.0, by + bh - 5.5, bw - 10.0, 2.8, 1.2, bar_hex);
                     } else if let Some(ico) = b.icon {
-                        draw_icon(dc, brush, rs, ico, bx + bw * 0.5, by + bh * 0.5, 14.0, fg, 1.35);
+                        draw_icon(dc, brush, rs, ico, bx + bw * 0.5, by + bh * 0.5, 13.5, fg, 1.35);
                     } else if !b.label.is_empty() {
                         let fmt = if matches!(b.region, HitRegion::FmtNoteStyle) { ui_small } else { ui_bold };
                         self.draw_ui_text(dc, brush, fmt, b.label, bx, by, bx + bw, by + bh, fg, DWRITE_TEXT_ALIGNMENT_CENTER);
                     }
                 }
             }
-            if matches!(b.region, HitRegion::FmtHighlight | HitRegion::FmtAlignJustify | HitRegion::FmtDivider) {
-                self.fill_rect(dc, brush, bx + bw + 4.5, by + 6.0, 1.0, bh - 12.0, theme.border_subtle);
+            if matches!(b.region, HitRegion::FmtRedo | HitRegion::FmtClearFormat | HitRegion::FmtAlignJustify | HitRegion::FmtSmartFormat) {
+                self.fill_rect(dc, brush, bx + bw + 3.5, by + 6.0, 1.0, bh - 12.0, theme.border_subtle);
             }
         }
     }
@@ -876,7 +945,7 @@ impl ScreenPainter {
             return None;
         }
         let folder_lbl = active_folder_label(tab, vault_root);
-        let (btns, _, _, _, _, _, _) = layout_action_buttons(x0, x1, m.editor_top, &folder_lbl, ui.vault.voice_recording);
+        let (btns, _, _, _, _, _, _, _) = layout_action_buttons(x0, x1, m.editor_top, &folder_lbl, ui.vault.voice_recording);
         for b in btns {
             let [bx, by, bw, bh] = b.rect;
             if x >= bx && x <= bx + bw && y >= by && y <= by + bh {
@@ -1381,19 +1450,22 @@ impl ScreenPainter {
             }
             PopoverKind::ActionOverflow => {
                 let items = [
-                    (0u8, IconKind::Bold, "Bold / Italic / Highlight"),
-                    (1, IconKind::AlignLeft, "Align Left (Ctrl+L)"),
-                    (2, IconKind::AlignCenter, "Align Center (Ctrl+E)"),
-                    (3, IconKind::AlignRight, "Align Right (Ctrl+R)"),
-                    (4, IconKind::AlignJustify, "Justify Paragraph"),
-                    (5, IconKind::Bullet, "Bullet / Checklist"),
-                    (6, IconKind::Table, "Insert Table…"),
-                    (7, IconKind::Plus, "Insert Photo / Sketch / PDF"),
-                    (8, IconKind::Palette, "Note Style & Paper"),
-                    (9, IconKind::Folder, "Move to Folder…"),
+                    (0u8, IconKind::Sparkle, "Smart Format Note (Alt+Shift+F)"),
+                    (1, IconKind::FileText, "New from Template…"),
+                    (2, IconKind::TextColor, "Text Color…"),
+                    (3, IconKind::ClearFormat, "Clear Inline Formatting"),
+                    (4, IconKind::AlignLeft, "Align Left (Ctrl+L)"),
+                    (5, IconKind::AlignCenter, "Align Center (Ctrl+E)"),
+                    (6, IconKind::AlignRight, "Align Right (Ctrl+R)"),
+                    (7, IconKind::AlignJustify, "Justify Paragraph"),
+                    (8, IconKind::Tasks, "Checklist Item"),
+                    (9, IconKind::Table, "Insert Table…"),
+                    (10, IconKind::Plus, "Insert Photo / Sketch / PDF"),
+                    (11, IconKind::Palette, "Note Style & Paper"),
+                    (12, IconKind::Folder, "Move to Folder…"),
                 ];
-                let pw = 228.0;
-                let row_h = 29.0;
+                let pw = 248.0;
+                let row_h = 28.0;
                 let ph = items.len() as f32 * row_h + 12.0;
                 let anchor_x = if metrics.overflow_btn[2] > 0.0 { metrics.overflow_btn[0] } else { metrics.vault_w + 14.0 };
                 let px = anchor_x.clamp(12.0, (ui.width - pw - 12.0).max(12.0));
@@ -1408,6 +1480,101 @@ impl ScreenPainter {
                     }
                     draw_icon(dc, brush, rs, ico, px + 20.0, ry + row_h * 0.5, 13.0, theme.accent, 1.3);
                     self.draw_ui_text(dc, brush, ui_small, lbl, px + 36.0, ry, px + pw - 12.0, ry + row_h, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
+                }
+            }
+            PopoverKind::TextColorMenu => {
+                let palette = crate::editor_state::TEXT_COLOR_PALETTE;
+                let pw = 186.0;
+                let row_h = 28.0;
+                let ph = 28.0 + (palette.len() + 1) as f32 * row_h + 12.0;
+                let anchor_x = if metrics.text_color_btn[2] > 0.0 {
+                    metrics.text_color_btn[0]
+                } else if metrics.overflow_btn[2] > 0.0 {
+                    metrics.overflow_btn[0]
+                } else {
+                    metrics.vault_w + 180.0
+                };
+                let px = anchor_x.clamp(12.0, (ui.width - pw - 12.0).max(12.0));
+                let py = metrics.editor_top + metrics.action_bar_h + 4.0;
+                self.fill_soft_shadow_rounded(dc, brush, px, py, pw, ph, 12.0, 8.0);
+                self.fill_elevated_surface(dc, brush, px, py, pw, ph, 12.0, theme.overlay_bg, theme.overlay_border);
+                self.draw_top_glass_rim(dc, brush, px, py, pw, 12.0);
+                if let Some(ref micro) = self.ui_micro_fmt {
+                    self.draw_ui_text(dc, brush, micro, "TEXT COLOR", px + 14.0, py + 6.0, px + pw - 12.0, py + 26.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
+                }
+                let active_col = ui.pending_text_color.as_deref().unwrap_or("");
+                for (i, &(name, hex_s)) in palette.iter().enumerate() {
+                    let ry = py + 28.0 + i as f32 * row_h;
+                    if ui.hover_region == HitRegion::TextColorOption(i) {
+                        self.fill_rounded(dc, brush, px + 6.0, ry + 1.0, pw - 12.0, row_h - 2.0, 7.0, theme.overlay_hover);
+                    }
+                    if let Some(sw) = crate::screen_painter::parse_hex_color(hex_s) {
+                        dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                        brush.SetColor(&sw);
+                        dc.FillEllipse(&D2D1_ELLIPSE { point: pt(px + 22.0, ry + row_h * 0.5), radiusX: 7.0, radiusY: 7.0 }, brush);
+                        brush.SetColor(&theme.border_subtle);
+                        dc.DrawEllipse(&D2D1_ELLIPSE { point: pt(px + 22.0, ry + row_h * 0.5), radiusX: 7.0, radiusY: 7.0 }, brush, 0.7, None);
+                        dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                    }
+                    self.draw_ui_text(dc, brush, ui_small, name, px + 38.0, ry, px + pw - 28.0, ry + row_h, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
+                    if active_col.eq_ignore_ascii_case(hex_s) {
+                        draw_icon(dc, brush, rs, IconKind::Check, px + pw - 18.0, ry + row_h * 0.5, 12.0, theme.accent, 1.6);
+                    }
+                }
+                let reset_y = py + 28.0 + palette.len() as f32 * row_h + 4.0;
+                self.fill_rect(dc, brush, px + 14.0, reset_y - 2.0, pw - 28.0, 1.0, theme.border_subtle);
+                if ui.hover_region == HitRegion::TextColorOption(palette.len()) {
+                    self.fill_rounded(dc, brush, px + 6.0, reset_y + 1.0, pw - 12.0, row_h - 2.0, 7.0, theme.overlay_hover);
+                }
+                draw_icon(dc, brush, rs, IconKind::ClearFormat, px + 22.0, reset_y + row_h * 0.5, 12.5, theme.text_secondary, 1.3);
+                self.draw_ui_text(dc, brush, ui_small, "Default / Reset", px + 38.0, reset_y, px + pw - 12.0, reset_y + row_h, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
+            }
+            PopoverKind::TemplateMenu => {
+                let builtin = [
+                    (0usize, IconKind::Calendar, "Today's Daily Note"),
+                    (1, IconKind::Notes, "Meeting Notes"),
+                    (2, IconKind::FileText, "Project Brief"),
+                ];
+                let custom_n = ui.vault.templates.len().min(12);
+                let total_rows = builtin.len() + custom_n;
+                let extra_sep = if custom_n > 0 { 8.0 } else { 0.0 };
+                let pw = 236.0;
+                let row_h = 30.0;
+                let ph = 28.0 + total_rows as f32 * row_h + extra_sep + 8.0;
+                let anchor_x = if metrics.insert_btn[2] > 0.0 {
+                    metrics.insert_btn[0]
+                } else {
+                    metrics.vault_w + 18.0
+                };
+                let px = anchor_x.clamp(12.0, (ui.width - pw - 12.0).max(12.0));
+                let py = metrics.editor_top + metrics.action_bar_h + 4.0;
+                self.fill_soft_shadow_rounded(dc, brush, px, py, pw, ph, 12.0, 8.0);
+                self.fill_elevated_surface(dc, brush, px, py, pw, ph, 12.0, theme.overlay_bg, theme.overlay_border);
+                self.draw_top_glass_rim(dc, brush, px, py, pw, 12.0);
+                if let Some(ref micro) = self.ui_micro_fmt {
+                    self.draw_ui_text(dc, brush, micro, "TEMPLATES", px + 14.0, py + 6.0, px + pw - 12.0, py + 26.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
+                }
+                let mut ry = py + 28.0;
+                for (slot, ico, lbl) in builtin {
+                    if ui.hover_region == HitRegion::TemplateOption(slot) {
+                        self.fill_rounded(dc, brush, px + 6.0, ry + 1.0, pw - 12.0, row_h - 2.0, 7.0, theme.overlay_hover);
+                    }
+                    draw_icon(dc, brush, rs, ico, px + 21.0, ry + row_h * 0.5, 13.0, theme.accent, 1.3);
+                    self.draw_ui_text(dc, brush, ui_small, lbl, px + 38.0, ry, px + pw - 12.0, ry + row_h, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
+                    ry += row_h;
+                }
+                if custom_n > 0 {
+                    self.fill_rect(dc, brush, px + 14.0, ry + 3.0, pw - 28.0, 1.0, theme.border_subtle);
+                    ry += 8.0;
+                    for (i, (name, _)) in ui.vault.templates.iter().take(12).enumerate() {
+                        let slot = builtin.len() + i;
+                        if ui.hover_region == HitRegion::TemplateOption(slot) {
+                            self.fill_rounded(dc, brush, px + 6.0, ry + 1.0, pw - 12.0, row_h - 2.0, 7.0, theme.overlay_hover);
+                        }
+                        draw_icon(dc, brush, rs, IconKind::FileText, px + 21.0, ry + row_h * 0.5, 13.0, theme.text_secondary, 1.3);
+                        self.draw_ui_text(dc, brush, ui_small, name, px + 38.0, ry, px + pw - 12.0, ry + row_h, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
+                        ry += row_h;
+                    }
                 }
             }
             PopoverKind::VertTabsMenu => {
@@ -2415,17 +2582,75 @@ impl ScreenPainter {
                 }
             }
             PopoverKind::ActionOverflow => {
-                let pw = 228.0;
-                let row_h = 29.0;
-                let ph = 10.0 * row_h + 12.0;
+                let pw = 248.0;
+                let row_h = 28.0;
+                let ph = 13.0 * row_h + 12.0;
                 let anchor_x = if m.overflow_btn[2] > 0.0 { m.overflow_btn[0] } else { m.vault_w + 14.0 };
                 let px = anchor_x.clamp(12.0, (width - pw - 12.0).max(12.0));
                 let py = m.editor_top + m.action_bar_h + 4.0;
                 if x >= px && x <= px + pw && y >= py && y <= py + ph {
                     if y >= py + 6.0 {
                         let slot = ((y - (py + 6.0)) / row_h).floor() as usize;
-                        if slot < 10 {
+                        if slot < 13 {
                             return Some(HitRegion::ActionOverflowItem(slot as u8));
+                        }
+                    }
+                    return Some(HitRegion::OverlayBody);
+                }
+            }
+            PopoverKind::TextColorMenu => {
+                let count = crate::editor_state::TEXT_COLOR_PALETTE.len();
+                let pw = 186.0;
+                let row_h = 28.0;
+                let ph = 28.0 + (count + 1) as f32 * row_h + 12.0;
+                let anchor_x = if m.text_color_btn[2] > 0.0 {
+                    m.text_color_btn[0]
+                } else if m.overflow_btn[2] > 0.0 {
+                    m.overflow_btn[0]
+                } else {
+                    m.vault_w + 180.0
+                };
+                let px = anchor_x.clamp(12.0, (width - pw - 12.0).max(12.0));
+                let py = m.editor_top + m.action_bar_h + 4.0;
+                if x >= px && x <= px + pw && y >= py && y <= py + ph {
+                    if y >= py + 28.0 {
+                        let reset_y = py + 28.0 + count as f32 * row_h + 4.0;
+                        if y >= reset_y && y < reset_y + row_h {
+                            return Some(HitRegion::TextColorOption(count));
+                        }
+                        let slot = ((y - (py + 28.0)) / row_h).floor() as usize;
+                        if slot < count {
+                            return Some(HitRegion::TextColorOption(slot));
+                        }
+                    }
+                    return Some(HitRegion::OverlayBody);
+                }
+            }
+            PopoverKind::TemplateMenu => {
+                let custom_n = ui.vault.templates.len().min(12);
+                let total_rows = 3 + custom_n;
+                let extra_sep = if custom_n > 0 { 8.0 } else { 0.0 };
+                let pw = 236.0;
+                let row_h = 30.0;
+                let ph = 28.0 + total_rows as f32 * row_h + extra_sep + 8.0;
+                let anchor_x = if m.insert_btn[2] > 0.0 { m.insert_btn[0] } else { m.vault_w + 18.0 };
+                let px = anchor_x.clamp(12.0, (width - pw - 12.0).max(12.0));
+                let py = m.editor_top + m.action_bar_h + 4.0;
+                if x >= px && x <= px + pw && y >= py && y <= py + ph {
+                    let mut ry = py + 28.0;
+                    for slot in 0..3 {
+                        if y >= ry && y < ry + row_h {
+                            return Some(HitRegion::TemplateOption(slot));
+                        }
+                        ry += row_h;
+                    }
+                    if custom_n > 0 {
+                        ry += 8.0;
+                        for i in 0..custom_n {
+                            if y >= ry && y < ry + row_h {
+                                return Some(HitRegion::TemplateOption(3 + i));
+                            }
+                            ry += row_h;
                         }
                     }
                     return Some(HitRegion::OverlayBody);

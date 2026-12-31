@@ -32,6 +32,14 @@ pub(crate) enum IconKind {
     ChevronDown,
     Bold,
     Italic,
+    Underline,
+    Strikethrough,
+    TextColor,
+    ClearFormat,
+    Indent,
+    Outdent,
+    Sparkle,
+    Calendar,
     Bullet,
     Heading,
     Code,
@@ -587,6 +595,74 @@ pub(crate) unsafe fn draw_icon(
             dc.DrawEllipse(&D2D1_ELLIPSE { point: pt(8.0, 7.2), radiusX: 4.8, radiusY: 3.6 }, brush, stroke_w, round_stroke);
             line(10.6, 10.2, 13.0, 13.2);
             dc.FillEllipse(&circ(10.2, 10.2, 1.25), brush);
+        }
+        IconKind::Underline => {
+            line(4.5, 3.0, 4.5, 7.8);
+            line(11.5, 3.0, 11.5, 7.8);
+            let arc = [(4.5, 7.8), (5.0, 9.7), (6.5, 10.8), (8.0, 11.1), (9.5, 10.8), (11.0, 9.7), (11.5, 7.8)];
+            for w in arc.windows(2) {
+                line(w[0].0, w[0].1, w[1].0, w[1].1);
+            }
+            line(3.5, 13.2, 12.5, 13.2);
+        }
+        IconKind::Strikethrough => {
+            line(10.8, 4.2, 9.2, 3.1);
+            line(9.2, 3.1, 6.2, 3.1);
+            line(6.2, 3.1, 4.9, 4.5);
+            line(4.9, 4.5, 5.2, 6.2);
+            line(5.2, 6.2, 6.8, 7.2);
+            line(2.5, 8.0, 13.5, 8.0);
+            line(9.4, 8.9, 10.9, 10.0);
+            line(10.9, 10.0, 11.0, 11.7);
+            line(11.0, 11.7, 9.3, 12.9);
+            line(9.3, 12.9, 6.2, 12.9);
+            line(6.2, 12.9, 4.6, 11.6);
+        }
+        IconKind::TextColor => {
+            line(8.0, 2.6, 4.2, 11.2);
+            line(8.0, 2.6, 11.8, 11.2);
+            line(5.6, 8.4, 10.4, 8.4);
+        }
+        IconKind::ClearFormat => {
+            line(4.2, 3.5, 12.2, 3.5);
+            line(8.8, 3.5, 6.8, 9.6);
+            line(3.6, 12.6, 9.4, 12.6);
+            line(10.6, 8.8, 13.6, 11.8);
+            line(13.6, 8.8, 10.6, 11.8);
+        }
+        IconKind::Indent => {
+            line(2.6, 3.5, 13.4, 3.5);
+            line(7.4, 6.5, 13.4, 6.5);
+            line(7.4, 9.5, 13.4, 9.5);
+            line(2.6, 12.5, 13.4, 12.5);
+            line(2.6, 6.0, 5.2, 8.0);
+            line(5.2, 8.0, 2.6, 10.0);
+        }
+        IconKind::Outdent => {
+            line(2.6, 3.5, 13.4, 3.5);
+            line(7.4, 6.5, 13.4, 6.5);
+            line(7.4, 9.5, 13.4, 9.5);
+            line(2.6, 12.5, 13.4, 12.5);
+            line(5.2, 6.0, 2.6, 8.0);
+            line(2.6, 8.0, 5.2, 10.0);
+        }
+        IconKind::Sparkle => {
+            line(8.0, 2.0, 9.5, 6.5);
+            line(9.5, 6.5, 14.0, 8.0);
+            line(14.0, 8.0, 9.5, 9.5);
+            line(9.5, 9.5, 8.0, 14.0);
+            line(8.0, 14.0, 6.5, 9.5);
+            line(6.5, 9.5, 2.0, 8.0);
+            line(2.0, 8.0, 6.5, 6.5);
+            line(6.5, 6.5, 8.0, 2.0);
+        }
+        IconKind::Calendar => {
+            dc.DrawRoundedRectangle(&rrect(2.4, 3.4, 11.2, 10.2, 2.0), brush, stroke_w, round_stroke);
+            line(2.4, 6.6, 13.6, 6.6);
+            line(5.4, 2.0, 5.4, 4.4);
+            line(10.6, 2.0, 10.6, 4.4);
+            dc.FillEllipse(&circ(6.0, 9.6, 1.0), brush);
+            dc.FillEllipse(&circ(10.0, 9.6, 1.0), brush);
         }
     }
 

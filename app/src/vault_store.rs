@@ -787,20 +787,31 @@ impl VaultStore {
         include_trashed: bool,
         limit: usize,
     ) -> Vec<VaultSearchHit> {
+        self.search_hybrid_in_folder(query, None, tag_filter, include_trashed, limit)
+    }
+
+    pub fn search_hybrid_in_folder(
+        &self,
+        query: &str,
+        folder_rel: Option<&str>,
+        tag_filter: Option<&str>,
+        include_trashed: bool,
+        limit: usize,
+    ) -> Vec<VaultSearchHit> {
         let q = query.trim();
         if q.is_empty() {
             return self
-                .list_notes(false, tag_filter, limit)
+                .list_notes_in_folder(folder_rel, false, false, tag_filter, limit)
                 .into_iter()
                 .map(|note| VaultSearchHit { note, score: 1.0 })
                 .collect();
         }
 
-        let all_notes = self.list_notes(false, tag_filter, 2000);
+        let all_notes = self.list_notes_in_folder(folder_rel, false, false, tag_filter, 2000);
         let mut by_rel: HashMap<String, VaultNoteSummary> =
             all_notes.into_iter().map(|n| (n.rel_path.clone(), n)).collect();
         if include_trashed {
-            for n in self.list_notes(true, tag_filter, 500) {
+            for n in self.list_notes_in_folder(folder_rel, false, true, tag_filter, 500) {
                 by_rel.insert(n.rel_path.clone(), n);
             }
         }
@@ -1099,6 +1110,132 @@ impl VaultStore {
         }
         let _ = self.sync_vault(false);
         Ok(removed)
+    }
+
+    pub fn list_templates(&self) -> Vec<(String, PathBuf)> {
+        let dir = self.vault_root.join("Templates");
+        let Ok(rd) = fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        let mut out: Vec<(String, PathBuf)> = Vec::new();
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let is_md = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("txt"))
+                .unwrap_or(false);
+            if !is_md {
+                continue;
+            }
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                let clean = stem.trim();
+                if !clean.is_empty() && !clean.starts_with('.') {
+                    out.push((clean.to_owned(), p));
+                }
+            }
+        }
+        out.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+        out
+    }
+
+    pub fn find_previous_daily_note(&self, today_iso: &str) -> Option<PathBuf> {
+        let dir = self.vault_root.join("Daily");
+        let Ok(rd) = fs::read_dir(&dir) else {
+            return None;
+        };
+        let mut best: Option<(String, PathBuf)> = None;
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let is_md = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("md"))
+                .unwrap_or(false);
+            if !is_md {
+                continue;
+            }
+            let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let is_iso = stem.len() == 10
+                && stem.as_bytes()[4] == b'-'
+                && stem.as_bytes()[7] == b'-'
+                && stem.bytes().enumerate().all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit());
+            if is_iso && stem < today_iso {
+                if best.as_ref().map(|(s, _)| stem > s.as_str()).unwrap_or(true) {
+                    best = Some((stem.to_owned(), p));
+                }
+            }
+        }
+        best.map(|(_, p)| p)
+    }
+
+    /// Opens `Daily/{today_iso}.md` or creates it while rolling over unfinished `- [ ]` tasks
+    /// from the most recent earlier daily note. Returns `(path, created_new, rolled_count)`.
+    pub fn open_or_create_daily_note(&mut self, today_iso: &str) -> Result<(PathBuf, bool, usize), String> {
+        let dir = self.vault_root.join("Daily");
+        let path = dir.join(format!("{today_iso}.md"));
+        if path.exists() {
+            return Ok((path, false, 0));
+        }
+        fs::create_dir_all(&dir).map_err(|e| format!("create Daily dir failed: {e}"))?;
+        let rolled = self
+            .find_previous_daily_note(today_iso)
+            .and_then(|prev| fs::read_to_string(prev).ok())
+            .map(|txt| slate_core::extract_unfinished_tasks(&txt))
+            .unwrap_or_default();
+        let rolled_count = rolled.len();
+        let content = slate_core::build_daily_note_content(today_iso, &rolled);
+        slate_core::save_file_atomic(&path, &content)?;
+        let _ = self.sync_vault(false);
+        Ok((path, true, rolled_count))
+    }
+
+    /// Appends unfinished `- [ ]` tasks from the previous daily note into today's daily note,
+    /// skipping tasks that already appear there. Returns `(today_path, added_count)`.
+    pub fn rollover_tasks_to_today(&mut self, today_iso: &str) -> Result<(PathBuf, usize), String> {
+        let (path, created, rolled) = self.open_or_create_daily_note(today_iso)?;
+        if created {
+            return Ok((path, rolled));
+        }
+        let Some(prev) = self.find_previous_daily_note(today_iso) else {
+            return Ok((path, 0));
+        };
+        let prev_txt = fs::read_to_string(&prev).map_err(|e| format!("read previous daily failed: {e}"))?;
+        let candidates = slate_core::extract_unfinished_tasks(&prev_txt);
+        if candidates.is_empty() {
+            return Ok((path, 0));
+        }
+        let cur_txt = fs::read_to_string(&path).map_err(|e| format!("read today daily failed: {e}"))?;
+        let existing: std::collections::BTreeSet<String> = slate_core::extract_unfinished_tasks(&cur_txt)
+            .into_iter()
+            .collect();
+        let missing: Vec<String> = candidates
+            .into_iter()
+            .filter(|t| !existing.contains(t) && !cur_txt.contains(&t.replace("- [ ] ", "- [x] ")))
+            .collect();
+        if missing.is_empty() {
+            return Ok((path, 0));
+        }
+        let eol = if cur_txt.contains("\r\n") { "\r\n" } else { "\n" };
+        let add_block = missing.join(eol);
+        let updated = if let Some(pos) = cur_txt.find("## Tasks") {
+            let after_hdr = cur_txt[pos..].find('\n').map(|o| pos + o + 1).unwrap_or(cur_txt.len());
+            format!("{}{add_block}{eol}{}", &cur_txt[..after_hdr], &cur_txt[after_hdr..])
+        } else {
+            let sep = if cur_txt.ends_with('\n') { "" } else { eol };
+            format!("{cur_txt}{sep}{eol}## Rolled Over Tasks{eol}{add_block}{eol}")
+        };
+        slate_core::save_file_atomic(&path, &updated)?;
+        let _ = self.sync_vault(false);
+        Ok((path, missing.len()))
     }
 
     pub fn list_all_tags(&self) -> Vec<(String, usize)> {
@@ -1777,6 +1914,13 @@ mod tests {
         assert!(!hits.is_empty());
         assert_eq!(hits[0].note.title, "Rust Engine Design");
 
+        // Scoped folder search matches inside Work and excludes root-only text
+        let scoped_hit = store.search_hybrid_in_folder("Benchmark", Some("Work"), None, false, 10);
+        assert_eq!(scoped_hit.len(), 1);
+        assert_eq!(scoped_hit[0].note.folder_rel, "Work");
+        let scoped_miss = store.search_hybrid_in_folder("Acrylic Mica", Some("Work"), None, false, 10);
+        assert!(scoped_miss.is_empty());
+
         let tasks = store.list_tasks(false, 20);
         assert!(tasks.len() >= 2);
         let first_task = tasks
@@ -1794,6 +1938,31 @@ mod tests {
         let restored = store.restore_note(&trashed).expect("restore");
         assert!(restored.exists());
         assert_eq!(store.list_notes(true, None, 20).len(), 0);
+
+        // Custom templates discovery in <vault>/Templates/*.md
+        let tpl_dir = vault_dir.join("Templates");
+        fs::create_dir_all(&tpl_dir).expect("tpl dir");
+        fs::write(tpl_dir.join("Weekly Review.md"), "# {{title}}\n{{date}}\n").expect("write tpl");
+        let templates = store.list_templates();
+        assert_eq!(templates.len(), 1);
+        assert_eq!(templates[0].0, "Weekly Review");
+
+        // Daily note creation + unfinished task rollover + idempotency
+        let daily_dir = vault_dir.join("Daily");
+        fs::create_dir_all(&daily_dir).expect("daily dir");
+        fs::write(
+            daily_dir.join("2027-01-01.md"),
+            "# 2027-01-01\n\n## Tasks\n- [ ] Carry me\n- [x] Finished\n",
+        )
+        .expect("write prev daily");
+        let (today_path, created, rolled) = store.open_or_create_daily_note("2027-01-02").expect("daily");
+        assert!(created);
+        assert_eq!(rolled, 1);
+        let today_txt = fs::read_to_string(&today_path).expect("read today");
+        assert!(today_txt.contains("- [ ] Carry me"));
+        assert!(!today_txt.contains("Finished"));
+        let (_, added_again) = store.rollover_tasks_to_today("2027-01-02").expect("rollover again");
+        assert_eq!(added_again, 0);
 
         let _ = fs::remove_dir_all(&root);
     }

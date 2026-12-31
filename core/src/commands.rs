@@ -47,7 +47,19 @@ pub const PALETTE_SPECS: &[PaletteCommandSpec] = &[
     PaletteCommandSpec { id: "align_center", label: "Align Center", shortcut: "Ctrl+E" },
     PaletteCommandSpec { id: "align_right", label: "Align Right", shortcut: "Ctrl+R" },
     PaletteCommandSpec { id: "align_justify", label: "Justify Paragraph", shortcut: "Ctrl+Shift+J" },
+    PaletteCommandSpec { id: "undo", label: "Undo", shortcut: "Ctrl+Z" },
+    PaletteCommandSpec { id: "redo", label: "Redo", shortcut: "Ctrl+Y" },
+    PaletteCommandSpec { id: "toggle_underline", label: "Underline", shortcut: "Ctrl+U" },
+    PaletteCommandSpec { id: "toggle_strike", label: "Strikethrough", shortcut: "Ctrl+Shift+X" },
+    PaletteCommandSpec { id: "text_color", label: "Text Color…", shortcut: "" },
+    PaletteCommandSpec { id: "indent", label: "Indent Line / List", shortcut: "Tab" },
+    PaletteCommandSpec { id: "outdent", label: "Outdent Line / List", shortcut: "Shift+Tab" },
     PaletteCommandSpec { id: "clear_format", label: "Clear Inline Formatting", shortcut: "" },
+    PaletteCommandSpec { id: "smart_format", label: "Smart Format Note", shortcut: "Alt+Shift+F" },
+    PaletteCommandSpec { id: "daily_note", label: "Open Today's Daily Note", shortcut: "Ctrl+Alt+T" },
+    PaletteCommandSpec { id: "rollover_tasks", label: "Rollover Unfinished Tasks to Today", shortcut: "" },
+    PaletteCommandSpec { id: "new_from_template", label: "New Note from Template…", shortcut: "" },
+    PaletteCommandSpec { id: "ocr_image", label: "Extract Text from Selected Image (OCR)", shortcut: "" },
     PaletteCommandSpec { id: "vault_toggle", label: "Show / Hide Folders Sidebar", shortcut: "Ctrl+\\" },
     PaletteCommandSpec { id: "vertical_tabs", label: "Toggle Vertical Tabs", shortcut: "Ctrl+Alt+V" },
     PaletteCommandSpec { id: "insert_image", label: "Insert Photo…", shortcut: "" },
@@ -101,6 +113,53 @@ pub fn meeting_template(date_iso: &str) -> String {
 
 pub fn project_brief_template() -> String {
     "# Project Brief\n\n> [!NOTE] Executive Summary\n\n## Milestones\n| Milestone | Owner | Target |\n| --- | --- | --- |\n|     |     |     |\n\n## Next Steps\n- [ ] \n".to_owned()
+}
+
+/// Expands `{{date}}` and `{{title}}` template placeholders identically on Windows and Android.
+pub fn expand_template(raw: &str, date_iso: &str, title: &str) -> String {
+    raw.replace("{{date}}", date_iso).replace("{{title}}", title)
+}
+
+/// Extracts unique non-empty unfinished task lines (`- [ ] ...` / `* [ ] ...`) outside code fences.
+pub fn extract_unfinished_tasks(markdown: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut in_fence = false;
+    for raw_line in markdown.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let body = trimmed
+            .strip_prefix("- [ ] ")
+            .or_else(|| trimmed.strip_prefix("* [ ] "));
+        if let Some(task_body) = body {
+            let clean = task_body.trim();
+            if !clean.is_empty() && seen.insert(clean.to_owned()) {
+                out.push(format!("- [ ] {clean}"));
+            }
+        }
+    }
+    out
+}
+
+/// Builds a clean Daily Note with optional rolled-over unfinished tasks from the previous day.
+pub fn build_daily_note_content(date_iso: &str, rolled_tasks: &[String]) -> String {
+    let mut out = format!("# {date_iso}\n\n## Today's Focus\n- \n\n## Tasks\n");
+    if rolled_tasks.is_empty() {
+        out.push_str("- [ ] \n");
+    } else {
+        for task in rolled_tasks {
+            out.push_str(task.trim_end());
+            out.push('\n');
+        }
+    }
+    out.push_str("\n## Notes\n\n");
+    out
 }
 
 pub fn slash_expansion(id: &str, date_iso: &str) -> Option<String> {

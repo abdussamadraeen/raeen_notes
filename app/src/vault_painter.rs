@@ -378,6 +378,25 @@ impl ScreenPainter {
 
             if let (Some(ui_small), Some(ui_micro)) = (&self.ui_small_fmt.clone(), &self.ui_micro_fmt.clone()) {
                 let mut iy = top + 12.0;
+                // Quick-jump Today's Daily Note
+                if ui.hover_region == HitRegion::VaultDailyNote {
+                    self.fill_rounded(dc, brush, vx + 8.0, iy, fw - 16.0, 28.0, 7.0, theme.surface_hover);
+                }
+                draw_icon(dc, brush, rs, IconKind::Calendar, vx + 22.0, iy + 14.0, 14.0, theme.accent, 1.35);
+                self.draw_ui_text(
+                    dc,
+                    brush,
+                    ui_small,
+                    "Today",
+                    vx + 35.0,
+                    iy,
+                    vx + fw - 14.0,
+                    iy + 28.0,
+                    theme.text,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                );
+                iy += 31.0;
+
                 for (view, icon, label, count) in nav_items(ui) {
                     let active = ui.vault.view == view && (view != VaultView::Folder);
                     let hovered = ui.vault.hover_nav == Some(view);
@@ -566,6 +585,10 @@ impl ScreenPainter {
             1.1,
         );
         draw_icon(dc, brush, rs, IconKind::Search, sx + 14.0, sy + sh * 0.5, 13.0, if ui.vault.search_focused { theme.accent } else { theme.text_muted }, 1.35);
+        let has_scope = ui.vault.view == VaultView::Folder && ui.vault.active_folder.is_some();
+        let scope_w = if has_scope { 46.0 } else { 0.0 };
+        let clear_w = if !ui.vault.search_query.is_empty() { 22.0 } else { 8.0 };
+        let right_pad = clear_w + scope_w + if has_scope { 4.0 } else { 0.0 };
         let search_txt = if ui.vault.search_query.is_empty() { "Search" } else { &ui.vault.search_query };
         self.draw_ui_text(
             dc,
@@ -574,16 +597,26 @@ impl ScreenPainter {
             search_txt,
             sx + 28.0,
             sy,
-            sx + sw - 22.0,
+            sx + sw - right_pad,
             sy + sh,
             if ui.vault.search_query.is_empty() { theme.text_muted } else { theme.text },
             DWRITE_TEXT_ALIGNMENT_LEADING,
         );
         if ui.vault.search_focused {
-            self.draw_input_caret(dc, brush, ui_small, &ui.vault.search_query, sx + 28.0, sy, sy + sh, sx + sw - 22.0, ui.caret_visible, theme.accent);
+            self.draw_input_caret(dc, brush, ui_small, &ui.vault.search_query, sx + 28.0, sy, sy + sh, sx + sw - right_pad, ui.caret_visible, theme.accent);
         }
         if !ui.vault.search_query.is_empty() {
-            draw_icon(dc, brush, rs, IconKind::Close, sx + sw - 14.0, sy + sh * 0.5, 11.0, theme.text_muted, 1.4);
+            draw_icon(dc, brush, rs, IconKind::Close, sx + sw - scope_w - if has_scope { 16.0 } else { 14.0 }, sy + sh * 0.5, 11.0, theme.text_muted, 1.4);
+        }
+        if has_scope {
+            let px = sx + sw - scope_w - 3.0;
+            let py = sy + 4.0;
+            let ph = sh - 8.0;
+            let scoped = ui.vault.search_in_folder;
+            let bg = if scoped { theme.accent_soft } else { theme.surface_hover };
+            let fg = if scoped { theme.accent } else { theme.text_muted };
+            self.fill_rounded(dc, brush, px, py, scope_w, ph, 5.0, bg);
+            self.draw_ui_text(dc, brush, ui_small, if scoped { "Folder" } else { "All" }, px, py, px + scope_w, py + ph, fg, DWRITE_TEXT_ALIGNMENT_CENTER);
         }
 
         let list_top = sy + sh + 10.0;
@@ -864,14 +897,25 @@ impl ScreenPainter {
         self.fill_rounded(dc, brush, rx, sry, sw, srh, 15.0, theme.input_bg);
         self.stroke_rounded(dc, brush, rx, sry, sw, srh, 15.0, if ui.vault.search_focused { theme.accent } else { theme.border_subtle }, 1.1);
         draw_icon(dc, brush, rs, IconKind::Search, rx + 14.0, sry + 15.0, 12.5, theme.text_muted, 1.35);
-        let clear_pad = if !ui.vault.search_query.is_empty() { 26.0 } else { 12.0 };
+        let g_has_scope = ui.vault.view == VaultView::Folder && ui.vault.active_folder.is_some();
+        let g_scope_w = if g_has_scope { 48.0 } else { 0.0 };
+        let clear_pad = if !ui.vault.search_query.is_empty() { 26.0 } else { 12.0 } + g_scope_w;
         let sq = if ui.vault.search_query.is_empty() { "Search" } else { &ui.vault.search_query };
         self.draw_ui_text(dc, brush, ui_small, sq, rx + 28.0, sry, rx + sw - clear_pad, sry + srh, if ui.vault.search_query.is_empty() { theme.text_muted } else { theme.text }, DWRITE_TEXT_ALIGNMENT_LEADING);
         if ui.vault.search_focused {
             self.draw_input_caret(dc, brush, ui_small, &ui.vault.search_query, rx + 28.0, sry, sry + srh, rx + sw - clear_pad, ui.caret_visible, theme.accent);
         }
         if !ui.vault.search_query.is_empty() {
-            self.draw_x_icon(dc, brush, rx + sw - 14.0, sry + 15.0, 3.6, if ui.hover_region == HitRegion::VaultSearchClear { theme.text } else { theme.text_muted }, 1.25);
+            let cx = rx + sw - g_scope_w - if g_has_scope { 18.0 } else { 14.0 };
+            self.draw_x_icon(dc, brush, cx, sry + 15.0, 3.6, if ui.hover_region == HitRegion::VaultSearchClear { theme.text } else { theme.text_muted }, 1.25);
+        }
+        if g_has_scope {
+            let px = rx + sw - g_scope_w - 4.0;
+            let py = sry + 4.0;
+            let ph = srh - 8.0;
+            let scoped = ui.vault.search_in_folder;
+            self.fill_rounded(dc, brush, px, py, g_scope_w, ph, 11.0, if scoped { theme.accent_soft } else { theme.surface_hover });
+            self.draw_ui_text(dc, brush, ui_small, if scoped { "Folder" } else { "All" }, px, py, px + g_scope_w, py + ph, if scoped { theme.accent } else { theme.text_muted }, DWRITE_TEXT_ALIGNMENT_CENTER);
         }
 
         if let Some([vbx, _, vbw, vbh]) = list_opt {
@@ -1207,6 +1251,10 @@ impl ScreenPainter {
             }
 
             let mut iy = m.editor_top + 12.0;
+            if y >= iy && y <= iy + 28.0 {
+                return Some(HitRegion::VaultDailyNote);
+            }
+            iy += 31.0;
             for (view, _, _, _) in nav_items(ui) {
                 if y >= iy && y <= iy + 28.0 {
                     return Some(HitRegion::VaultNavView(view));
@@ -1262,7 +1310,12 @@ impl ScreenPainter {
             let sy = m.editor_top + 54.0;
             let sw = lw - 24.0;
             if x >= sx && x <= sx + sw && y >= sy && y <= sy + 30.0 {
-                if !ui.vault.search_query.is_empty() && x >= sx + sw - 24.0 {
+                let has_scope = ui.vault.view == VaultView::Folder && ui.vault.active_folder.is_some();
+                let scope_w = if has_scope { 46.0 } else { 0.0 };
+                if has_scope && x >= sx + sw - scope_w - 4.0 {
+                    return Some(HitRegion::VaultSearchScopeToggle);
+                }
+                if !ui.vault.search_query.is_empty() && x >= sx + sw - scope_w - if has_scope { 26.0 } else { 24.0 } {
                     return Some(HitRegion::VaultSearchClear);
                 }
                 return Some(HitRegion::VaultSearchBox);
@@ -1323,7 +1376,12 @@ impl ScreenPainter {
             let (search_r, list_opt, pdf_opt, create_opt, _) = Self::gallery_header_rects(x0, w, hy);
             if y >= search_r[1] && y <= search_r[1] + search_r[3] {
                 if x >= search_r[0] && x <= search_r[0] + search_r[2] {
-                    if !ui.vault.search_query.is_empty() && x >= search_r[0] + search_r[2] - 24.0 {
+                    let g_has_scope = ui.vault.view == VaultView::Folder && ui.vault.active_folder.is_some();
+                    let g_scope_w = if g_has_scope { 48.0 } else { 0.0 };
+                    if g_has_scope && x >= search_r[0] + search_r[2] - g_scope_w - 4.0 {
+                        return Some(HitRegion::VaultSearchScopeToggle);
+                    }
+                    if !ui.vault.search_query.is_empty() && x >= search_r[0] + search_r[2] - g_scope_w - if g_has_scope { 28.0 } else { 24.0 } {
                         return Some(HitRegion::VaultSearchClear);
                     }
                     return Some(HitRegion::VaultSearchBox);

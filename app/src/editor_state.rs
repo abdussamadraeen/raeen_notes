@@ -40,6 +40,8 @@ pub enum PopoverKind {
     NoteStyle,
     TextStyleMenu,
     ActionOverflow,
+    TextColorMenu,
+    TemplateMenu,
     VertTabsMenu,
     PdfColorPicker,
 }
@@ -141,6 +143,8 @@ pub struct VaultUiState {
     pub rename_target_folder: Option<String>,
     pub search_query: String,
     pub search_focused: bool,
+    pub search_in_folder: bool,
+    pub templates: Vec<(String, PathBuf)>,
     pub task_input: String,
     pub task_input_focused: bool,
     pub tag_filter: Option<String>,
@@ -188,6 +192,17 @@ pub struct PaletteItem {
     pub shortcut: &'static str,
 }
 
+pub const TEXT_COLOR_PALETTE: &[(&str, &str)] = &[
+    ("Red", "#DC2626"),
+    ("Orange", "#EA580C"),
+    ("Amber", "#D97706"),
+    ("Green", "#16A34A"),
+    ("Teal", "#0D9488"),
+    ("Blue", "#2563EB"),
+    ("Purple", "#7C3AED"),
+    ("Slate", "#64748B"),
+];
+
 pub const PALETTE_COMMANDS: &[PaletteItem] = &[
     PaletteItem { id: "new_tab", label: "New Standalone Tab", shortcut: "Ctrl+N" },
     PaletteItem { id: "vault_new", label: "New Note", shortcut: "Ctrl+Alt+N" },
@@ -201,7 +216,19 @@ pub const PALETTE_COMMANDS: &[PaletteItem] = &[
     PaletteItem { id: "align_center", label: "Align Center", shortcut: "Ctrl+E" },
     PaletteItem { id: "align_right", label: "Align Right", shortcut: "Ctrl+R" },
     PaletteItem { id: "align_justify", label: "Justify Paragraph", shortcut: "Ctrl+Shift+J" },
+    PaletteItem { id: "undo", label: "Undo", shortcut: "Ctrl+Z" },
+    PaletteItem { id: "redo", label: "Redo", shortcut: "Ctrl+Y" },
+    PaletteItem { id: "toggle_underline", label: "Underline", shortcut: "Ctrl+U" },
+    PaletteItem { id: "toggle_strike", label: "Strikethrough", shortcut: "Ctrl+Shift+X" },
+    PaletteItem { id: "text_color", label: "Text Color…", shortcut: "" },
+    PaletteItem { id: "indent", label: "Indent Line / List", shortcut: "Tab" },
+    PaletteItem { id: "outdent", label: "Outdent Line / List", shortcut: "Shift+Tab" },
     PaletteItem { id: "clear_format", label: "Clear Inline Formatting", shortcut: "" },
+    PaletteItem { id: "smart_format", label: "Smart Format Note", shortcut: "Alt+Shift+F" },
+    PaletteItem { id: "daily_note", label: "Open Today's Daily Note", shortcut: "Ctrl+Alt+T" },
+    PaletteItem { id: "rollover_tasks", label: "Rollover Unfinished Tasks to Today", shortcut: "" },
+    PaletteItem { id: "new_from_template", label: "New Note from Template…", shortcut: "" },
+    PaletteItem { id: "ocr_image", label: "Extract Text from Selected Image (OCR)", shortcut: "" },
     PaletteItem { id: "insert_image", label: "Insert Photo…", shortcut: "" },
     PaletteItem { id: "import_pdf", label: "Import PDF as Note…", shortcut: "" },
     PaletteItem { id: "insert_table", label: "Insert Table (3×3)", shortcut: "" },
@@ -483,7 +510,10 @@ pub struct UiSnapshot {
     pub context_menu: ContextMenuState,
     pub pending_bold: bool,
     pub pending_italic: bool,
+    pub pending_underline: bool,
+    pub pending_strike: bool,
     pub pending_highlight: bool,
+    pub pending_text_color: Option<String>,
     pub focus_mode: bool,
     pub selecting: bool,
     pub hover_sel_btn: Option<u8>,
@@ -551,6 +581,7 @@ pub enum HitRegion {
     PaletteRow(usize),
     OverlayBody,
     // Pane 1: Folders & Navigation
+    VaultDailyNote,
     VaultNavView(VaultView),
     VaultGalleryToggle,
     VaultImportPdf,
@@ -564,6 +595,7 @@ pub enum HitRegion {
     VaultNewNote,
     VaultSearchBox,
     VaultSearchClear,
+    VaultSearchScopeToggle,
     VaultCard(usize),
     VaultCardPin(usize),
     VaultCardTrash(usize),
@@ -572,11 +604,17 @@ pub enum HitRegion {
     VaultTaskToggle(usize),
     VaultTaskOpen(usize),
     // Clean Formatting & Action Toolbar
+    FmtUndo,
+    FmtRedo,
     FmtTextStyleBtn,
     TextStyleOption(u8),
     FmtBold,
     FmtItalic,
+    FmtUnderline,
+    FmtStrike,
     FmtHighlight,
+    FmtTextColor,
+    FmtClearFormat,
     FmtAlignLeft,
     FmtAlignCenter,
     FmtAlignRight,
@@ -584,12 +622,17 @@ pub enum HitRegion {
     FmtBullet,
     FmtNumbered,
     FmtChecklist,
+    FmtOutdent,
+    FmtIndent,
     FmtQuote,
     FmtTable,
     FmtDivider,
+    FmtSmartFormat,
     FmtInsertBtn,
     ActionOverflowBtn,
     ActionOverflowItem(u8),
+    TextColorOption(usize),
+    TemplateOption(usize),
     InsertOption(u8),
     StyleTemplate(u8),
     StyleTint(u8),
@@ -711,6 +754,7 @@ pub struct LayoutMetrics {
     pub share_btn: [f32; 4],
     pub theme_btn: [f32; 4],
     pub text_style_btn: [f32; 4],
+    pub text_color_btn: [f32; 4],
     pub folder_btn: [f32; 4],
     pub table_btn: [f32; 4],
     pub insert_btn: [f32; 4],
@@ -767,6 +811,7 @@ impl Default for LayoutMetrics {
             share_btn: [0.0; 4],
             theme_btn: [0.0; 4],
             text_style_btn: [0.0; 4],
+            text_color_btn: [0.0; 4],
             folder_btn: [0.0; 4],
             table_btn: [0.0; 4],
             insert_btn: [0.0; 4],
@@ -847,6 +892,26 @@ mod tests {
         assert!(filter_palette("sticky").iter().any(|p| p.id == "sticky_note"));
         assert!(!PALETTE_COMMANDS.iter().any(|p| p.id == "sticky_desktop"));
         assert!(filter_palette("align center").iter().any(|p| p.id == "align_center"));
+        assert_eq!(TEXT_COLOR_PALETTE.len(), 8);
+        for req in [
+            "undo",
+            "redo",
+            "toggle_underline",
+            "toggle_strike",
+            "text_color",
+            "indent",
+            "outdent",
+            "smart_format",
+            "daily_note",
+            "rollover_tasks",
+            "new_from_template",
+            "ocr_image",
+        ] {
+            assert!(
+                PALETTE_COMMANDS.iter().any(|p| p.id == req),
+                "missing app palette command: {req}"
+            );
+        }
     }
 
     #[test]

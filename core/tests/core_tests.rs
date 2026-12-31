@@ -915,3 +915,102 @@ fn bug_fix_regressions_phase1_to_3() {
     assert_eq!(aligned_doc.blocks[2].align, TextAlign::Justify);
 }
 
+#[test]
+fn underline_color_daily_note_templates_and_palette_regressions() {
+    use slate_core::{
+        build_daily_note_content, clean_markdown_text, enclosing_color_span,
+        enclosing_inline_pair, expand_template, extract_unfinished_tasks, inline_close_advance,
+        inline_extra_styles_at_cursor, parse_color_span_open, strip_inline_rich,
+        toggle_inline_wrap_pair, RichSpanStyle, PALETTE_SPECS,
+    };
+
+    // 1. Underline & color tag parsing + strict validation
+    assert_eq!(
+        parse_color_span_open("<span style=\"color:#dc2626\">hi</span>"),
+        Some((28, "#DC2626".to_owned()))
+    );
+    assert_eq!(
+        parse_color_span_open("<span style=\"color: #2563eb; \">hi</span>"),
+        Some((31, "#2563EB".to_owned()))
+    );
+    assert!(parse_color_span_open("<span style=\"color:red\">hi</span>").is_none());
+    assert!(parse_color_span_open("<span style=\"color:#12345\">hi</span>").is_none());
+
+    // 2. strip_inline_rich UTF-16 maps + alignment interaction + malformed safety
+    let line = "Hi <u>ok</u> <span style=\"color:#2563eb\">blue 🌍</span> <!-- align:right -->";
+    let st = strip_inline_rich(line, 0);
+    assert_eq!(st.display, "Hi ok blue 🌍");
+    assert!(st.spans.iter().any(|s| s.style == RichSpanStyle::Underline && s.start_u16 == 3 && s.len_u16 == 2));
+    assert!(st.spans.iter().any(|s| s.style == RichSpanStyle::Color && s.target.as_deref() == Some("#2563EB")));
+    let bad = strip_inline_rich("Keep <span style=\"color:bad\">x</span> and <u>open", 0);
+    assert_eq!(bad.display, "Keep <span style=\"color:bad\">x</span> and <u>open");
+    assert!(bad.spans.is_empty());
+    let empty_ul = strip_inline_rich("A<u></u>B", 0);
+    assert_eq!(empty_ul.display, "AB");
+
+    // 3. clean_markdown_text removes underline & valid color spans
+    assert_eq!(
+        clean_markdown_text("<u>Hello</u> <span style=\"color:#DC2626\">World</span>", false),
+        "Hello World"
+    );
+
+    // 4. Wrap/unwrap pair, active style detection, and inline_close_advance
+    let wrapped = toggle_inline_wrap_pair("hello world", 0, 5, "<u>", "</u>");
+    assert_eq!(wrapped.2, "<u>hello</u>");
+    assert_eq!((wrapped.3, wrapped.4), (3, 8));
+    let sample = "<u>hello</u>";
+    let unwrapped = toggle_inline_wrap_pair(sample, 3, 8, "<u>", "</u>");
+    assert_eq!(unwrapped.2, "hello");
+    assert_eq!(enclosing_inline_pair(sample, 5, "<u>", "</u>"), Some((0, 12)));
+    assert_eq!(inline_close_advance(sample, 8), 4);
+    let col_sample = "<span style=\"color:#16A34A\">ok</span>";
+    assert_eq!(
+        enclosing_color_span(col_sample, 29),
+        Some((0, col_sample.len(), 28, "#16A34A".to_owned()))
+    );
+    assert_eq!(inline_close_advance(col_sample, 30), 7);
+    let (ul, sk, col) = inline_extra_styles_at_cursor("<u>a</u> ~~b~~ <span style=\"color:#DC2626\">c</span>", 4);
+    assert!(ul && !sk && col.is_none());
+    let (ul2, sk2, col2) = inline_extra_styles_at_cursor("<u>a</u> ~~b~~ <span style=\"color:#DC2626\">c</span>", 12);
+    assert!(!ul2 && sk2 && col2.is_none());
+    let (_, _, col3) = inline_extra_styles_at_cursor("<u>a</u> ~~b~~ <span style=\"color:#DC2626\">c</span>", 43);
+    assert_eq!(col3.as_deref(), Some("#DC2626"));
+
+    // 5. Daily note unfinished task extraction & rollover + template expansion
+    let prev = "# 2026-12-30\n- [ ] Ship v1\n- [x] Done item\n- [ ]   \n- [ ] Ship v1\n```\n- [ ] Not a task\n```\n* [ ] Write docs\n~~~\n- [ ] Code fence\n~~~\n";
+    let tasks = extract_unfinished_tasks(prev);
+    assert_eq!(tasks, vec!["- [ ] Ship v1".to_owned(), "- [ ] Write docs".to_owned()]);
+    let daily = build_daily_note_content("2026-12-31", &tasks);
+    assert!(daily.contains("# 2026-12-31"));
+    assert!(daily.contains("- [ ] Ship v1\n- [ ] Write docs\n"));
+    let empty_daily = build_daily_note_content("2026-12-31", &[]);
+    assert!(empty_daily.contains("## Tasks\n- [ ] \n"));
+    assert_eq!(
+        expand_template("# {{title}}\nDate: {{date}}", "2026-12-31", "Sprint Review"),
+        "# Sprint Review\nDate: 2026-12-31"
+    );
+
+    // 6. Core palette specs uniqueness & new command coverage
+    let mut ids = std::collections::BTreeSet::new();
+    for spec in PALETTE_SPECS {
+        assert!(ids.insert(spec.id), "duplicate core palette spec: {}", spec.id);
+    }
+    for req in [
+        "undo",
+        "redo",
+        "toggle_underline",
+        "toggle_strike",
+        "text_color",
+        "indent",
+        "outdent",
+        "smart_format",
+        "daily_note",
+        "rollover_tasks",
+        "new_from_template",
+        "ocr_image",
+    ] {
+        assert!(ids.contains(req), "missing core palette spec: {req}");
+    }
+}
+
+
