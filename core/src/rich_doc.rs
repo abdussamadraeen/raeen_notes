@@ -259,9 +259,31 @@ pub fn is_table_separator(t: &str) -> bool {
         })
 }
 
+/// Returns UTF-8 byte indices of unescaped `|` pipe delimiters (skipping `\|`).
+pub fn unescaped_pipe_indices(raw: &str) -> Vec<usize> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'|' {
+            let mut backslashes = 0usize;
+            let mut j = i;
+            while j > 0 && bytes[j - 1] == b'\\' {
+                backslashes += 1;
+                j -= 1;
+            }
+            if backslashes % 2 == 0 {
+                out.push(i);
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 /// Splits a Markdown pipe table line into exact UTF-8 byte ranges for each cell.
 pub fn split_table_cell_ranges(raw: &str) -> Vec<(usize, usize)> {
-    let mut pipes: Vec<usize> = raw.match_indices('|').map(|(idx, _)| idx).collect();
+    let mut pipes = unescaped_pipe_indices(raw);
     if pipes.len() < 2 {
         return Vec::new();
     }

@@ -337,6 +337,7 @@ pub fn run_gui(initial_files: Vec<PathBuf>) -> Result<(), String> {
     };
 
     let vault_root = paths.resolve_vault_dir(&settings);
+    let _ = slate_core::seed_welcome_vault(&vault_root);
     let vault = VaultStore::open(&paths.vault_db_file, vault_root);
 
     let mut state = Box::new(WindowState {

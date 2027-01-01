@@ -2013,8 +2013,8 @@ fn collect_note_files(
         if let Ok(ft) = entry.file_type() {
             if ft.is_dir() {
                 if matches!(
-                    name_str.as_ref(),
-                    ".git" | "node_modules" | "target" | ".obsidian" | ".slate" | "assets" | "exports"
+                    name_str.to_ascii_lowercase().as_str(),
+                    ".git" | "node_modules" | "target" | ".obsidian" | ".slate" | "assets" | "exports" | "templates"
                 ) {
                     continue;
                 }

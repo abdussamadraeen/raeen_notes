@@ -1556,7 +1556,7 @@ impl ScreenPainter {
         let theme_id = self.theme.kind as u8;
         let fm_skip = frontmatter_body_start_line(&head);
         let mut blocks = Vec::with_capacity(total_lines.saturating_sub(fm_skip));
-        let mut cur_y = 22.0f32;
+        let mut cur_y = 38.0f32;
         let mut in_fence = false;
         let mut active_table_aligns: Option<Vec<TextAlign>> = None;
         let mut total_words = 0usize;
@@ -1795,7 +1795,8 @@ impl ScreenPainter {
             }
 
             // Markdown Pipe Tables
-            let is_tbl_line = vis_trimmed.starts_with('|') && vis_trimmed.matches('|').count() >= 2;
+            let mut pipes = slate_core::unescaped_pipe_indices(vis_raw);
+            let is_tbl_line = vis_trimmed.starts_with('|') && pipes.len() >= 2;
             if !is_tbl_line {
                 active_table_aligns = None;
             }
@@ -1847,7 +1848,6 @@ impl ScreenPainter {
                 } else {
                     active_table_aligns.as_deref().unwrap_or(&[])
                 };
-                let mut pipes: Vec<usize> = vis_raw.match_indices('|').map(|(pi, _)| pi).collect();
                 if !vis_raw.trim_end().ends_with('|') {
                     pipes.push(vis_raw.len());
                 }
@@ -1864,7 +1864,8 @@ impl ScreenPainter {
                         let pipe_end_b = pipes.get(ci + 1).copied().unwrap_or(vis_raw.len());
                         let ro_u16 = vis_raw[..pipe_end_b].encode_utf16().count().max(re_u16);
                         let sub = &vis_raw[cs_b..ce_b];
-                        let stripped = strip_inline_rich(sub, 0);
+                        let sub_owned = sub.replace("\\|", "|");
+                        let stripped = strip_inline_rich(&sub_owned, 0);
                         let (layout, du16, disp_len, ch) =
                             build_styled_layout(&stripped, fmt, (col_w - 20.0).max(16.0), cell_align, next_is_sep, false, false, false);
                         max_ch = max_ch.max(ch);
@@ -3136,17 +3137,17 @@ impl ScreenPainter {
                         self.fill_soft_shadow_rounded(dc, brush, sx, sy + 2.0, sw, sh, 16.0, 11.0);
                         self.fill_elevated_surface(dc, brush, sx, sy, sw, sh, 16.0, sheet_col, theme.border_subtle);
                         self.draw_top_glass_rim(dc, brush, sx, sy, sw, 16.0);
-                        // Signature Atelier bookmark gradient hairline along top of paper sheet
+                        // Signature Atelier bookmark gradient hairline inset cleanly inside top paper border
                         let bm_hi = color_mix(theme.accent, hex(0xFFFFFF, 1.0), if theme.kind.is_dark() { 0.18 } else { 0.34 });
                         self.fill_linear_gradient_rounded(
                             dc,
-                            sx + 24.0,
-                            sy + 0.8,
+                            sx + 30.0,
+                            sy + 3.0,
                             (sw * 0.28).clamp(80.0, 180.0),
-                            2.6,
-                            1.3,
-                            (sx + 24.0, sy),
-                            (sx + 24.0 + (sw * 0.28).clamp(80.0, 180.0), sy),
+                            2.4,
+                            1.2,
+                            (sx + 30.0, sy + 3.0),
+                            (sx + 30.0 + (sw * 0.28).clamp(80.0, 180.0), sy + 3.0),
                             &[(0.0, theme.accent), (0.65, bm_hi), (1.0, D2D1_COLOR_F { a: 0.0, ..theme.accent })],
                         );
                         (sx, sy, sw, sh)
@@ -3201,25 +3202,6 @@ impl ScreenPainter {
                         if rich_top_line > 0 && active.is_markdown {
                             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                             self.draw_sticky_heading_bar(dc, brush, active, &metrics.primary, rich_top_line, ui);
-                        }
-                        if active.is_markdown && doc.word_count > 0 && ps_w >= 260.0 {
-                            let words = doc.word_count;
-                            let mins = (words / 200).max(1);
-                            let info = if words == 1 {
-                                "1 word".to_owned()
-                            } else {
-                                format!("{words} words · {mins} min")
-                            };
-                            let pw = (info.chars().count() as f32 * 6.2 + 18.0).clamp(66.0, 156.0);
-                            let px = ps_x + ps_w - pw - 16.0;
-                            let py = (ps_y + ps_h - 26.0).max(metrics.primary.y + 40.0);
-                            if let Some(ref ufmt) = self.ui_micro_fmt {
-                                dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-                                self.fill_soft_shadow_rounded(dc, brush, px, py + 1.0, pw, 20.0, 10.0, 3.0);
-                                self.fill_rounded(dc, brush, px, py, pw, 20.0, 10.0, D2D1_COLOR_F { a: 0.84, ..theme.surface_bg });
-                                self.stroke_rounded(dc, brush, px, py, pw, 20.0, 10.0, theme.border_subtle, 0.8);
-                                self.draw_ui_text(dc, brush, ufmt, &info, px, py, px + pw, py + 20.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_CENTER);
-                            }
                         }
                     }
                 } else {
@@ -3629,11 +3611,11 @@ impl ScreenPainter {
         let (caret_line, _) = tab.engine.byte_to_line_col(tab.cursor);
         let word_hi = Self::caret_word_for_highlight(tab, ui);
 
-        // Show compact #tag pills only when tagged (keep paper canvas calm & clutter-free)
-        if let Some(tags) = ui.vault.active_note_meta.as_ref().map(|m| &m.tags).filter(|t| !t.is_empty()) {
-            let meta_y = pane.y + 6.0 - scroll_y;
-            if meta_y + 18.0 >= pane.y && meta_y <= pane.y + pane.h {
-                if let Some(ref sfmt) = self.ui_micro_fmt {
+        // Quiet top header row inside the paper sheet: #tags left, reading stats right (never overlaps body text!)
+        let meta_y = pane.y + 18.0 - scroll_y;
+        if meta_y + 18.0 >= pane.y && meta_y <= pane.y + pane.h {
+            if let Some(ref sfmt) = self.ui_micro_fmt {
+                if let Some(tags) = ui.vault.active_note_meta.as_ref().map(|m| &m.tags).filter(|t| !t.is_empty()) {
                     let ts: Vec<String> = tags.iter().take(5).map(|t| format!("#{t}")).collect();
                     self.draw_ui_text(
                         dc,
@@ -3642,10 +3624,31 @@ impl ScreenPainter {
                         &ts.join("  "),
                         pane.text_x,
                         meta_y,
-                        pane.text_x + pane.text_area_w,
+                        pane.text_x + (pane.text_area_w - 110.0).max(80.0),
                         meta_y + 16.0,
                         theme.text_muted,
                         DWRITE_TEXT_ALIGNMENT_LEADING,
+                    );
+                }
+                if tab.is_markdown && doc.word_count > 0 && pane.text_area_w >= 240.0 {
+                    let words = doc.word_count;
+                    let mins = (words / 200).max(1);
+                    let info = if words == 1 {
+                        "1 word".to_owned()
+                    } else {
+                        format!("{words} words · {mins} min")
+                    };
+                    self.draw_ui_text(
+                        dc,
+                        brush,
+                        sfmt,
+                        &info,
+                        pane.text_x + pane.text_area_w - 130.0,
+                        meta_y,
+                        pane.text_x + pane.text_area_w,
+                        meta_y + 16.0,
+                        theme.text_muted,
+                        DWRITE_TEXT_ALIGNMENT_TRAILING,
                     );
                 }
             }
@@ -6144,7 +6147,15 @@ fn create_ui_fmt(dwrite: &IDWriteFactory, family: &[u16], size: f32, weight: win
         let f = dwrite.CreateTextFormat(PCWSTR(family.as_ptr()), None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us")).ok()?;
         let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        let _ = f.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 }, None);
+        let sign = dwrite.CreateEllipsisTrimmingSign(&f).ok();
+        let _ = f.SetTrimming(
+            &DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                delimiter: 0,
+                delimiterCount: 0,
+            },
+            sign.as_ref(),
+        );
         Some(f)
     }
 }

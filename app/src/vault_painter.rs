@@ -454,7 +454,7 @@ impl ScreenPainter {
                 draw_icon(dc, brush, rs, IconKind::FolderPlus, vx + fw - 22.0, iy + 10.0, 14.0, theme.accent, 1.35);
                 iy += 24.0;
 
-                let trash_footer_h = 38.0;
+                let trash_footer_h = 44.0;
                 let scroll_bottom = bottom - trash_footer_h;
                 dc.PushAxisAlignedClip(
                     &D2D_RECT_F { left: vx, top: iy, right: vx + fw - 1.0, bottom: scroll_bottom },
@@ -517,7 +517,10 @@ impl ScreenPainter {
                     }
                     fy += 22.0;
                     for (t, cnt) in ui.vault.tags.iter().take(12) {
-                        if fy + 25.0 >= iy && fy <= scroll_bottom {
+                        if fy + 24.0 > scroll_bottom {
+                            break;
+                        }
+                        if fy + 24.0 >= iy {
                             let active = ui.vault.tag_filter.as_deref() == Some(t.as_str());
                             if active {
                                 self.fill_rounded(dc, brush, vx + 8.0, fy, fw - 16.0, 24.0, 6.0, theme.accent_soft);

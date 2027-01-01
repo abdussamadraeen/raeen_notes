@@ -1095,6 +1095,50 @@ fn nested_inline_clear_format_tsv_action_items_and_bug_regressions() {
         slate_core::table_col_alignments(sep_vis.trim()),
         vec![slate_core::TextAlign::Left, slate_core::TextAlign::Center, slate_core::TextAlign::Right]
     );
+
+    // 12. Escaped pipe inside table cell does not split columns
+    let esc_row = "| Escaped (`A\\|B`) | Safe | Exact |";
+    let esc_cells = slate_core::split_table_cell_ranges(esc_row);
+    assert_eq!(esc_cells.len(), 3);
+    assert_eq!(&esc_row[esc_cells[0].0..esc_cells[0].1], "Escaped (`A\\|B`)");
+    assert_eq!(&esc_row[esc_cells[1].0..esc_cells[1].1], "Safe");
+    assert_eq!(&esc_row[esc_cells[2].0..esc_cells[2].1], "Exact");
+}
+
+#[test]
+fn demo_vault_seeds_all_features_cleanly() {
+    let dir = std::env::temp_dir().join(format!("slate_demo_seed_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    slate_core::seed_welcome_vault(&dir).expect("seed demo vault");
+
+    // Assets exist and have valid PNG / ink JSON formats
+    let banner = std::fs::read(dir.join("assets").join("studio-banner.png")).expect("banner png");
+    assert!(banner.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let sketch_raw = std::fs::read_to_string(dir.join("assets").join("atelier-sketch.ink.json")).expect("sketch");
+    let strokes = slate_core::decode_ink_json(&sketch_raw);
+    assert!(strokes.len() >= 10);
+
+    // Template exists
+    assert!(dir.join("Templates").join("Weekly Review.md").exists());
+
+    // Every seeded note parses cleanly and none are falsely flagged encrypted
+    let snap = slate_core::scan_vault(&dir);
+    assert!(snap.notes.len() >= 8, "expected rich demo notes, got {}", snap.notes.len());
+    assert!(snap.tasks.len() >= 6, "expected demo tasks, got {}", snap.tasks.len());
+    for n in &snap.notes {
+        let raw = std::fs::read_to_string(&n.abs_path).expect("read seeded note");
+        let parsed = slate_core::parse_rich_doc(&raw);
+        assert!(!parsed.encrypted, "note {} should not be locked", n.rel_path);
+        assert!(!slate_core::is_encrypted_note_doc(&raw), "note {} flagged encrypted", n.rel_path);
+    }
+
+    // Re-seeding never overwrites user edits
+    let welcome_p = dir.join("Welcome to Raeen Notes.md");
+    std::fs::write(&welcome_p, "# Custom User Note\n").expect("write custom");
+    slate_core::seed_welcome_vault(&dir).expect("re-seed");
+    assert_eq!(std::fs::read_to_string(&welcome_p).unwrap(), "# Custom User Note\n");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 

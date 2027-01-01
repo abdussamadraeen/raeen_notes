@@ -123,35 +123,570 @@ pub fn save_file_atomic(path: &Path, content: &str) -> Result<(), String> {
         })
 }
 
+fn has_any_live_markdown(dir: &Path, root: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else { return false };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if p.is_dir() {
+            if matches!(name.as_str(), ".trash" | "assets" | "exports" | ".git" | "templates") {
+                continue;
+            }
+            if has_any_live_markdown(&p, root) {
+                return true;
+            }
+        } else if p
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("md"))
+        {
+            if p.parent() == Some(root) || p.strip_prefix(root).is_ok() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn png_crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn png_adler32(data: &[u8]) -> u32 {
+    let mut a: u32 = 1;
+    let mut b: u32 = 0;
+    for &byte in data {
+        a = (a + byte as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    (b << 16) | a
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
+    out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(kind);
+    out.extend_from_slice(body);
+    let crc = png_crc32(&out[start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+fn write_atelier_banner_png(path: &Path) -> Result<(), String> {
+    let w: u32 = 520;
+    let h: u32 = 164;
+    let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
+
+    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t.clamp(0.0, 1.0);
+    let mix = |c1: [f32; 3], c2: [f32; 3], t: f32| -> [f32; 3] {
+        [lerp(c1[0], c2[0], t), lerp(c1[1], c2[1], t), lerp(c1[2], c2[2], t)]
+    };
+
+    for y in 0..h {
+        raw.push(0); // filter: none
+        let fy = y as f32 / (h - 1) as f32;
+        for x in 0..w {
+            let fx = x as f32 / (w - 1) as f32;
+            // Warm studio coral-amber gradient backdrop (matches the Raeen Notes logo palette)
+            let top = mix([251.0, 191.0, 114.0], [244.0, 114.0, 89.0], fx);
+            let bot = mix([234.0, 120.0, 86.0], [219.0, 74.0, 102.0], fx);
+            let mut col = mix(top, bot, fy);
+
+            // Soft diagonal specular sheen
+            let sheen = (1.0 - ((fx * 0.72 + fy * 0.55) - 0.34).abs() * 3.1).max(0.0);
+            col = mix(col, [255.0, 245.0, 224.0], sheen * 0.24);
+
+            // Subtle ambient dot matrix texture across backdrop
+            let gx = x % 20;
+            let gy = y % 20;
+            if gx == 10 && gy == 10 {
+                col = mix(col, [255.0, 255.0, 255.0], 0.14);
+            }
+
+            // Rounded floating paper sheet card in center
+            let (cx0, cy0, cx1, cy1, cr) = (44.0_f32, 22.0_f32, 476.0_f32, 144.0_f32, 14.0_f32);
+            let signed_rr = |px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32| -> f32 {
+                let hx = (x1 - x0) * 0.5;
+                let hy = (y1 - y0) * 0.5;
+                let qx = (px - (x0 + hx)).abs() - (hx - r);
+                let qy = (py - (y0 + hy)).abs() - (hy - r);
+                (qx.max(0.0).hypot(qy.max(0.0))) + qx.max(qy).min(0.0) - r
+            };
+
+            // Card drop shadow
+            let d_sh = signed_rr(x as f32, y as f32 - 5.0, cx0, cy0, cx1, cy1, cr);
+            if d_sh < 10.0 {
+                let sh_a = ((10.0 - d_sh) / 14.0).clamp(0.0, 1.0) * 0.24;
+                col = mix(col, [90.0, 32.0, 26.0], sh_a);
+            }
+
+            // Back tilted-offset glass sheet
+            let d_back = signed_rr(x as f32 - 6.0, y as f32 + 3.0, cx0 + 10.0, cy0 - 3.0, cx1 + 2.0, cy1 - 3.0, cr);
+            if d_back < 0.8 {
+                col = mix(col, [255.0, 250.0, 245.0], 0.34);
+            }
+
+            // Foreground archival cream sheet
+            let d_card = signed_rr(x as f32, y as f32, cx0, cy0, cx1, cy1, cr);
+            if d_card <= 0.8 {
+                let edge_aa = (0.8 - d_card).clamp(0.0, 1.0);
+                let mut paper = mix([255.0, 253.0, 249.0], [248.0, 242.0, 234.0], fy);
+                // Top bookmark coral-amber ribbon
+                if (y as f32) >= cy0 && (y as f32) <= cy0 + 4.0 && (x as f32) >= cx0 + 28.0 && (x as f32) <= cx0 + 132.0 {
+                    let bt = ((x as f32) - (cx0 + 28.0)) / 104.0;
+                    paper = mix([234.0, 88.0, 68.0], [249.0, 168.0, 74.0], bt);
+                }
+                // Crisp minimalist heading + ruled note bars
+                let d_title = signed_rr(x as f32, y as f32, 74.0, 48.0, 258.0, 61.0, 6.0);
+                let d_l1 = signed_rr(x as f32, y as f32, 74.0, 76.0, 318.0, 82.0, 3.0);
+                let d_l2 = signed_rr(x as f32, y as f32, 74.0, 92.0, 286.0, 98.0, 3.0);
+                let d_l3 = signed_rr(x as f32, y as f32, 74.0, 108.0, 236.0, 114.0, 3.0);
+                if d_title < 0.8 {
+                    paper = mix(paper, [39.0, 43.0, 56.0], (0.8 - d_title).clamp(0.0, 1.0) * 0.90);
+                } else if d_l1 < 0.8 || d_l2 < 0.8 || d_l3 < 0.8 {
+                    let dm = d_l1.min(d_l2).min(d_l3);
+                    paper = mix(paper, [160.0, 148.0, 138.0], (0.8 - dm).clamp(0.0, 1.0) * 0.45);
+                }
+                // Coral-amber pill tag badge on top right of sheet
+                let d_pill = signed_rr(x as f32, y as f32, 372.0, 44.0, 446.0, 66.0, 11.0);
+                if d_pill < 0.8 {
+                    paper = mix(paper, [254.0, 232.0, 218.0], (0.8 - d_pill).clamp(0.0, 1.0));
+                }
+                // Sweeping golden-coral ink signature flourish on lower right
+                if x >= 270 && x <= 448 {
+                    let t = (x as f32 - 270.0) / 178.0;
+                    let wave_y = 112.0 + (t * std::f32::consts::PI * 2.1).sin() * 11.0 * (1.0 - t * 0.35);
+                    let dist = (y as f32 - wave_y).abs();
+                    if dist < 2.6 {
+                        let ink = mix([245.0, 158.0, 11.0], [225.0, 72.0, 92.0], t);
+                        paper = mix(paper, ink, ((2.6 - dist) / 2.2).clamp(0.0, 1.0));
+                    }
+                }
+                // Stylized subtle tilted fountain pen silhouette dot accent
+                let dx = x as f32 - 446.0;
+                let dy = y as f32 - 112.0;
+                let dist_dot = dx.hypot(dy);
+                if dist_dot < 5.5 {
+                    paper = mix(paper, [234.0, 88.0, 68.0], ((5.5 - dist_dot) / 2.0).clamp(0.0, 1.0));
+                }
+                col = mix(col, paper, edge_aa);
+            }
+
+            raw.push(col[0].round().clamp(0.0, 255.0) as u8);
+            raw.push(col[1].round().clamp(0.0, 255.0) as u8);
+            raw.push(col[2].round().clamp(0.0, 255.0) as u8);
+        }
+    }
+
+    // Wrap raw scanlines in valid uncompressed zlib stream (deflate stored blocks)
+    let mut zlib = Vec::with_capacity(raw.len() + 32);
+    zlib.push(0x78); // CMF: deflate, 32K window
+    zlib.push(0x01); // FLG: fastest, valid check bits
+    let mut off = 0usize;
+    while off < raw.len() {
+        let end = (off + 65535).min(raw.len());
+        let chunk = &raw[off..end];
+        let bfinal = if end == raw.len() { 1u8 } else { 0u8 };
+        zlib.push(bfinal);
+        let len = chunk.len() as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(chunk);
+        off = end;
+    }
+    zlib.extend_from_slice(&png_adler32(&raw).to_be_bytes());
+
+    let mut png = Vec::with_capacity(zlib.len() + 64);
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.push(8); // bit depth
+    ihdr.push(2); // color type: RGB
+    ihdr.push(0); // compression
+    ihdr.push(0); // filter
+    ihdr.push(0); // interlace
+    push_png_chunk(&mut png, b"IHDR", &ihdr);
+    push_png_chunk(&mut png, b"IDAT", &zlib);
+    push_png_chunk(&mut png, b"IEND", &[]);
+
+    fs::write(path, png).map_err(|e| format!("write banner failed: {e}"))
+}
+
+fn write_atelier_sketch(path: &Path) -> Result<(), String> {
+    use crate::ink_model::{encode_ink_json, InkStroke};
+
+    let rounded_box = |x: f32, y: f32, w: f32, h: f32| -> Vec<(f32, f32)> {
+        let r = 14.0_f32;
+        vec![
+            (x + r, y), (x + w - r, y), (x + w, y + r),
+            (x + w, y + h - r), (x + w - r, y + h), (x + r, y + h),
+            (x, y + h - r), (x, y + r), (x + r, y),
+        ]
+    };
+    let strokes = vec![
+        // Soft highlighter backdrop bands behind the three architecture boxes
+        InkStroke { color_rgb: 0xFDE68A, width: 28.0, alpha: 0.45, kind: 4, points: vec![(52.0, 126.0), (196.0, 126.0)], widths: vec![] },
+        InkStroke { color_rgb: 0xBFDBFE, width: 28.0, alpha: 0.45, kind: 4, points: vec![(282.0, 126.0), (458.0, 126.0)], widths: vec![] },
+        InkStroke { color_rgb: 0xBBF7D0, width: 28.0, alpha: 0.45, kind: 4, points: vec![(536.0, 126.0), (688.0, 126.0)], widths: vec![] },
+        // Three boxes: Vault (.md) -> slate-core -> Windows / Android
+        InkStroke { color_rgb: 0xEA580C, width: 3.4, alpha: 1.0, kind: 0, points: rounded_box(42.0, 74.0, 166.0, 108.0), widths: vec![] },
+        InkStroke { color_rgb: 0x2563EB, width: 3.6, alpha: 1.0, kind: 1, points: rounded_box(272.0, 66.0, 196.0, 124.0), widths: vec![] },
+        InkStroke { color_rgb: 0x0D9488, width: 3.4, alpha: 1.0, kind: 0, points: rounded_box(526.0, 74.0, 172.0, 108.0), widths: vec![] },
+        // Connecting sweeping ink arrows
+        InkStroke { color_rgb: 0x1E293B, width: 3.0, alpha: 0.92, kind: 1, points: vec![(212.0, 128.0), (242.0, 120.0), (266.0, 128.0)], widths: vec![] },
+        InkStroke { color_rgb: 0x1E293B, width: 3.0, alpha: 0.92, kind: 1, points: vec![(252.0, 114.0), (268.0, 128.0), (252.0, 141.0)], widths: vec![] },
+        InkStroke { color_rgb: 0x1E293B, width: 3.0, alpha: 0.92, kind: 1, points: vec![(474.0, 128.0), (500.0, 120.0), (520.0, 128.0)], widths: vec![] },
+        InkStroke { color_rgb: 0x1E293B, width: 3.0, alpha: 0.92, kind: 1, points: vec![(506.0, 114.0), (522.0, 128.0), (506.0, 141.0)], widths: vec![] },
+        // Decorative hand-sketched card lines inside boxes
+        InkStroke { color_rgb: 0x9A3412, width: 2.8, alpha: 0.85, kind: 0, points: vec![(74.0, 112.0), (176.0, 112.0)], widths: vec![] },
+        InkStroke { color_rgb: 0x9A3412, width: 2.2, alpha: 0.65, kind: 0, points: vec![(74.0, 134.0), (154.0, 134.0)], widths: vec![] },
+        InkStroke { color_rgb: 0x1D4ED8, width: 3.2, alpha: 0.9, kind: 0, points: vec![(306.0, 108.0), (434.0, 108.0)], widths: vec![] },
+        InkStroke { color_rgb: 0x1D4ED8, width: 2.4, alpha: 0.7, kind: 0, points: vec![(306.0, 132.0), (412.0, 132.0)], widths: vec![] },
+        InkStroke { color_rgb: 0x1D4ED8, width: 2.4, alpha: 0.7, kind: 0, points: vec![(306.0, 154.0), (390.0, 154.0)], widths: vec![] },
+        InkStroke { color_rgb: 0x0F766E, width: 2.8, alpha: 0.85, kind: 0, points: vec![(558.0, 112.0), (664.0, 112.0)], widths: vec![] },
+        InkStroke { color_rgb: 0x0F766E, width: 2.2, alpha: 0.65, kind: 0, points: vec![(558.0, 134.0), (642.0, 134.0)], widths: vec![] },
+        // Bottom artistic Bezier ink wave + accent loop showing smooth fountain curve rendering
+        InkStroke {
+            color_rgb: 0xE11D48,
+            width: 3.8,
+            alpha: 0.88,
+            kind: 3,
+            points: (0..=28)
+                .map(|i| {
+                    let t = i as f32 / 28.0;
+                    let x = 64.0 + t * 612.0;
+                    let y = 278.0 + (t * std::f32::consts::PI * 3.0).sin() * 28.0 * (1.0 - t * 0.2);
+                    (x, y)
+                })
+                .collect(),
+            widths: vec![],
+        },
+        InkStroke {
+            color_rgb: 0xF59E0B,
+            width: 5.5,
+            alpha: 0.65,
+            kind: 4,
+            points: (0..=24)
+                .map(|i| {
+                    let t = i as f32 / 24.0;
+                    (118.0 + t * 504.0, 326.0 + (t * std::f32::consts::PI * 2.0).cos() * 12.0)
+                })
+                .collect(),
+            widths: vec![],
+        },
+        // Hand-drawn checkmark badge
+        InkStroke {
+            color_rgb: 0x16A34A,
+            width: 4.0,
+            alpha: 0.95,
+            kind: 0,
+            points: vec![(342.0, 360.0), (362.0, 382.0), (402.0, 336.0)],
+            widths: vec![],
+        },
+    ];
+    fs::write(path, encode_ink_json(&strokes).as_bytes())
+        .map_err(|e| format!("write sketch failed: {e}"))
+}
+
 pub fn seed_welcome_vault(vault_root: &Path) -> Result<(), String> {
     fs::create_dir_all(vault_root).map_err(|e| format!("create vault root failed: {e}"))?;
-    let work = vault_root.join("Work");
-    let personal = vault_root.join("Personal");
-    fs::create_dir_all(&work).map_err(|e| format!("{e}"))?;
-    fs::create_dir_all(&personal).map_err(|e| format!("{e}"))?;
-    let assets = vault_root.join("assets");
-    let _ = fs::create_dir_all(&assets);
-
-    let has_md = fs::read_dir(vault_root)
-        .ok()
-        .into_iter()
-        .flatten()
-        .filter_map(|e| e.ok())
-        .any(|e| {
-            e.path().extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("md")).unwrap_or(false)
-        });
-    if has_md {
+    if has_any_live_markdown(vault_root, vault_root) {
         return Ok(());
     }
 
-    let welcome = "---\npinned: true\ntags: [welcome, guide]\n---\n\n# Welcome to Slate\n\nSlate stores your notes as ==plain UTF-8 Markdown files== inside real folders — identical on **Windows** and **Android**.\n\n> [!TIP] Try resizing images, drawing freehand sketches, recording voice memos, or exporting multi-page PDFs from Share.\n\n## Highlights\n| Feature | Windows | Android |\n| --- | --- | --- |\n| Shared Core | `slate-core` | `slate-core` JNI |\n| Themes | Paper, Sepia, Graphite, OLED | Identical |\n| Format | `.md` + `assets/` | Identical |\n\n## Quick Checklist\n1. Create a folder or note from the sidebar\n2. Type `/` for tables, checklists, callouts, and templates\n3. Sync your vault folder between Android & Windows freely\n\n- [ ] Tap to check off a task\n- [ ] Open [[Personal/Reading List]]\n";
-    let _ = save_file_atomic(&vault_root.join("Welcome to Slate.md"), welcome);
+    let showcase = vault_root.join("Feature Showcase");
+    let work = vault_root.join("Work");
+    let personal = vault_root.join("Personal");
+    let templates = vault_root.join("Templates");
+    let assets = vault_root.join("assets");
+    for d in [&showcase, &work, &personal, &templates, &assets] {
+        fs::create_dir_all(d).map_err(|e| format!("{e}"))?;
+    }
 
-    let reading = "---\ntags: [reading]\n---\n\n# Reading List\n\nQuiet notes and articles worth revisiting.\n\n- [ ] The Design of Everyday Things\n- [ ] Working in Public\n";
+    let _ = write_atelier_banner_png(&assets.join("studio-banner.png"));
+    let _ = write_atelier_sketch(&assets.join("atelier-sketch.ink.json"));
+
+    let welcome = "\
+---
+pinned: true
+tags: [welcome, demo, guide]
+---
+
+# Welcome to Raeen Notes
+
+![Atelier Studio Banner|width=520|align=center](assets/studio-banner.png)
+
+A fast, tactile desktop notebook built in pure Rust & Direct2D — your notes live as ==plain UTF-8 Markdown files== inside real folders, ready for **Windows** and **Android** with zero lock-in.
+
+> [!TIP] Press `Ctrl+P` for the command palette, `/` inside any line for quick blocks, or `F11` to enter distraction-free Reading Mode.
+
+## What's Inside This Demo Vault
+| Demo Note | Features Tested | Location |
+| :--- | :---: | ---: |
+| [[Feature Showcase/Rich Formatting & Colors]] | H1–H6, Colors, Alignment, Code | Showcase |
+| [[Feature Showcase/Tables & Spreadsheets]] | Aligned Pipes & Escaped Cells | Showcase |
+| [[Feature Showcase/Media, Sketch & Diagrams]] | Inline PNG & Vector `.ink.json` | Showcase |
+| [[Feature Showcase/Safe Code & Encryption Guide]] | Fence-Aware Lock Check | Showcase |
+| [[Work/Product Roadmap & Meeting]] | Action Items & Backlinks | Work |
+| [[Personal/Tasks & Daily Habits]] | Interactive Checklists | Personal |
+
+## Quick Tour Checklist
+1. Click any formatting pill in the **floating glass toolbar** above
+2. Switch paper templates or fonts from **Style** (top toolbar)
+3. Open **Gallery View** or **Tasks View** from the left sidebar
+
+- [x] Seed default demo vault with images & vector sketch
+- [ ] Click a note on the left to test every feature live
+- [ ] Try switching themes from the top-right **Palette** button
+- [ ] Open [[Work/Project Brief]] and inspect **Backlinks**
+";
+    let _ = save_file_atomic(&vault_root.join("Welcome to Raeen Notes.md"), welcome);
+
+    let rich = "\
+---
+tags: [demo, formatting, typography]
+---
+
+# Rich Formatting & Colors
+
+## Headings & Hierarchy
+### Subheading Level 3
+#### Section Level 4
+
+Every inline style works cleanly together: **bold**, *italic*, ***bold italic***, <u>underlined</u>, ~~strikethrough~~, ==highlighted==, and `inline code`.
+
+## Palette Text Colors
+Try mixing pigment accents right inside prose: <span style=\"color:#DC2626\">Crimson Alert</span>, <span style=\"color:#EA580C\">Warm Amber</span>, <span style=\"color:#16A34A\">Emerald Done</span>, <span style=\"color:#2563EB\">Cobalt Link</span>, and <span style=\"color:#7C3AED\">Violet Insight</span>.
+
+## Paragraph Alignment
+Centered pull quote for editorial rhythm. <!-- align:center -->
+
+Right-aligned sign-off — Raeen Studio. <!-- align:right -->
+
+Justified copy keeps longer essays aligned along both left and right paper margins so reading on wide desktop monitors feels calm, balanced, and publication-grade. <!-- align:justify -->
+
+## Callouts & Code
+> [!NOTE] Clean Markdown hides raw syntax while keeping your underlying `.md` file readable anywhere.
+
+> [!WARNING] Toggle **Source** on the top right whenever you want to inspect the exact Markdown characters.
+
+> [!STICKY] Sticky reminder: Use `Alt+Shift+F` to run Smart Format on pasted drafts.
+
+```rust
+fn hello_raeen() -> &'static str {
+    \"Zero Electron, pure Direct2D speed!\"
+}
+```
+
+---
+
+Return to [[Welcome to Raeen Notes]] or inspect [[Feature Showcase/Tables & Spreadsheets]].
+";
+    let _ = save_file_atomic(&showcase.join("Rich Formatting & Colors.md"), rich);
+
+    let tables = "\
+---
+tags: [demo, tables, spreadsheets]
+---
+
+# Tables & Spreadsheets
+
+Use the **Table** button on the floating toolbar for an interactive grid picker, right-click any cell to add/remove rows or columns, or copy cells directly from Excel / Google Sheets and run **Paste as Table**.
+
+## Column Alignment Showcase
+| Feature | Support | Latency / Size |
+| :--- | :---: | ---: |
+| Left, Center & Right Columns | Built-in | `< 1 ms` |
+| Escaped Pipe Cell (`A\\|B`) | Safe | Exact |
+| Trailing Spaces in Cell | Stays Inside Cell | Fixed |
+| TSV / CSV Clipboard Import | Ready | 1-Click |
+
+## Quarterly Studio Plan
+| Milestone | Owner | Status | Progress |
+| :--- | :--- | :---: | ---: |
+| Bezier Duotone Icons | Design | Done | 100% |
+| Atelier Glass Toolbar | UI | Done | 100% |
+| Demo Vault & Screenshots | QA | Ready | 100% |
+| Android Parity Sync | Mobile | Queued | Next |
+
+## Sample TSV Snippet (Try Copying & Paste as Table)
+```text
+Item\tQty\tPrice
+Cotton Paper Pad\t2\t$14
+Fountain Ink Bottle\t1\t$18
+Brass Pen Clip\t3\t$9
+```
+
+See also [[Work/Project Brief]] and [[Welcome to Raeen Notes]].
+";
+    let _ = save_file_atomic(&showcase.join("Tables & Spreadsheets.md"), tables);
+
+    let media = "\
+---
+tags: [demo, media, sketch, ocr]
+---
+
+# Media, Sketch & Diagrams
+
+Images and vector sketches are stored cleanly inside `assets/` next to your Markdown notes — copy, paste, drag-drop, resize, align, caption, crop, or extract text with built-in Windows OCR.
+
+## Centered & Sized Banner Image
+![Atelier Studio Banner|width=500|align=center](assets/studio-banner.png)
+
+> [!TIP] Right-click any image to **Edit Caption**, **Crop**, **Resize** (`25%` / `50%` / `75%` / `Full`), **Align**, **Copy Text (OCR)**, or **Save As**.
+
+## Interactive Vector Ink Sketch (`.ink.json`)
+![Shared Core Architecture Sketch](assets/atelier-sketch.ink.json)
+
+Right-click the sketch above to re-open it in the **Ink Studio** with Monoline Pen, Fountain Calligraphy, Pencil, Brush, Highlighter, Stroke Eraser, and Lasso Select.
+
+Return to [[Welcome to Raeen Notes]].
+";
+    let _ = save_file_atomic(&showcase.join("Media, Sketch & Diagrams.md"), media);
+
+    let enc_guide = "\
+---
+tags: [demo, security, encryption]
+---
+
+# Safe Code & Encryption Guide
+
+Real locked notes use AES-GCM encryption via the **Lock** button on the top-right utility bar — they stay protected until you enter your password.
+
+## Fence-Aware Detection Test
+Mentions of the envelope prefix inside a fenced code block (like documentation or snippets below) will **not** falsely lock this note:
+
+```text
+SLATE-ENC-V1:example-only-not-a-real-encrypted-note
+```
+
+You can edit, format, and save this note normally!
+
+Back to [[Welcome to Raeen Notes]].
+";
+    let _ = save_file_atomic(&showcase.join("Safe Code & Encryption Guide.md"), enc_guide);
+
+    let meeting = "\
+---
+tags: [work, meeting, roadmap]
+---
+
+# Product Roadmap & Meeting
+
+**Date:** 2027-01-01 · **Topic:** Atelier Windows Release
+
+## Agenda
+1. Review smooth Bezier duotone icons across toolbars & popovers
+2. Confirm Atelier floating paper sheet and glass dock contrast
+3. Prepare next sprint items for Android visual parity
+
+## Decisions & Action Items
+- [x] Ship unified `ACTION_OVERFLOW_ITEMS` list with truthful labels
+- [ ] Run visual inspection across Paper and Dark themes
+TODO: Share demo screenshots note with testers
+action: Verify PDF incremental save after annotation rotation
+
+## Cross-References
+Linked notes: [[Welcome to Raeen Notes]] · [[Work/Project Brief]] · [[Feature Showcase/Tables & Spreadsheets]]
+";
+    let _ = save_file_atomic(&work.join("Product Roadmap & Meeting.md"), meeting);
+
+    let brief = "\
+---
+tags: [work, planning]
+---
+
+# Project Brief
+
+> [!NOTE] Shared Rust engine (`slate-core`) keeps Windows and Android fast and consistent.
+
+## Goals
+- Zero-lag Direct2D / DirectComposition canvas on Windows
+- Pure UTF-8 Markdown storage with local SQLite search & backlinks
+- Tactile stationery aesthetics that stay serene for daily writing
+
+## Milestones
+| Phase | Status | Target |
+| :--- | :---: | ---: |
+| Core Engine | Ready | Done |
+| Atelier Windows UI | Active | Done |
+| Android Visual Sync | Planned | Next |
+
+- [x] Move themes, parser, and templates into `slate-core`
+- [ ] Review PDF export layout with annotated pages
+
+See [[Work/Product Roadmap & Meeting]] and [[Welcome to Raeen Notes]].
+";
+    let _ = save_file_atomic(&work.join("Project Brief.md"), brief);
+
+    let tasks = "\
+---
+tags: [personal, tasks, habits]
+---
+
+# Tasks & Daily Habits
+
+Open **Tasks** in the left sidebar to view and check off tasks gathered across every note in your vault.
+
+## Today
+- [ ] Sketch next app icon refinement in Ink Studio
+- [ ] Capture screenshots for the visual tour
+- [x] Verify all 10 curated themes in the Theme Gallery
+
+## Weekly Habits
+- [ ] Back up `Documents/Slate Notes` folder
+- [ ] Review open action items from [[Work/Product Roadmap & Meeting]]
+- [x] Keep every note readable in plain Markdown
+";
+    let _ = save_file_atomic(&personal.join("Tasks & Daily Habits.md"), tasks);
+
+    let reading = "\
+---
+tags: [personal, reading]
+---
+
+# Reading List
+
+Quiet books, essays, and references worth revisiting.
+
+- [x] *The Elements of Typographic Style* — Robert Bringhurst
+- [ ] *The Design of Everyday Things* — Don Norman
+- [ ] *Working in Public* — Nadia Eghbal
+
+> [!NOTE] Highlight favorite passages with `==double equals==` so they pop off the cream sheet.
+
+Useful reference: [Direct2D Documentation](https://learn.microsoft.com/en-us/windows/win32/direct2d/direct2d-portal)
+";
     let _ = save_file_atomic(&personal.join("Reading List.md"), reading);
 
-    let brief = "---\ntags: [work, planning]\n---\n\n# Project Brief\n\n> [!NOTE] Shared Rust engine keeps Windows and Android in sync.\n\n## Milestones\n| Phase | Status | Target |\n| --- | --- | --- |\n| Core Engine | Ready | Done |\n| Android App | Active | Now |\n\n- [x] Move themes, parser, and templates into `slate-core`\n- [ ] Review PDF export layout\n";
-    let _ = save_file_atomic(&work.join("Project Brief.md"), brief);
+    let weekly_tpl = "\
+---
+tags: [template, review]
+---
+
+# {{title}} — {{date}}
+
+## Wins This Week
+- 
+
+## Open Tasks to Roll Forward
+- [ ] 
+
+## Focus for Next Week
+1. 
+";
+    let _ = save_file_atomic(&templates.join("Weekly Review.md"), weekly_tpl);
     Ok(())
 }
 
@@ -173,7 +708,9 @@ fn scan_dir(
         }
         let Ok(meta) = entry.metadata() else { continue };
         if meta.is_dir() {
-            if !is_trash_dir && name.eq_ignore_ascii_case("assets") {
+            if !is_trash_dir
+                && (name.eq_ignore_ascii_case("assets") || name.eq_ignore_ascii_case("templates"))
+            {
                 continue;
             }
             if name == ".trash" {
@@ -343,7 +880,7 @@ pub fn filter_notes<'a>(
     let mut sem_scored: Vec<(f32, &str)> = base
         .iter()
         .map(|n| (cosine_i8(&q_vec, &n.vec), n.rel_path.as_str()))
-        .filter(|&(sc, _)| sc > 0.14)
+        .filter(|&(sc, _)| sc > 0.28)
         .collect();
     sem_scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
     let sem_refs: Vec<&str> = sem_scored.iter().take(40).map(|x| x.1).collect();

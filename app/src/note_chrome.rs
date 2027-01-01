@@ -302,7 +302,7 @@ fn layout_action_buttons(
     });
     rx -= 4.0;
 
-    let fw = (folder_lbl.chars().count() as f32 * 6.8 + 40.0).clamp(68.0, 126.0);
+    let fw = (folder_lbl.chars().count() as f32 * 6.8 + 40.0).clamp(68.0, 128.0);
     let mut folder_rect = [0.0; 4];
     if rx - fw > x0 + 170.0 {
         rx -= fw;
@@ -366,20 +366,20 @@ fn layout_action_buttons(
         ("", Some(IconKind::Highlighter), 23.0, HitRegion::FmtHighlight),
         ("", Some(IconKind::TextColor), 23.0, HitRegion::FmtTextColor),
         ("", Some(IconKind::ClearFormat), 22.0, HitRegion::FmtClearFormat),
+        ("", Some(IconKind::Bullet), 22.0, HitRegion::FmtBullet),
+        ("", Some(IconKind::NumberedList), 22.0, HitRegion::FmtNumbered),
+        ("", Some(IconKind::Tasks), 22.0, HitRegion::FmtChecklist),
+        ("", Some(IconKind::Table), 22.0, HitRegion::FmtTable),
+        ("", Some(IconKind::Quote), 22.0, HitRegion::FmtQuote),
+        ("", Some(IconKind::Sparkle), 22.0, HitRegion::FmtSmartFormat),
         ("", Some(IconKind::PaintBrush), 22.0, HitRegion::FmtFormatPainter),
         ("", Some(IconKind::AlignLeft), 21.0, HitRegion::FmtAlignLeft),
         ("", Some(IconKind::AlignCenter), 21.0, HitRegion::FmtAlignCenter),
         ("", Some(IconKind::AlignRight), 21.0, HitRegion::FmtAlignRight),
         ("", Some(IconKind::AlignJustify), 21.0, HitRegion::FmtAlignJustify),
-        ("", Some(IconKind::Bullet), 22.0, HitRegion::FmtBullet),
-        ("", Some(IconKind::NumberedList), 22.0, HitRegion::FmtNumbered),
-        ("", Some(IconKind::Tasks), 22.0, HitRegion::FmtChecklist),
         ("", Some(IconKind::Outdent), 21.0, HitRegion::FmtOutdent),
         ("", Some(IconKind::Indent), 21.0, HitRegion::FmtIndent),
-        ("", Some(IconKind::Quote), 22.0, HitRegion::FmtQuote),
-        ("", Some(IconKind::Table), 22.0, HitRegion::FmtTable),
         ("", Some(IconKind::Divider), 21.0, HitRegion::FmtDivider),
-        ("", Some(IconKind::Sparkle), 22.0, HitRegion::FmtSmartFormat),
     ];
     for (lbl, ico, bw, reg) in fmt_items {
         if lx + bw > limit {
@@ -398,7 +398,7 @@ fn layout_action_buttons(
             label: lbl,
             icon: ico,
         });
-        let extra_gap = if matches!(reg, HitRegion::FmtFormatPainter | HitRegion::FmtAlignJustify | HitRegion::FmtSmartFormat) { 6.0 } else { 1.5 };
+        let extra_gap = if matches!(reg, HitRegion::FmtClearFormat | HitRegion::FmtTable | HitRegion::FmtSmartFormat) { 6.0 } else { 1.5 };
         lx += bw + extra_gap;
     }
 
@@ -997,7 +997,7 @@ impl ScreenPainter {
                     }
                 }
             }
-            if matches!(b.region, HitRegion::FmtRedo | HitRegion::FmtFormatPainter | HitRegion::FmtAlignJustify | HitRegion::FmtSmartFormat) {
+            if matches!(b.region, HitRegion::FmtRedo | HitRegion::FmtClearFormat | HitRegion::FmtTable | HitRegion::FmtSmartFormat) {
                 self.fill_rect(dc, brush, bx + bw + 3.5, by + 6.0, 1.0, bh - 12.0, theme.border_subtle);
             }
         }
