@@ -814,12 +814,12 @@ impl ScreenPainter {
         }
 
         if hovered {
-            let bx = if thumb_path.as_ref().map(|p| p.exists()).unwrap_or(false) {
+            let bx = if has_thumb {
                 x + w - 100.0
             } else {
                 x + w - 48.0
             };
-            let by = if thumb_path.as_ref().map(|p| p.exists()).unwrap_or(false) { y + 24.0 } else { y + 8.0 };
+            let by = if has_thumb { y + 24.0 } else { y + 8.0 };
             self.fill_rounded(dc, brush, bx, by, 20.0, 20.0, 5.0, theme.overlay_bg);
             draw_icon(dc, brush, rs, if note.pinned { IconKind::PinFilled } else { IconKind::Pin }, bx + 10.0, by + 10.0, 11.0, if note.pinned { theme.warn } else { theme.text_muted }, 1.25);
             self.fill_rounded(dc, brush, bx + 22.0, by, 20.0, 20.0, 5.0, theme.overlay_bg);
@@ -1065,7 +1065,7 @@ impl ScreenPainter {
         self.fill_rect(dc, brush, x0, top, w, h, theme.canvas_bg);
         dc.PushAxisAlignedClip(&D2D_RECT_F { left: x0, top, right: x0 + w, bottom: top + h }, D2D1_ANTIALIAS_MODE_ALIASED);
 
-        if let (Some(ui_title), Some(ui_micro), Some(ui_small), Some(ui_card)) = (
+        if let (Some(ui_title), Some(_ui_micro), Some(ui_small), Some(ui_card)) = (
             &self.ui_title_fmt,
             &self.ui_micro_fmt,
             &self.ui_small_fmt,
@@ -1107,7 +1107,17 @@ impl ScreenPainter {
                 self.draw_input_caret(dc, brush, ui_card, &ui.vault.task_input, cx + 38.0, iy, iy + 40.0, cx + col_w - 16.0, ui.caret_visible, theme.accent);
             }
 
-            let list_top = top + 126.0;
+        }
+        let list_top = top + 126.0;
+        dc.PopAxisAlignedClip();
+        dc.PushAxisAlignedClip(&D2D_RECT_F { left: x0, top: list_top, right: x0 + w, bottom: top + h }, D2D1_ANTIALIAS_MODE_ALIASED);
+        if let (Some(ui_micro), Some(ui_small), Some(ui_card)) = (
+            &self.ui_micro_fmt,
+            &self.ui_small_fmt,
+            &self.ui_card_title_fmt,
+        ) {
+            let col_w = (w - 64.0).clamp(300.0, 720.0);
+            let cx = x0 + (w - col_w) * 0.5;
             let mut ry = list_top - ui.vault.workspace_scroll;
             let mut printed_done_hdr = false;
             if ui.vault.tasks.iter().any(|t| !t.done) {
@@ -1371,7 +1381,7 @@ impl ScreenPainter {
         // Gallery Grid Full Canvas (Samsung Notes Folders view)
         if ui.vault.gallery_mode && ui.vault.view != VaultView::Tasks && x >= m.vault_w {
             let x0 = m.vault_w;
-            let w = (width - x0).max(200.0);
+            let w = (m.primary.x + m.primary.w - x0).max(200.0);
             let hy = m.editor_top + 18.0;
             let (search_r, list_opt, pdf_opt, create_opt, _) = Self::gallery_header_rects(x0, w, hy);
             if y >= search_r[1] && y <= search_r[1] + search_r[3] {

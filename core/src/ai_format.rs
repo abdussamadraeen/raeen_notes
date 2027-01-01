@@ -26,15 +26,26 @@ pub fn smart_format_note(raw: &str) -> String {
 
     let mut seen_title = false;
     let mut in_fence = false;
+    let mut fence_ch = b'`';
+    let mut fence_len = 0usize;
     let mut prev_blank = true;
 
     for &raw_line in &lines[start..] {
         let trimmed = raw_line.trim();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
-            out.push(trimmed.to_owned());
-            prev_blank = false;
-            continue;
+        if let Some((fc, fl)) = crate::rich_doc::parse_fence_marker(trimmed) {
+            if !in_fence {
+                in_fence = true;
+                fence_ch = fc;
+                fence_len = fl;
+                out.push(trimmed.to_owned());
+                prev_blank = false;
+                continue;
+            } else if fc == fence_ch && fl >= fence_len {
+                in_fence = false;
+                out.push(trimmed.to_owned());
+                prev_blank = false;
+                continue;
+            }
         }
         if in_fence {
             out.push(raw_line.to_owned());
@@ -49,8 +60,19 @@ pub fn smart_format_note(raw: &str) -> String {
             continue;
         }
 
+        let lead_ws_len = raw_line.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+        let lead_ws = &raw_line[..lead_ws_len];
+
         // Convert plain `todo:` / `TODO:` / `action:` / `task:` prefixes to `- [ ]`.
         let low = trimmed.to_ascii_lowercase();
+        let is_structured_start = trimmed.starts_with('-')
+            || trimmed.starts_with('*')
+            || trimmed.starts_with('>')
+            || trimmed.starts_with('|')
+            || trimmed.starts_with("![")
+            || trimmed.starts_with("---")
+            || crate::rich_doc::parse_numbered_prefix(trimmed).is_some();
+
         let formatted = if let Some(rest) = low
             .strip_prefix("todo:")
             .or_else(|| low.strip_prefix("task:"))
@@ -58,26 +80,32 @@ pub fn smart_format_note(raw: &str) -> String {
             .or_else(|| low.strip_prefix("[ ] "))
         {
             let cut = trimmed.len() - rest.len();
-            format!("- [ ] {}", trimmed[cut..].trim())
+            format!("{lead_ws}- [ ] {}", trimmed[cut..].trim())
         } else if trimmed.starts_with("• ") || trimmed.starts_with("· ") || trimmed.starts_with("* ") {
-            format!("- {}", trimmed[trimmed.chars().next().unwrap().len_utf8()..].trim())
-        } else if trimmed.starts_with("note:") || low.starts_with("note:") {
+            format!("{lead_ws}- {}", trimmed[trimmed.chars().next().unwrap().len_utf8()..].trim())
+        } else if trimmed.starts_with("- ") || trimmed.starts_with("- [") {
+            format!("{lead_ws}{trimmed}")
+        } else if low.starts_with("note:") {
             format!("> [!NOTE] {}", trimmed[5..].trim())
-        } else if trimmed.starts_with("warning:") || low.starts_with("warning:") {
+        } else if low.starts_with("warning:") {
             format!("> [!WARNING] {}", trimmed[8..].trim())
         } else if trimmed.starts_with('#') {
             seen_title = true;
             trimmed.to_owned()
-        } else if !seen_title && trimmed.len() <= 68 && !trimmed.ends_with('.') && !trimmed.starts_with('-') {
+        } else if !seen_title && trimmed.len() <= 68 && !trimmed.ends_with('.') && !is_structured_start {
             seen_title = true;
             format!("# {trimmed}")
-        } else if trimmed.ends_with(':') && trimmed.len() <= 48 && !trimmed.starts_with('-') {
+        } else if trimmed.ends_with(':') && trimmed.len() <= 48 && !is_structured_start {
             if !prev_blank {
                 out.push(String::new());
             }
             format!("## {}", trimmed.trim_end_matches(':').trim())
         } else {
-            trimmed.to_owned()
+            if is_structured_start {
+                format!("{lead_ws}{trimmed}")
+            } else {
+                trimmed.to_owned()
+            }
         };
 
         let is_heading = formatted.starts_with('#');

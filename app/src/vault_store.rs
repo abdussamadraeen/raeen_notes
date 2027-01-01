@@ -371,7 +371,8 @@ impl SqliteDb {
                mtime_ms INTEGER NOT NULL,
                size_bytes INTEGER NOT NULL,
                vec BLOB NOT NULL,
-               first_image TEXT NOT NULL DEFAULT ''
+               first_image TEXT NOT NULL DEFAULT '',
+               encrypted INTEGER NOT NULL DEFAULT 0
              );
              CREATE TABLE IF NOT EXISTS note_tags (
                rel_path TEXT NOT NULL,
@@ -384,6 +385,7 @@ impl SqliteDb {
                target_norm TEXT NOT NULL,
                PRIMARY KEY (src_path, target_norm)
              );
+             CREATE INDEX IF NOT EXISTS idx_note_links_target ON note_links(target_norm);
              CREATE TABLE IF NOT EXISTS note_tasks (
                rel_path TEXT NOT NULL,
                line_num INTEGER NOT NULL,
@@ -401,8 +403,16 @@ impl SqliteDb {
              );",
         )?;
         let _ = self.exec("ALTER TABLE notes ADD COLUMN first_image TEXT NOT NULL DEFAULT '';");
+        let _ = self.exec("ALTER TABLE notes ADD COLUMN encrypted INTEGER NOT NULL DEFAULT 0;");
         Ok(())
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct VaultBacklink {
+    pub title: String,
+    pub abs_path: PathBuf,
+    pub snippet: String,
 }
 
 #[derive(Clone, Debug)]
@@ -594,7 +604,10 @@ impl VaultStore {
 
         let mut seen: HashSet<String> = HashSet::with_capacity(files.len());
         let mut to_upsert = Vec::new();
-        let root_prefix = norm_path_key(&self.vault_root);
+        let mut root_prefix = norm_path_key(&self.vault_root);
+        if !root_prefix.ends_with('\\') && !root_prefix.ends_with('/') {
+            root_prefix.push('\\');
+        }
 
         for (rel_path, abs_path, trashed, mtime_ms, size_bytes) in files {
             seen.insert(rel_path.clone());
@@ -609,10 +622,9 @@ impl VaultStore {
 
         let mut to_delete = Vec::new();
         for (rel_path, (_m, _s, old_abs)) in existing {
-            // Prune missing files OR stale rows from another vault_root
-            let same_root = old_abs
-                .to_lowercase()
-                .starts_with(&root_prefix);
+            let old_norm = old_abs.replace('/', "\\").to_lowercase();
+            let root_norm = root_prefix.replace('/', "\\");
+            let same_root = old_norm.starts_with(&root_norm);
             if !same_root || !seen.contains(&rel_path) {
                 to_delete.push(rel_path);
             }
@@ -735,39 +747,61 @@ impl VaultStore {
 
         let mut out = Vec::new();
         let trashed_flag = if include_trashed_only { 1i64 } else { 0i64 };
-        let fetch_limit = if norm_folder.is_some() || pinned_only { 2000 } else { limit as i64 };
-        let sql = if tag_filter.is_some() {
-            "SELECT n.rel_path, n.abs_path, n.title, n.excerpt, n.tags_csv, n.links_csv,
-                    n.pinned, n.color, n.board, n.due, n.trashed, n.created, n.mtime_ms,
-                    COALESCE((SELECT SUM(CASE WHEN t.done=0 THEN 1 ELSE 0 END) FROM note_tasks t WHERE t.rel_path=n.rel_path), 0),
-                    COALESCE((SELECT SUM(CASE WHEN t.done=1 THEN 1 ELSE 0 END) FROM note_tasks t WHERE t.rel_path=n.rel_path), 0),
-                    n.first_image
-             FROM notes n
-             JOIN note_tags nt ON nt.rel_path = n.rel_path
-             WHERE n.trashed = ?1 AND nt.tag = ?2
-             ORDER BY n.pinned DESC, n.mtime_ms DESC
-             LIMIT ?3"
+        let mut conds = vec!["n.trashed = ?1".to_owned()];
+        let mut next_param = 2usize;
+        let tag_bind = tag_filter.map(|t| {
+            let idx = next_param;
+            next_param += 1;
+            conds.push(format!("nt.tag = ?{idx}"));
+            t.to_lowercase()
+        });
+        if pinned_only {
+            conds.push("n.pinned = 1".to_owned());
+        }
+        let folder_binds = norm_folder.as_ref().map(|f| {
+            let i1 = next_param;
+            let i2 = next_param + 1;
+            next_param += 2;
+            let f_esc = f.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+            conds.push(format!(
+                "(LOWER(n.rel_path) LIKE LOWER(?{i1}) ESCAPE '\\' AND INSTR(SUBSTR(n.rel_path, LENGTH(?{i2}) + 2), '/') >= 0)"
+            ));
+            (format!("{f_esc}/%"), f.clone())
+        });
+        let limit_idx = next_param;
+        let join_sql = if tag_filter.is_some() {
+            "JOIN note_tags nt ON nt.rel_path = n.rel_path"
         } else {
+            ""
+        };
+        let sql = format!(
             "SELECT n.rel_path, n.abs_path, n.title, n.excerpt, n.tags_csv, n.links_csv,
                     n.pinned, n.color, n.board, n.due, n.trashed, n.created, n.mtime_ms,
                     COALESCE((SELECT SUM(CASE WHEN t.done=0 THEN 1 ELSE 0 END) FROM note_tasks t WHERE t.rel_path=n.rel_path), 0),
                     COALESCE((SELECT SUM(CASE WHEN t.done=1 THEN 1 ELSE 0 END) FROM note_tasks t WHERE t.rel_path=n.rel_path), 0),
-                    n.first_image
+                    n.first_image, n.encrypted
              FROM notes n
-             WHERE n.trashed = ?1
+             {join_sql}
+             WHERE {}
              ORDER BY n.pinned DESC, n.mtime_ms DESC
-             LIMIT ?2"
-        };
-        let Ok(stmt) = db.prepare(sql) else {
+             LIMIT ?{limit_idx}",
+            conds.join(" AND ")
+        );
+        let Ok(stmt) = db.prepare(&sql) else {
             return out;
         };
         let _ = stmt.bind_i64(1, trashed_flag);
-        if let Some(tag) = tag_filter {
-            let _ = stmt.bind_text(2, &tag.to_lowercase());
-            let _ = stmt.bind_i64(3, fetch_limit);
-        } else {
-            let _ = stmt.bind_i64(2, fetch_limit);
+        let mut bi = 2i32;
+        if let Some(ref tb) = tag_bind {
+            let _ = stmt.bind_text(bi, tb);
+            bi += 1;
         }
+        if let Some((ref pat, ref fraw)) = folder_binds {
+            let _ = stmt.bind_text(bi, pat);
+            let _ = stmt.bind_text(bi + 1, fraw);
+            bi += 2;
+        }
+        let _ = stmt.bind_i64(bi, limit as i64);
         while let Ok(true) = stmt.step_row() {
             let item = read_summary_row(&stmt);
             if filter_extra(&item) {
@@ -798,21 +832,41 @@ impl VaultStore {
         include_trashed: bool,
         limit: usize,
     ) -> Vec<VaultSearchHit> {
+        self.search_hybrid_filtered(query, folder_rel, false, false, include_trashed, tag_filter, limit)
+    }
+
+    pub fn search_hybrid_filtered(
+        &self,
+        query: &str,
+        folder_rel: Option<&str>,
+        pinned_only: bool,
+        trashed_only: bool,
+        include_trashed: bool,
+        tag_filter: Option<&str>,
+        limit: usize,
+    ) -> Vec<VaultSearchHit> {
         let q = query.trim();
         if q.is_empty() {
             return self
-                .list_notes_in_folder(folder_rel, false, false, tag_filter, limit)
+                .list_notes_in_folder(folder_rel, pinned_only, trashed_only, tag_filter, limit)
                 .into_iter()
                 .map(|note| VaultSearchHit { note, score: 1.0 })
                 .collect();
         }
 
-        let all_notes = self.list_notes_in_folder(folder_rel, false, false, tag_filter, 2000);
-        let mut by_rel: HashMap<String, VaultNoteSummary> =
-            all_notes.into_iter().map(|n| (n.rel_path.clone(), n)).collect();
-        if include_trashed {
-            for n in self.list_notes_in_folder(folder_rel, false, true, tag_filter, 500) {
+        let mut by_rel: HashMap<String, VaultNoteSummary> = HashMap::new();
+        if trashed_only {
+            for n in self.list_notes_in_folder(folder_rel, pinned_only, true, tag_filter, 2000) {
                 by_rel.insert(n.rel_path.clone(), n);
+            }
+        } else {
+            for n in self.list_notes_in_folder(folder_rel, pinned_only, false, tag_filter, 5000) {
+                by_rel.insert(n.rel_path.clone(), n);
+            }
+            if include_trashed {
+                for n in self.list_notes_in_folder(folder_rel, pinned_only, true, tag_filter, 1000) {
+                    by_rel.insert(n.rel_path.clone(), n);
+                }
             }
         }
         if by_rel.is_empty() {
@@ -945,23 +999,110 @@ impl VaultStore {
         if !self.vault_root.exists() {
             return Vec::new();
         }
-        let all_notes = self.list_notes(false, None, 2000);
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-        for n in &all_notes {
-            if !n.folder_rel.is_empty() {
-                let mut acc = String::new();
-                for part in n.folder_rel.split('/') {
-                    if !acc.is_empty() {
-                        acc.push('/');
+        if let Some(ref db) = self.db {
+            if let Ok(stmt) = db.prepare("SELECT rel_path FROM notes WHERE trashed = 0") {
+                while let Ok(true) = stmt.step_row() {
+                    let f = folder_of_rel(&stmt.col_str(0));
+                    if !f.is_empty() {
+                        let mut acc = String::new();
+                        for part in f.split('/') {
+                            if !acc.is_empty() {
+                                acc.push('/');
+                            }
+                            acc.push_str(part);
+                            *counts.entry(acc.clone()).or_insert(0) += 1;
+                        }
                     }
-                    acc.push_str(part);
-                    *counts.entry(acc.clone()).or_insert(0) += 1;
+                }
+            }
+        } else {
+            for n in &self.fallback_notes {
+                if !n.trashed && !n.folder_rel.is_empty() {
+                    let mut acc = String::new();
+                    for part in n.folder_rel.split('/') {
+                        if !acc.is_empty() {
+                            acc.push('/');
+                        }
+                        acc.push_str(part);
+                        *counts.entry(acc.clone()).or_insert(0) += 1;
+                    }
                 }
             }
         }
         let mut folders = Vec::new();
         collect_vault_dirs(&self.vault_root, &self.vault_root, 0, &counts, &mut folders);
         folders
+    }
+
+    /// Indexed SQLite lookup of all notes linking via `[[WikiLink]]` to `note_title` / `note_rel`,
+    /// returning clean plain-text context snippets (zero raw Markdown clutter).
+    pub fn list_backlinks(&self, note_title: &str, note_path: Option<&Path>) -> Vec<VaultBacklink> {
+        let mut targets: Vec<String> = Vec::new();
+        let t_norm = note_title.trim().trim_end_matches(".md").trim_end_matches(".txt").to_lowercase();
+        if !t_norm.is_empty() {
+            targets.push(t_norm.clone());
+        }
+        let self_rel = note_path
+            .and_then(|p| p.strip_prefix(&self.vault_root).ok())
+            .map(normalize_rel)
+            .unwrap_or_default();
+        if !self_rel.is_empty() {
+            let rel_no_ext = self_rel.trim_end_matches(".md").trim_end_matches(".txt").to_lowercase();
+            if rel_no_ext != t_norm {
+                targets.push(rel_no_ext);
+            }
+            if let Some(stem) = note_path.and_then(|p| p.file_stem()).and_then(|s| s.to_str()) {
+                let s_norm = stem.trim().to_lowercase();
+                if !s_norm.is_empty() && !targets.contains(&s_norm) {
+                    targets.push(s_norm);
+                }
+            }
+        }
+        if targets.is_empty() {
+            return Vec::new();
+        }
+        let Some(ref db) = self.db else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for tgt in &targets {
+            if let Ok(stmt) = db.prepare(
+                "SELECT DISTINCT n.title, n.rel_path, n.abs_path, n.excerpt
+                 FROM note_links nl
+                 JOIN notes n ON n.rel_path = nl.src_path
+                 WHERE n.trashed = 0 AND nl.target_norm = ?1
+                 ORDER BY n.mtime_ms DESC
+                 LIMIT 50",
+            ) {
+                let _ = stmt.bind_text(1, tgt);
+                while let Ok(true) = stmt.step_row() {
+                    let rel = stmt.col_str(1);
+                    if rel == self_rel || !seen.insert(rel.clone()) {
+                        continue;
+                    }
+                    let abs = PathBuf::from(stmt.col_str(2));
+                    let fallback = slate_core::clean_markdown_text(&stmt.col_str(3), true);
+                    let snippet = fs::read_to_string(&abs)
+                        .ok()
+                        .and_then(|raw| {
+                            raw.lines().find(|l| {
+                                let ll = l.to_lowercase();
+                                ll.contains(&format!("[[{tgt}"))
+                            }).map(|l| slate_core::clean_markdown_text(l, true))
+                        })
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(fallback);
+                    out.push(VaultBacklink {
+                        title: stmt.col_str(0),
+                        abs_path: abs,
+                        snippet,
+                    });
+                }
+            }
+        }
+        out
     }
 
     pub fn create_folder(&mut self, parent_rel: Option<&str>, name: &str) -> Result<String, String> {
@@ -1090,20 +1231,30 @@ impl VaultStore {
         if !trash_dir.exists() {
             return Ok(0);
         }
-        let canon_trash = fs::canonicalize(&trash_dir).unwrap_or_else(|_| trash_dir.clone());
+        let Ok(canon_trash) = fs::canonicalize(&trash_dir) else {
+            return Ok(0);
+        };
         let mut removed = 0usize;
         if let Ok(rd) = fs::read_dir(&trash_dir) {
             for entry in rd.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
                 let p = entry.path();
-                let canon_p = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+                let Ok(canon_p) = fs::canonicalize(&p) else {
+                    continue;
+                };
                 if !canon_p.starts_with(&canon_trash) {
                     continue;
                 }
-                if p.is_file() {
+                if ft.is_file() {
                     if fs::remove_file(&p).is_ok() {
                         removed += 1;
                     }
-                } else if p.is_dir() && fs::remove_dir_all(&p).is_ok() {
+                } else if ft.is_dir() && fs::remove_dir_all(&p).is_ok() {
                     removed += 1;
                 }
             }
@@ -1119,10 +1270,13 @@ impl VaultStore {
         };
         let mut out: Vec<(String, PathBuf)> = Vec::new();
         for entry in rd.flatten() {
-            let p = entry.path();
-            if !p.is_file() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_file() {
                 continue;
             }
+            let p = entry.path();
             let is_md = p
                 .extension()
                 .and_then(|e| e.to_str())
@@ -1149,10 +1303,13 @@ impl VaultStore {
         };
         let mut best: Option<(String, PathBuf)> = None;
         for entry in rd.flatten() {
-            let p = entry.path();
-            if !p.is_file() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_file() {
                 continue;
             }
+            let p = entry.path();
             let is_md = p
                 .extension()
                 .and_then(|e| e.to_str())
@@ -1180,6 +1337,13 @@ impl VaultStore {
     /// Opens `Daily/{today_iso}.md` or creates it while rolling over unfinished `- [ ]` tasks
     /// from the most recent earlier daily note. Returns `(path, created_new, rolled_count)`.
     pub fn open_or_create_daily_note(&mut self, today_iso: &str) -> Result<(PathBuf, bool, usize), String> {
+        let valid_iso = today_iso.len() == 10
+            && today_iso.as_bytes()[4] == b'-'
+            && today_iso.as_bytes()[7] == b'-'
+            && today_iso.bytes().enumerate().all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit());
+        if !valid_iso {
+            return Err("invalid daily note date".to_owned());
+        }
         let dir = self.vault_root.join("Daily");
         let path = dir.join(format!("{today_iso}.md"));
         if path.exists() {
@@ -1198,6 +1362,90 @@ impl VaultStore {
         Ok((path, true, rolled_count))
     }
 
+    /// Computes missing unfinished task lines from the previous daily note relative to `cur_txt`
+    /// using exact normalized task matching (case-insensitive `- [x]`/`- [X]`/`* [x]`).
+    pub fn missing_rollover_tasks(&self, today_iso: &str, cur_txt: &str) -> Vec<String> {
+        let Some(prev) = self.find_previous_daily_note(today_iso) else {
+            return Vec::new();
+        };
+        let Ok(prev_txt) = fs::read_to_string(&prev) else {
+            return Vec::new();
+        };
+        let candidates = slate_core::extract_unfinished_tasks(&prev_txt);
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let mut present: HashSet<String> = HashSet::new();
+        let mut in_fence = false;
+        let mut fence_ch = b'`';
+        let mut fence_len = 0usize;
+        for line in cur_txt.lines() {
+            let t = line.trim();
+            if let Some((fc, fl)) = slate_core::parse_fence_marker(t) {
+                if !in_fence {
+                    in_fence = true;
+                    fence_ch = fc;
+                    fence_len = fl;
+                } else if fc == fence_ch && fl >= fence_len {
+                    in_fence = false;
+                }
+                continue;
+            }
+            if in_fence {
+                continue;
+            }
+            let body = t
+                .strip_prefix("- [ ] ")
+                .or_else(|| t.strip_prefix("- [x] "))
+                .or_else(|| t.strip_prefix("- [X] "))
+                .or_else(|| t.strip_prefix("* [ ] "))
+                .or_else(|| t.strip_prefix("* [x] "))
+                .or_else(|| t.strip_prefix("* [X] "));
+            if let Some(b) = body {
+                let norm = b.trim().to_ascii_lowercase();
+                if !norm.is_empty() {
+                    present.insert(norm);
+                }
+            }
+        }
+        candidates
+            .into_iter()
+            .filter(|t| {
+                let norm = t.strip_prefix("- [ ] ").unwrap_or(t).trim().to_ascii_lowercase();
+                !norm.is_empty() && !present.contains(&norm)
+            })
+            .collect()
+    }
+
+    /// Inserts rolled-over task lines right under an exact `## Tasks` heading outside code fences.
+    pub fn insert_tasks_into_daily_text(cur_txt: &str, missing: &[String]) -> String {
+        let eol = if cur_txt.contains("\r\n") { "\r\n" } else { "\n" };
+        let add_block = missing.join(eol);
+        let mut in_fence = false;
+        let mut fence_ch = b'`';
+        let mut fence_len = 0usize;
+        let mut offset = 0usize;
+        for line in cur_txt.split('\n') {
+            let line_no_cr = line.strip_suffix('\r').unwrap_or(line);
+            let t = line_no_cr.trim();
+            if let Some((fc, fl)) = slate_core::parse_fence_marker(t) {
+                if !in_fence {
+                    in_fence = true;
+                    fence_ch = fc;
+                    fence_len = fl;
+                } else if fc == fence_ch && fl >= fence_len {
+                    in_fence = false;
+                }
+            } else if !in_fence && t == "## Tasks" {
+                let after = (offset + line.len() + 1).min(cur_txt.len());
+                return format!("{}{add_block}{eol}{}", &cur_txt[..after], &cur_txt[after..]);
+            }
+            offset += line.len() + 1;
+        }
+        let sep = if cur_txt.ends_with('\n') { "" } else { eol };
+        format!("{cur_txt}{sep}{eol}## Rolled Over Tasks{eol}{add_block}{eol}")
+    }
+
     /// Appends unfinished `- [ ]` tasks from the previous daily note into today's daily note,
     /// skipping tasks that already appear there. Returns `(today_path, added_count)`.
     pub fn rollover_tasks_to_today(&mut self, today_iso: &str) -> Result<(PathBuf, usize), String> {
@@ -1205,34 +1453,12 @@ impl VaultStore {
         if created {
             return Ok((path, rolled));
         }
-        let Some(prev) = self.find_previous_daily_note(today_iso) else {
-            return Ok((path, 0));
-        };
-        let prev_txt = fs::read_to_string(&prev).map_err(|e| format!("read previous daily failed: {e}"))?;
-        let candidates = slate_core::extract_unfinished_tasks(&prev_txt);
-        if candidates.is_empty() {
-            return Ok((path, 0));
-        }
         let cur_txt = fs::read_to_string(&path).map_err(|e| format!("read today daily failed: {e}"))?;
-        let existing: std::collections::BTreeSet<String> = slate_core::extract_unfinished_tasks(&cur_txt)
-            .into_iter()
-            .collect();
-        let missing: Vec<String> = candidates
-            .into_iter()
-            .filter(|t| !existing.contains(t) && !cur_txt.contains(&t.replace("- [ ] ", "- [x] ")))
-            .collect();
+        let missing = self.missing_rollover_tasks(today_iso, &cur_txt);
         if missing.is_empty() {
             return Ok((path, 0));
         }
-        let eol = if cur_txt.contains("\r\n") { "\r\n" } else { "\n" };
-        let add_block = missing.join(eol);
-        let updated = if let Some(pos) = cur_txt.find("## Tasks") {
-            let after_hdr = cur_txt[pos..].find('\n').map(|o| pos + o + 1).unwrap_or(cur_txt.len());
-            format!("{}{add_block}{eol}{}", &cur_txt[..after_hdr], &cur_txt[after_hdr..])
-        } else {
-            let sep = if cur_txt.ends_with('\n') { "" } else { eol };
-            format!("{cur_txt}{sep}{eol}## Rolled Over Tasks{eol}{add_block}{eol}")
-        };
+        let updated = Self::insert_tasks_into_daily_text(&cur_txt, &missing);
         slate_core::save_file_atomic(&path, &updated)?;
         let _ = self.sync_vault(false);
         Ok((path, missing.len()))
@@ -1439,63 +1665,102 @@ impl VaultStore {
         Ok(path)
     }
 
+    /// Saves raw Markdown content verbatim into `folder_rel` without prepending duplicate
+    /// frontmatter or `# Title` headings (used for Templates & moving untitled notes).
+    pub fn create_note_raw_in_folder(
+        &mut self,
+        folder_rel: Option<&str>,
+        title: &str,
+        raw_content: &str,
+    ) -> Result<PathBuf, String> {
+        let target_dir = match folder_rel {
+            Some(p) => {
+                let clean = slate_core::sanitize_vault_rel(p, true)?;
+                if clean.is_empty() {
+                    self.vault_root.clone()
+                } else {
+                    let top = clean.split('/').next().unwrap_or("");
+                    if top.eq_ignore_ascii_case(".trash") || top.eq_ignore_ascii_case("assets") {
+                        return Err("cannot create note in reserved folder".to_owned());
+                    }
+                    slate_core::verify_inside_vault(
+                        &self.vault_root,
+                        &self.vault_root.join(clean.replace('/', "\\")),
+                    )?
+                }
+            }
+            None => self.vault_root.clone(),
+        };
+        fs::create_dir_all(&target_dir).map_err(|e| format!("create vault dir failed: {e}"))?;
+        let stem = sanitize_filename(if title.trim().is_empty() { "Untitled" } else { title.trim() });
+        let stem = if stem.is_empty() { "Untitled".to_owned() } else { stem };
+        let mut candidate = target_dir.join(format!("{stem}.md"));
+        let mut n = 2usize;
+        while candidate.exists() {
+            candidate = target_dir.join(format!("{stem} {n}.md"));
+            n += 1;
+        }
+        slate_core::save_file_atomic(&candidate, raw_content)?;
+        let _ = self.reindex_file(&candidate);
+        Ok(candidate)
+    }
+
     pub fn set_note_meta(
         &mut self,
         path: &Path,
         key: &str,
         value: Option<&str>,
     ) -> Result<(), String> {
-        let raw = fs::read_to_string(path).map_err(|e| format!("read note failed: {e}"))?;
+        let checked = slate_core::verify_inside_vault(&self.vault_root, path)?;
+        let raw = fs::read_to_string(&checked).map_err(|e| format!("read note failed: {e}"))?;
         let updated = set_frontmatter_field(&raw, key, value);
         let engine = TextEngine::from_text(&updated);
-        save_atomic(path, &engine, false).map_err(|e| format!("save note failed: {e}"))?;
-        self.reindex_file(path)
+        save_atomic(&checked, &engine, false).map_err(|e| format!("save note failed: {e}"))?;
+        self.reindex_file(&checked)
     }
 
     pub fn toggle_task(&mut self, path: &Path, line_num: usize) -> Result<bool, String> {
-        let raw = fs::read_to_string(path).map_err(|e| format!("read note failed: {e}"))?;
+        let checked = slate_core::verify_inside_vault(&self.vault_root, path)?;
+        let raw = fs::read_to_string(&checked).map_err(|e| format!("read note failed: {e}"))?;
         let mut engine = TextEngine::from_text(&raw);
         let Some(new_done) = toggle_task_line(&mut engine, line_num) else {
             return Err(format!("line {line_num} is not a markdown task"));
         };
-        save_atomic(path, &engine, false).map_err(|e| format!("save task failed: {e}"))?;
-        self.reindex_file(path)?;
+        save_atomic(&checked, &engine, false).map_err(|e| format!("save task failed: {e}"))?;
+        self.reindex_file(&checked)?;
         Ok(new_done)
     }
 
     pub fn trash_note(&mut self, path: &Path) -> Result<PathBuf, String> {
-        let rel = path
+        let checked = slate_core::verify_inside_vault(&self.vault_root, path)?;
+        let rel = checked
             .strip_prefix(&self.vault_root)
             .map(normalize_rel)
-            .unwrap_or_else(|_| {
-                path.file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("note.md")
-                    .to_owned()
-            });
+            .map_err(|_| "note is outside vault".to_owned())?;
         if is_trashed_rel(&rel) {
-            return Ok(path.to_path_buf());
+            return Ok(checked);
         }
         let trash_dir = self.vault_root.join(".trash");
         let dst = unique_dest_path(trash_dir.join(&rel), "");
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("create .trash failed: {e}"))?;
         }
-        fs::rename(path, &dst).map_err(|e| format!("move to .trash failed: {e}"))?;
+        fs::rename(&checked, &dst).map_err(|e| format!("move to .trash failed: {e}"))?;
         let _ = self.sync_vault(false);
         Ok(dst)
     }
 
     pub fn restore_note(&mut self, trashed_path: &Path) -> Result<PathBuf, String> {
+        let checked = slate_core::verify_inside_vault(&self.vault_root, trashed_path)?;
         let trash_dir = self.vault_root.join(".trash");
-        let rel = trashed_path
+        let rel = checked
             .strip_prefix(&trash_dir)
             .map_err(|_| "note is not inside .trash".to_owned())?;
         let dst = unique_dest_path(self.vault_root.join(rel), "restored");
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("restore dir failed: {e}"))?;
         }
-        fs::rename(trashed_path, &dst).map_err(|e| format!("restore rename failed: {e}"))?;
+        fs::rename(&checked, &dst).map_err(|e| format!("restore rename failed: {e}"))?;
         let _ = self.sync_vault(false);
         Ok(dst)
     }
@@ -1552,8 +1817,8 @@ impl<'a> UpsertStmts<'a> {
             ins_note: db.prepare(
                 "INSERT OR REPLACE INTO notes(
                    rel_path, abs_path, title, excerpt, tags_csv, links_csv,
-                   pinned, color, board, due, trashed, created, mtime_ms, size_bytes, vec, first_image
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                   pinned, color, board, due, trashed, created, mtime_ms, size_bytes, vec, first_image, encrypted
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             )?,
             ins_tag: db.prepare("INSERT OR IGNORE INTO note_tags(rel_path, tag) VALUES (?1, ?2)")?,
             ins_link: db.prepare("INSERT OR IGNORE INTO note_links(src_path, target_norm) VALUES (?1, ?2)")?,
@@ -1616,6 +1881,7 @@ impl<'a> UpsertStmts<'a> {
         self.ins_note.bind_i64(14, size_bytes)?;
         self.ins_note.bind_blob(15, &vec_bytes)?;
         self.ins_note.bind_text(16, first_img)?;
+        self.ins_note.bind_i64(17, if parsed.encrypted { 1 } else { 0 })?;
         self.ins_note.exec_reset()?;
 
         for s in [&self.del_tags, &self.del_links, &self.del_tasks, &self.del_fts] {
@@ -1702,7 +1968,7 @@ fn read_summary_row(stmt: &Stmt<'_>) -> VaultNoteSummary {
     let rel_path = stmt.col_str(0);
     let tags_csv = stmt.col_str(4);
     let excerpt = stmt.col_str(3);
-    let encrypted = excerpt.starts_with("SLATE-ENC-V1:") || excerpt.starts_with("Encrypted note");
+    let encrypted = stmt.col_i64(16) != 0;
     let first_raw = stmt.col_str(15);
     VaultNoteSummary {
         folder_rel: folder_of_rel(&rel_path),
@@ -1963,6 +2229,27 @@ mod tests {
         assert!(!today_txt.contains("Finished"));
         let (_, added_again) = store.rollover_tasks_to_today("2027-01-02").expect("rollover again");
         assert_eq!(added_again, 0);
+
+        // Exact completed-task dedup & fence-aware ## Tasks insertion
+        let custom_today = "# 2027-01-02\n\n```\n## Tasks\n```\n\n## Tasks\n- [X] Carry me\n- [ ] Buy milk chocolate\n";
+        let miss = store.missing_rollover_tasks("2027-01-02", custom_today);
+        assert!(miss.is_empty());
+
+        // Path traversal / symlink / invalid daily date protections
+        let outside = root.join("outside.md");
+        fs::write(&outside, "secret").expect("outside file");
+        assert!(store.trash_note(&outside).is_err());
+        assert!(store.open_or_create_daily_note("../../evil").is_err());
+
+        // Backlinks indexed lookup returns clean plain-text snippets
+        let backlinks = store.list_backlinks("DirectComposition", None);
+        assert!(!backlinks.is_empty());
+        assert_eq!(backlinks[0].title, "Rust Engine Design");
+        assert!(!backlinks[0].snippet.contains("[["));
+
+        // Pinned / Trash search isolation
+        let trash_hits = store.search_hybrid_filtered("Benchmark", None, false, true, false, None, 20);
+        assert!(trash_hits.is_empty());
 
         let _ = fs::remove_dir_all(&root);
     }

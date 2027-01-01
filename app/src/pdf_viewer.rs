@@ -126,6 +126,10 @@ pub struct PdfTabState {
 }
 
 impl PdfTabState {
+    pub fn has_unsaved_edits(&self) -> bool {
+        self.dirty_annots || !self.page_rotations.is_empty()
+    }
+
     pub fn open(path: &Path) -> Result<Self, String> {
         let abs = path
             .canonicalize()

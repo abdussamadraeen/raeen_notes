@@ -354,17 +354,17 @@ pub(crate) unsafe fn hit_test_layout_point_with_ws(
             if rel_y >= ay - 4.0 && rel_y <= ay + lh + 6.0 && rel_x > ax {
                 if let Some(f) = fmt {
                     let target_dx = rel_x - ax;
-                    let mut best_pos = non_ws_end;
-                    let mut prev_w = 0.0f32;
-                    for k in (non_ws_end + 1)..=text_u16.len() {
-                        let w = measure_u16_ws_width(dwrite, f, &text_u16[non_ws_end..k], lh);
-                        if target_dx < (prev_w + w) * 0.5 {
-                            return best_pos;
+                    let ws_slice = &text_u16[non_ws_end..];
+                    if let Ok(ws_layout) = dwrite.CreateTextLayout(ws_slice, f, 100_000.0, lh.max(12.0)) {
+                        let _ = ws_layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                        let mut tr = windows::core::BOOL(0);
+                        let mut inside = windows::core::BOOL(0);
+                        let mut whm = DWRITE_HIT_TEST_METRICS::default();
+                        if ws_layout.HitTestPoint(target_dx, lh * 0.5, &mut tr, &mut inside, &mut whm).is_ok() {
+                            let step = (whm.textPosition + if tr.as_bool() { whm.length } else { 0 }) as usize;
+                            return (non_ws_end + step).min(text_u16.len());
                         }
-                        best_pos = k;
-                        prev_w = w;
                     }
-                    return best_pos;
                 }
                 return text_u16.len();
             }
@@ -415,6 +415,7 @@ pub struct ScreenPainter {
     mono_family: String,
     ui_family: String,
     font_size: f32,
+    line_spacing: f32,
     mono_fmt: Option<IDWriteTextFormat>,
     mono_small_fmt: Option<IDWriteTextFormat>,
     ui_fmt: Option<IDWriteTextFormat>,
@@ -504,6 +505,7 @@ impl ScreenPainter {
             mono_family,
             ui_family,
             font_size,
+            line_spacing: 1.0,
             mono_fmt: None,
             mono_small_fmt: None,
             ui_fmt: None,
@@ -550,6 +552,7 @@ impl ScreenPainter {
         self.app_logo = None;
         self.pdf_page_cache.clear();
         self.layout_cache.clear();
+        self.rich_line_cache.clear();
         self.rich_doc = None;
         self.linear_grad_cache.borrow_mut().clear();
         *self.spectrum_bmp.borrow_mut() = None;
@@ -750,10 +753,21 @@ impl ScreenPainter {
         }
     }
 
+    pub fn set_line_spacing(&mut self, mult: f32) {
+        let clamped = mult.clamp(0.80, 1.45);
+        if (self.line_spacing - clamped).abs() > 0.01 {
+            self.line_spacing = clamped;
+            self.layout_cache.clear();
+            self.rich_line_cache.clear();
+            self.rich_doc = None;
+            self.rebuild_formats();
+        }
+    }
+
     fn rebuild_formats(&mut self) {
         let mono_w = to_wide_str(&self.mono_family);
         let ui_w = to_wide_str(&self.ui_family);
-        let line_h = (self.font_size * 1.52).round();
+        let line_h = (self.font_size * 1.52 * self.line_spacing).round();
 
         self.mono_fmt = unsafe {
             self.dwrite.CreateTextFormat(
@@ -828,7 +842,7 @@ impl ScreenPainter {
                     })
             }
         };
-        self.md_prose_fmt = make_md((self.font_size * 1.03).max(12.0), DWRITE_FONT_WEIGHT_NORMAL, 1.56);
+        self.md_prose_fmt = make_md((self.font_size * 1.03).max(12.0), DWRITE_FONT_WEIGHT_NORMAL, 1.56 * self.line_spacing);
         self.md_h1_fmt = make_md((self.font_size * 1.88).max(20.0), DWRITE_FONT_WEIGHT_BOLD, 1.24);
         self.md_h2_fmt = make_md((self.font_size * 1.48).max(16.0), DWRITE_FONT_WEIGHT_BOLD, 1.30);
         self.md_h3_fmt = make_md((self.font_size * 1.26).max(14.0), DWRITE_FONT_WEIGHT_SEMI_BOLD, 1.36);
@@ -838,7 +852,7 @@ impl ScreenPainter {
     }
 
     pub fn line_height(&self) -> f32 {
-        (self.font_size * 1.52).round()
+        (self.font_size * 1.52 * self.line_spacing).round()
     }
 
     pub fn is_rich_clean(&self, tab: &TabDoc, ui: &UiSnapshot) -> bool {
@@ -910,25 +924,29 @@ impl ScreenPainter {
     ) -> LayoutMetrics {
         let active = &tabs[ui.active_tab.min(tabs.len().saturating_sub(1))];
         let line_h = self.line_height();
-        let vtabs_w = crate::vault_painter::vtabs_layout_width(ui, width);
-        let (folders_w, list_w) = sidebar_dims(ui, (width - vtabs_w).max(200.0));
-        let vault_w = vtabs_w + folders_w + list_w;
+        let (vtabs_w, folders_w, list_w, vault_w) = if ui.reading_mode {
+            (0.0, 0.0, 0.0, 0.0)
+        } else {
+            let vw = crate::vault_painter::vtabs_layout_width(ui, width);
+            let (fw, lw) = sidebar_dims(ui, (width - vw).max(200.0));
+            (vw, fw, lw, vw + fw + lw)
+        };
 
-        let is_tasks_view = ui.vault.open && (ui.vault.view == VaultView::Tasks || ui.vault.gallery_mode);
+        let is_tasks_view = !ui.reading_mode && ui.vault.open && (ui.vault.view == VaultView::Tasks || ui.vault.gallery_mode);
         let is_locked_meta = ui
             .vault
             .active_note_meta
             .as_ref()
             .map(|m| m.encrypted)
             .unwrap_or(false);
-        let show_status_bar = !is_tasks_view && (active.view_source || !active.is_markdown);
+        let show_status_bar = !ui.reading_mode && !is_tasks_view && (active.view_source || !active.is_markdown);
         let editor_top = TITLEBAR_H;
         let editor_bottom = (height - if show_status_bar { STATUSBAR_H } else { 0.0 }).max(editor_top + 1.0);
         let editor_h = editor_bottom - editor_top;
         let canvas_w = (width - vault_w).max(160.0);
 
         let is_rich = !is_tasks_view && self.is_rich_clean(active, ui);
-        let action_bar_h = if !is_tasks_view && !is_locked_meta && active.is_markdown {
+        let action_bar_h = if !ui.reading_mode && !is_tasks_view && !is_locked_meta && active.is_markdown {
             ACTION_BAR_H
         } else {
             0.0
@@ -1105,7 +1123,7 @@ impl ScreenPainter {
             x + 4.0
         };
 
-        let find_w = (canvas_w - 20.0).clamp(220.0, 388.0);
+        let find_w = (canvas_w - 20.0).clamp(260.0, 388.0);
         let find_h = if ui.overlay == OverlayKind::Replace { 84.0 } else { 44.0 };
         let find_rect = [width - find_w - 18.0, editor_top + 10.0, find_w, find_h];
 
@@ -1512,7 +1530,21 @@ impl ScreenPainter {
         let total_lines = tab.engine.line_count().max(1);
         let head_len = tab.engine.len_bytes().min(2048);
         let head = tab.engine.slice_to_string(0, head_len);
-        if head.contains("SLATE-ENC-V1:") {
+        let is_enc = {
+            let mut in_f = false;
+            let mut fc = b'`';
+            let mut fl = 0usize;
+            head.lines().any(|l| {
+                let t = l.trim();
+                if let Some((c, len)) = slate_core::parse_fence_marker(t) {
+                    if !in_f { in_f = true; fc = c; fl = len; }
+                    else if c == fc && len >= fl { in_f = false; }
+                    return false;
+                }
+                !in_f && t.starts_with("SLATE-ENC-V1:")
+            })
+        };
+        if is_enc {
             let doc = Rc::new(RichDocLayout {
                 key,
                 blocks: Vec::new(),
@@ -2064,7 +2096,12 @@ impl ScreenPainter {
                 };
 
             let right_pad = if matches!(kind, BlockKind::Quote { .. }) { 16.0 } else { 0.0 };
-            let max_w = (pane_text_w - text_x_rel - right_pad).max(60.0);
+            let eff_pane_w = if matches!(kind, BlockKind::Quote { callout: 3 }) {
+                pane_text_w.min(480.0)
+            } else {
+                pane_text_w
+            };
+            let max_w = (eff_pane_w - text_x_rel - right_pad).max(60.0);
             let strike_all = matches!(kind, BlockKind::Task { done: true });
             let italic_all = matches!(kind, BlockKind::Quote { callout } if callout != 3);
             let on_sticky = matches!(kind, BlockKind::Quote { callout: 3 });
@@ -2566,7 +2603,13 @@ impl ScreenPainter {
         let disp = blk.raw_to_disp_u16.get(raw_u16).copied().unwrap_or(0) as usize;
         if dir > 0 {
             if disp < blk.disp_u16_len {
-                let next_r = blk.disp_to_raw_u16[(disp + 1).min(blk.disp_u16_len)] as usize;
+                let step = blk
+                    .disp_u16
+                    .get(disp)
+                    .filter(|&&u| (0xD800..=0xDBFF).contains(&u) && disp + 1 < blk.disp_u16_len)
+                    .map(|_| 2usize)
+                    .unwrap_or(1usize);
+                let next_r = blk.disp_to_raw_u16[(disp + step).min(blk.disp_u16_len)] as usize;
                 let cand = tab.engine.line_utf16_to_byte(line_idx, next_r);
                 if cand > byte_pos {
                     return cand;
@@ -2581,7 +2624,13 @@ impl ScreenPainter {
             return tab.engine.len_bytes();
         } else {
             if disp > 0 {
-                let prev_r = blk.disp_to_raw_u16[disp - 1] as usize;
+                let step = blk
+                    .disp_u16
+                    .get(disp - 1)
+                    .filter(|&&u| (0xDC00..=0xDFFF).contains(&u) && disp >= 2)
+                    .map(|_| 2usize)
+                    .unwrap_or(1usize);
+                let prev_r = blk.disp_to_raw_u16[disp - step] as usize;
                 let cand = tab.engine.line_utf16_to_byte(line_idx, prev_r);
                 if cand < byte_pos {
                     return cand;
@@ -2840,8 +2889,9 @@ impl ScreenPainter {
 
         let active_idx = ui.active_tab.min(tabs.len().saturating_sub(1));
         {
-            let (_fw, _lw) = sidebar_dims(ui, width);
-            let approx_w = (width - _fw - _lw - 90.0).max(120.0);
+            let vtabs_w = if ui.reading_mode { 0.0 } else { crate::vault_painter::vtabs_layout_width(ui, width) };
+            let (_fw, _lw) = if ui.reading_mode { (0.0, 0.0) } else { sidebar_dims(ui, (width - vtabs_w).max(200.0)) };
+            let approx_w = (width - vtabs_w - _fw - _lw - 90.0).max(120.0);
             let wrap_cols = if ui.word_wrap {
                 Some(((approx_w / (self.font_size * 0.60)).floor() as usize).max(12))
             } else {
@@ -5098,7 +5148,9 @@ impl ScreenPainter {
             } else if let Some(gpu) = self.gpu.take() {
                 let ls = tab.engine.line_start_byte(line_idx);
                 let le = tab.engine.line_end_byte(line_idx, false);
-                let h = if let Some((layout, _, _)) = self.get_or_build_source_layout(&gpu.dc, tab, line_idx, pane.text_area_w, false, false, ls, le) {
+                let do_md = ui.markdown_tint && tab.is_markdown;
+                let in_f = crate::editor_state::is_line_in_fence(&tab.engine, line_idx);
+                let h = if let Some((layout, _, _)) = self.get_or_build_source_layout(&gpu.dc, tab, line_idx, pane.text_area_w, do_md, in_f, ls, le) {
                     measure_layout_height(&layout, line_h)
                 } else {
                     line_h
@@ -5123,7 +5175,9 @@ impl ScreenPainter {
 
         if let Some(gpu) = self.gpu.take() {
             let wrap_w = if ui.word_wrap { pane.text_area_w } else { 0.0 };
-            let res = self.get_or_build_source_layout(&gpu.dc, tab, clicked_line, wrap_w, false, false, ls, le);
+            let do_md = ui.markdown_tint && tab.is_markdown;
+            let in_f = crate::editor_state::is_line_in_fence(&tab.engine, clicked_line);
+            let res = self.get_or_build_source_layout(&gpu.dc, tab, clicked_line, wrap_w, do_md, in_f, ls, le);
             self.gpu = Some(gpu);
             if let Some((layout, utf16, _)) = res {
                 let u16_pos = unsafe {
@@ -5184,7 +5238,9 @@ impl ScreenPainter {
         let u16_pos = String::from_utf8_lossy(&prefix).encode_utf16().count();
         if let Some(gpu) = self.gpu.take() {
             let wrap_w = if ui.word_wrap { self.last_metrics.primary.text_area_w } else { 0.0 };
-            let res = self.get_or_build_source_layout(&gpu.dc, tab, line_idx, wrap_w, false, false, ls, le);
+            let do_md = ui.markdown_tint && tab.is_markdown;
+            let in_f = crate::editor_state::is_line_in_fence(&tab.engine, line_idx);
+            let res = self.get_or_build_source_layout(&gpu.dc, tab, line_idx, wrap_w, do_md, in_f, ls, le);
             self.gpu = Some(gpu);
             if let Some((layout, utf16, _)) = res {
                 let (cx, _, _) = unsafe {
@@ -5255,7 +5311,8 @@ impl ScreenPainter {
             }
         } else if matches!(ui.overlay, OverlayKind::Palette | OverlayKind::Outline | OverlayKind::TabSwitcher) {
             let q_trim = ui.overlay_input.trim();
-            let outline_mode = ui.overlay == OverlayKind::Outline || q_trim.starts_with('#');
+            let outline_mode = ui.overlay == OverlayKind::Outline
+                || (ui.overlay != OverlayKind::TabSwitcher && q_trim.starts_with('#'));
             let count = if ui.overlay == OverlayKind::TabSwitcher {
                 tabs.iter().filter(|t| slate_core::fuzzy_match_utf16(q_trim, t.display_title()).is_some()).count()
             } else if outline_mode {
@@ -6157,6 +6214,8 @@ mod tests {
             clean_markdown: true,
             page_style: "blank".to_owned(),
             sheet_tint: "default".to_owned(),
+            line_spacing: 1.0,
+            reading_mode: false,
             font_size: 24.0,
             active_tab: 0,
             vertical_tabs: false,
@@ -6202,6 +6261,9 @@ mod tests {
             pending_strike: false,
             pending_highlight: false,
             pending_text_color: None,
+            format_painter: None,
+            backlinks: Vec::new(),
+            history_entries: Vec::new(),
             focus_mode: false,
             selecting: false,
             hover_sel_btn: None,

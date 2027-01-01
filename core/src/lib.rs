@@ -22,9 +22,10 @@ pub mod vector_search;
 
 pub use ai_format::smart_format_note;
 pub use commands::{
-    build_daily_note_content, commands_registry_json, expand_template, extract_unfinished_tasks,
-    fuzzy_match_utf16, meeting_template, project_brief_template, slash_expansion,
-    PaletteCommandSpec, SlashOptionSpec, PALETTE_SPECS, SLASH_COMMANDS, TABLE_TEMPLATE_3X3,
+    build_daily_note_content, commands_registry_json, expand_template,
+    extract_meeting_action_items, extract_unfinished_tasks, fuzzy_match_utf16, meeting_template,
+    project_brief_template, slash_expansion, tsv_or_csv_to_markdown_table, PaletteCommandSpec,
+    SlashOptionSpec, PALETTE_SPECS, SLASH_COMMANDS, TABLE_TEMPLATE_3X3,
 };
 pub use diff_engine::{diff_engines, myers_line_diff, DiffKind, DiffRow};
 pub use display_map::{detect_fold_region, DisplayMap, FoldKind, FoldRegion};
@@ -47,7 +48,8 @@ pub use rich_doc::{
     enclosing_inline_pair, enclosing_inline_span, expand_selection_range, extract_outline_headings,
     find_matching_bracket, inline_close_advance, inline_extra_styles_at_cursor,
     inline_styles_at_cursor, is_table_separator, join_lines_smart, parse_color_span_open,
-    parse_numbered_prefix, parse_rich_doc, renumber_numbered_list_lines, rich_doc_to_json,
+    parse_numbered_prefix, parse_fence_marker, parse_rich_doc, preserve_lines_clear_inline,
+    renumber_numbered_list_lines, rich_doc_to_json,
     rich_link_at_line_byte, set_line_alignment, set_table_col_alignment,
     should_delete_empty_pair, smart_code_newline_plan, smart_enter_continuation, sort_lines_smart,
     split_align_comment, split_table_cell_ranges, sticky_heading_trail, strip_inline_rich,

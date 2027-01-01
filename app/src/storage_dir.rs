@@ -108,6 +108,7 @@ pub struct AppSettings {
     pub vtabs_pinned: bool,
     pub page_style: String,
     pub sheet_tint: String,
+    pub line_spacing: f32,
 }
 
 impl Default for AppSettings {
@@ -132,6 +133,7 @@ impl Default for AppSettings {
             vtabs_pinned: false,
             page_style: "blank".to_owned(),
             sheet_tint: "default".to_owned(),
+            line_spacing: 1.0,
         }
     }
 }
@@ -208,6 +210,13 @@ impl AppSettings {
         if let Some(st) = v.get("sheet_tint").and_then(|x| x.as_str()) {
             s.sheet_tint = st.to_owned();
         }
+        if let Some(ls) = v.get("line_spacing").and_then(|x| match x {
+            Json::Num(f) => Some(*f as f32),
+            Json::Int(n) => Some(*n as f32),
+            _ => None,
+        }) {
+            s.line_spacing = ls.clamp(0.80, 1.45);
+        }
         s
     }
 
@@ -235,6 +244,7 @@ impl AppSettings {
         }
         m.insert("page_style".into(), Json::Str(self.page_style.clone()));
         m.insert("sheet_tint".into(), Json::Str(self.sheet_tint.clone()));
+        m.insert("line_spacing".into(), Json::Num(self.line_spacing as f64));
         m.insert("vault_open".into(), Json::Bool(self.vault_open));
         m.insert("vertical_tabs".into(), Json::Bool(self.vertical_tabs));
         m.insert("vtabs_pinned".into(), Json::Bool(self.vtabs_pinned));

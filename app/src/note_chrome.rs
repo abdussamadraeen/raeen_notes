@@ -333,7 +333,7 @@ fn layout_action_buttons(
         dropped_any = true;
     }
 
-    let fmt_items: [(&str, Option<IconKind>, f32, HitRegion); 20] = [
+    let fmt_items: [(&str, Option<IconKind>, f32, HitRegion); 21] = [
         ("", Some(IconKind::Bold), 22.0, HitRegion::FmtBold),
         ("", Some(IconKind::Italic), 22.0, HitRegion::FmtItalic),
         ("", Some(IconKind::Underline), 22.0, HitRegion::FmtUnderline),
@@ -341,6 +341,7 @@ fn layout_action_buttons(
         ("", Some(IconKind::Highlighter), 23.0, HitRegion::FmtHighlight),
         ("", Some(IconKind::TextColor), 23.0, HitRegion::FmtTextColor),
         ("", Some(IconKind::ClearFormat), 22.0, HitRegion::FmtClearFormat),
+        ("", Some(IconKind::PaintBrush), 22.0, HitRegion::FmtFormatPainter),
         ("", Some(IconKind::AlignLeft), 21.0, HitRegion::FmtAlignLeft),
         ("", Some(IconKind::AlignCenter), 21.0, HitRegion::FmtAlignCenter),
         ("", Some(IconKind::AlignRight), 21.0, HitRegion::FmtAlignRight),
@@ -372,7 +373,7 @@ fn layout_action_buttons(
             label: lbl,
             icon: ico,
         });
-        let extra_gap = if matches!(reg, HitRegion::FmtClearFormat | HitRegion::FmtAlignJustify | HitRegion::FmtSmartFormat) { 6.0 } else { 1.5 };
+        let extra_gap = if matches!(reg, HitRegion::FmtFormatPainter | HitRegion::FmtAlignJustify | HitRegion::FmtSmartFormat) { 6.0 } else { 1.5 };
         lx += bw + extra_gap;
     }
 
@@ -406,13 +407,23 @@ fn layout_action_buttons(
     }
 
     if dropped_any {
-        if let Some(b) = btns.last() {
-            if b.rect[0] + b.rect[2] + 28.0 > limit && !matches!(b.region, HitRegion::FmtTextStyleBtn) {
-                let last_r = btns.pop().map(|x| x.rect).unwrap_or([lx, by, 0.0, bh]);
-                lx = last_r[0];
+        let ow = 26.0;
+        while let Some(b) = btns.last() {
+            if b.rect[0] + b.rect[2] + ow + 2.0 > limit && !matches!(b.region, HitRegion::FmtTextStyleBtn | HitRegion::FmtUndo) {
+                let popped = btns.pop().unwrap();
+                match popped.region {
+                    HitRegion::FmtTable => table_rect = [0.0; 4],
+                    HitRegion::FmtTextColor => text_color_rect = [0.0; 4],
+                    HitRegion::FmtInsertBtn => insert_rect = [0.0; 4],
+                    HitRegion::FmtNoteStyle => style_rect = [0.0; 4],
+                    HitRegion::FmtTextStyleBtn => text_style_rect = [0.0; 4],
+                    _ => {}
+                }
+                lx = popped.rect[0];
+            } else {
+                break;
             }
         }
-        let ow = 26.0;
         let ox = lx.min((limit - ow).max(x0 + 8.0));
         if ox + ow <= rx {
             overflow_rect = [ox, by, ow, bh];
@@ -543,6 +554,7 @@ pub(crate) fn chrome_tooltip(reg: HitRegion) -> Option<&'static str> {
         HitRegion::FmtHighlight => "Highlight (Ctrl+Shift+H)",
         HitRegion::FmtTextColor => "Text Color",
         HitRegion::FmtClearFormat => "Clear Formatting",
+        HitRegion::FmtFormatPainter => "Format Painter (Alt+Shift+C)",
         HitRegion::FmtAlignLeft => "Align Left (Ctrl+L)",
         HitRegion::FmtAlignCenter => "Align Center (Ctrl+E)",
         HitRegion::FmtAlignRight => "Align Right (Ctrl+R)",
@@ -874,6 +886,7 @@ impl ScreenPainter {
                                 || ui.pending_text_color.is_some()
                                 || ui.popover == PopoverKind::TextColorMenu
                         }
+                        HitRegion::FmtFormatPainter => ui.format_painter.is_some(),
                         HitRegion::FmtAlignLeft => active_flags.align == slate_core::TextAlign::Left,
                         HitRegion::FmtAlignCenter => active_flags.align == slate_core::TextAlign::Center,
                         HitRegion::FmtAlignRight => active_flags.align == slate_core::TextAlign::Right,
@@ -921,7 +934,7 @@ impl ScreenPainter {
                     }
                 }
             }
-            if matches!(b.region, HitRegion::FmtRedo | HitRegion::FmtClearFormat | HitRegion::FmtAlignJustify | HitRegion::FmtSmartFormat) {
+            if matches!(b.region, HitRegion::FmtRedo | HitRegion::FmtFormatPainter | HitRegion::FmtAlignJustify | HitRegion::FmtSmartFormat) {
                 self.fill_rect(dc, brush, bx + bw + 3.5, by + 6.0, 1.0, bh - 12.0, theme.border_subtle);
             }
         }
@@ -941,7 +954,7 @@ impl ScreenPainter {
         }
         let x0 = m.vault_w;
         let x1 = m.primary.x + m.primary.w;
-        if x < x0 || x > x1 {
+        if x1 <= x0 + 160.0 || x < x0 || x > x1 {
             return None;
         }
         let folder_lbl = active_folder_label(tab, vault_root);
@@ -998,9 +1011,9 @@ impl ScreenPainter {
         match ui.popover {
             PopoverKind::None => {}
             PopoverKind::ShareMenu => {
-                let pw = 224.0;
-                let row_h = 34.0;
-                let ph = 5.0 * row_h + 12.0;
+                let pw = 236.0;
+                let row_h = 32.0;
+                let ph = 8.0 * row_h + 12.0;
                 let sx = metrics.share_btn[0] + metrics.share_btn[2] - pw;
                 let px = sx.clamp(12.0, (ui.width - pw - 12.0).max(12.0));
                 let py = metrics.share_btn[1] + metrics.share_btn[3] + 6.0;
@@ -1010,18 +1023,21 @@ impl ScreenPainter {
                 self.draw_top_glass_rim(dc, brush, px, py, pw, 10.0);
 
                 let rows = [
+                    (HitRegion::SharePrint, IconKind::FilePdf, "Print Note…"),
                     (HitRegion::ShareExportPdf, IconKind::FilePdf, "Export as PDF…"),
                     (HitRegion::ShareCopyImage, IconKind::Copy, "Copy Note as Image"),
                     (HitRegion::ShareSaveImage, IconKind::Image, "Save Image As…"),
                     (HitRegion::ShareSaveDoc, IconKind::SaveAs, "Save Note As…"),
                     (HitRegion::ShareCopyText, IconKind::FileText, "Copy Plain Text"),
+                    (HitRegion::ShareBacklinks, IconKind::Link, "Backlinks…"),
+                    (HitRegion::ShareHistory, IconKind::Undo, "Version History…"),
                 ];
                 for (i, (reg, ico, lbl)) in rows.iter().enumerate() {
                     let ry = py + 6.0 + i as f32 * row_h;
                     if ui.hover_region == *reg {
                         self.fill_rounded(dc, brush, px + 6.0, ry + 1.0, pw - 12.0, row_h - 2.0, 7.0, theme.overlay_hover);
                     }
-                    draw_icon(dc, brush, rs, *ico, px + 20.0, ry + row_h * 0.5, 14.0, theme.accent, 1.3);
+                    draw_icon(dc, brush, rs, *ico, px + 20.0, ry + row_h * 0.5, 13.5, theme.accent, 1.3);
                     self.draw_ui_text(dc, brush, ui_small, lbl, px + 36.0, ry, px + pw - 12.0, ry + row_h, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
                 }
             }
@@ -1128,7 +1144,13 @@ impl ScreenPainter {
                 let gap = 4.0;
                 let pw = 24.0 + 8.0 * cell + 7.0 * gap;
                 let ph = 38.0 + 6.0 * cell + 5.0 * gap + 14.0;
-                let anchor_x = if metrics.table_btn[2] > 0.0 { metrics.table_btn[0] } else { metrics.vault_w + 260.0 };
+                let anchor_x = if metrics.table_btn[2] > 0.0 {
+                    metrics.table_btn[0]
+                } else if metrics.overflow_btn[2] > 0.0 {
+                    metrics.overflow_btn[0]
+                } else {
+                    metrics.vault_w + 14.0
+                };
                 let px = anchor_x.clamp(12.0, (ui.width - pw - 12.0).max(12.0));
                 let py = metrics.editor_top + metrics.action_bar_h + 4.0;
 
@@ -1160,7 +1182,13 @@ impl ScreenPainter {
                 let pw = 212.0;
                 let row_h = 33.0;
                 let ph = 6.0 * row_h + 18.0;
-                let anchor_x = if metrics.insert_btn[2] > 0.0 { metrics.insert_btn[0] } else { metrics.vault_w + 300.0 };
+                let anchor_x = if metrics.insert_btn[2] > 0.0 {
+                    metrics.insert_btn[0]
+                } else if metrics.overflow_btn[2] > 0.0 {
+                    metrics.overflow_btn[0]
+                } else {
+                    metrics.vault_w + 14.0
+                };
                 let px = anchor_x.clamp(12.0, (ui.width - pw - 12.0).max(12.0));
                 let py = metrics.editor_top + metrics.action_bar_h + 4.0;
 
@@ -1235,8 +1263,14 @@ impl ScreenPainter {
             PopoverKind::NoteStyle => {
                 // Samsung Notes / Material Paper Studio (8 templates + 10 tactile named paper materials)
                 let pw = 308.0;
-                let ph = 326.0;
-                let anchor_x = if metrics.style_btn[2] > 0.0 { metrics.style_btn[0] } else { metrics.vault_w + 360.0 };
+                let ph = 376.0;
+                let anchor_x = if metrics.style_btn[2] > 0.0 {
+                    metrics.style_btn[0]
+                } else if metrics.overflow_btn[2] > 0.0 {
+                    metrics.overflow_btn[0]
+                } else {
+                    metrics.vault_w + 14.0
+                };
                 let px = anchor_x.clamp(12.0, (ui.width - pw - 12.0).max(12.0));
                 let py = metrics.editor_top + metrics.action_bar_h + 4.0;
 
@@ -1383,6 +1417,24 @@ impl ScreenPainter {
                     }
                     self.draw_ui_text(dc, brush, ui_micro, name, tx - 2.0, ty + sh + 2.0, tx + sw + 2.0, ty + sh + 16.0, if active { theme.accent } else { theme.text_muted }, DWRITE_TEXT_ALIGNMENT_CENTER);
                 }
+                // Font Size A- / A+ and Line Spacing row (professional Word/Docs reading comfort)
+                let ry = py + 324.0;
+                self.fill_rect(dc, brush, px + 14.0, ry - 6.0, pw - 28.0, 1.0, theme.border_subtle);
+                let sz_down = [px + 16.0, ry + 4.0, 32.0, 28.0];
+                let sz_up = [px + 52.0, ry + 4.0, 32.0, 28.0];
+                self.fill_rounded(dc, brush, sz_down[0], sz_down[1], sz_down[2], sz_down[3], 6.0, if ui.hover_region == HitRegion::NoteFontDown { theme.overlay_hover } else { theme.input_bg });
+                self.draw_ui_text(dc, brush, ui_bold, "A-", sz_down[0], sz_down[1], sz_down[0] + sz_down[2], sz_down[1] + sz_down[3], theme.text, DWRITE_TEXT_ALIGNMENT_CENTER);
+                self.fill_rounded(dc, brush, sz_up[0], sz_up[1], sz_up[2], sz_up[3], 6.0, if ui.hover_region == HitRegion::NoteFontUp { theme.overlay_hover } else { theme.input_bg });
+                self.draw_ui_text(dc, brush, ui_bold, "A+", sz_up[0], sz_up[1], sz_up[0] + sz_up[2], sz_up[1] + sz_up[3], theme.text, DWRITE_TEXT_ALIGNMENT_CENTER);
+                let spacings = [(0u8, "Tight", 0.85f32), (1, "Normal", 1.0), (2, "Relaxed", 1.22)];
+                for (si, lbl, mult) in spacings {
+                    let bx = px + 96.0 + si as f32 * 66.0;
+                    let bw = 62.0;
+                    let active = (ui.line_spacing - mult).abs() < 0.06;
+                    let hov = ui.hover_region == HitRegion::NoteLineSpacing(si);
+                    self.fill_rounded(dc, brush, bx, ry + 4.0, bw, 28.0, 6.0, if active { theme.accent_soft } else if hov { theme.overlay_hover } else { theme.input_bg });
+                    self.draw_ui_text(dc, brush, ui_micro, lbl, bx, ry + 4.0, bx + bw, ry + 32.0, if active { theme.accent } else { theme.text_secondary }, DWRITE_TEXT_ALIGNMENT_CENTER);
+                }
             }
             PopoverKind::PdfColorPicker => {
                 let active_pdf = pdf;
@@ -1450,22 +1502,26 @@ impl ScreenPainter {
             }
             PopoverKind::ActionOverflow => {
                 let items = [
-                    (0u8, IconKind::Sparkle, "Smart Format Note (Alt+Shift+F)"),
-                    (1, IconKind::FileText, "New from Template…"),
-                    (2, IconKind::TextColor, "Text Color…"),
-                    (3, IconKind::ClearFormat, "Clear Inline Formatting"),
-                    (4, IconKind::AlignLeft, "Align Left (Ctrl+L)"),
-                    (5, IconKind::AlignCenter, "Align Center (Ctrl+E)"),
-                    (6, IconKind::AlignRight, "Align Right (Ctrl+R)"),
-                    (7, IconKind::AlignJustify, "Justify Paragraph"),
-                    (8, IconKind::Tasks, "Checklist Item"),
-                    (9, IconKind::Table, "Insert Table…"),
-                    (10, IconKind::Plus, "Insert Photo / Sketch / PDF"),
-                    (11, IconKind::Palette, "Note Style & Paper"),
-                    (12, IconKind::Folder, "Move to Folder…"),
+                    (0u8, IconKind::Sparkle, "Smart Format (Alt+Shift+F)"),
+                    (1, IconKind::PaintBrush, "Format Painter"),
+                    (2, IconKind::FileText, "New from Template…"),
+                    (3, IconKind::Link, "Backlinks…"),
+                    (4, IconKind::Undo, "Version History…"),
+                    (5, IconKind::TextColor, "Text Color…"),
+                    (6, IconKind::ClearFormat, "Clear Inline Formatting"),
+                    (7, IconKind::AlignLeft, "Align Left / Center / Right"),
+                    (8, IconKind::Bullet, "Bullet List"),
+                    (9, IconKind::NumberedList, "Numbered List"),
+                    (10, IconKind::Tasks, "Checklist Item"),
+                    (11, IconKind::Indent, "Indent / Outdent"),
+                    (12, IconKind::Quote, "Quote Block"),
+                    (13, IconKind::Table, "Insert Table…"),
+                    (14, IconKind::Plus, "Insert Photo / Sketch / PDF"),
+                    (15, IconKind::Palette, "Note Style & Line Spacing"),
+                    (16, IconKind::Folder, "Move to Folder…"),
                 ];
                 let pw = 248.0;
-                let row_h = 28.0;
+                let row_h = 26.0;
                 let ph = items.len() as f32 * row_h + 12.0;
                 let anchor_x = if metrics.overflow_btn[2] > 0.0 { metrics.overflow_btn[0] } else { metrics.vault_w + 14.0 };
                 let px = anchor_x.clamp(12.0, (ui.width - pw - 12.0).max(12.0));
@@ -1480,6 +1536,55 @@ impl ScreenPainter {
                     }
                     draw_icon(dc, brush, rs, ico, px + 20.0, ry + row_h * 0.5, 13.0, theme.accent, 1.3);
                     self.draw_ui_text(dc, brush, ui_small, lbl, px + 36.0, ry, px + pw - 12.0, ry + row_h, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
+                }
+            }
+            PopoverKind::BacklinksMenu => {
+                let rows = ui.backlinks.len().min(10);
+                let pw = 320.0;
+                let row_h = 46.0;
+                let ph = 34.0 + rows.max(1) as f32 * row_h + 10.0;
+                let px = (metrics.share_btn[0] + metrics.share_btn[2] - pw).clamp(12.0, (ui.width - pw - 12.0).max(12.0));
+                let py = metrics.editor_top + metrics.action_bar_h + 4.0;
+                self.fill_soft_shadow_rounded(dc, brush, px, py, pw, ph, 12.0, 8.0);
+                self.fill_elevated_surface(dc, brush, px, py, pw, ph, 12.0, theme.overlay_bg, theme.overlay_border);
+                self.draw_top_glass_rim(dc, brush, px, py, pw, 12.0);
+                self.draw_ui_text(dc, brush, ui_micro, &format!("BACKLINKS ({})", ui.backlinks.len()), px + 14.0, py + 8.0, px + pw - 12.0, py + 28.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
+                if ui.backlinks.is_empty() {
+                    self.draw_ui_text(dc, brush, ui_small, "No notes link to this note yet via [[Title]]", px + 14.0, py + 34.0, px + pw - 14.0, py + 76.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_CENTER);
+                } else {
+                    for (i, bl) in ui.backlinks.iter().take(10).enumerate() {
+                        let ry = py + 32.0 + i as f32 * row_h;
+                        if ui.hover_region == HitRegion::BacklinkOption(i) {
+                            self.fill_rounded(dc, brush, px + 6.0, ry + 1.0, pw - 12.0, row_h - 2.0, 7.0, theme.overlay_hover);
+                        }
+                        self.draw_ui_text(dc, brush, ui_bold, &bl.title, px + 14.0, ry + 4.0, px + pw - 14.0, ry + 22.0, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
+                        self.draw_ui_text(dc, brush, ui_micro, &bl.snippet, px + 14.0, ry + 22.0, px + pw - 14.0, ry + 42.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
+                    }
+                }
+            }
+            PopoverKind::HistoryMenu => {
+                let rows = ui.history_entries.len().min(12);
+                let pw = 300.0;
+                let row_h = 34.0;
+                let ph = 34.0 + rows.max(1) as f32 * row_h + 10.0;
+                let px = (metrics.share_btn[0] + metrics.share_btn[2] - pw).clamp(12.0, (ui.width - pw - 12.0).max(12.0));
+                let py = metrics.editor_top + metrics.action_bar_h + 4.0;
+                self.fill_soft_shadow_rounded(dc, brush, px, py, pw, ph, 12.0, 8.0);
+                self.fill_elevated_surface(dc, brush, px, py, pw, ph, 12.0, theme.overlay_bg, theme.overlay_border);
+                self.draw_top_glass_rim(dc, brush, px, py, pw, 12.0);
+                self.draw_ui_text(dc, brush, ui_micro, "VERSION HISTORY (NON-DESTRUCTIVE)", px + 14.0, py + 8.0, px + pw - 12.0, py + 28.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
+                for (i, entry) in ui.history_entries.iter().take(12).enumerate() {
+                    let ry = py + 32.0 + i as f32 * row_h;
+                    let active = entry.is_current;
+                    if active {
+                        self.fill_rounded(dc, brush, px + 6.0, ry + 2.0, pw - 12.0, row_h - 4.0, 7.0, theme.accent_soft);
+                    } else if ui.hover_region == HitRegion::HistoryOption(entry.id) {
+                        self.fill_rounded(dc, brush, px + 6.0, ry + 2.0, pw - 12.0, row_h - 4.0, 7.0, theme.overlay_hover);
+                    }
+                    let lbl = if active { format!("{} (current)", entry.label) } else { entry.label.clone() };
+                    self.draw_ui_text(dc, brush, ui_small, &lbl, px + 14.0, ry, px + pw - 58.0, ry + row_h, if active { theme.accent } else { theme.text }, DWRITE_TEXT_ALIGNMENT_LEADING);
+                    let ago = format!("#{}", entry.id);
+                    self.draw_ui_text(dc, brush, ui_micro, &ago, px + pw - 56.0, ry, px + pw - 14.0, ry + row_h, theme.text_muted, DWRITE_TEXT_ALIGNMENT_TRAILING);
                 }
             }
             PopoverKind::TextColorMenu => {
@@ -2532,19 +2637,22 @@ impl ScreenPainter {
 
         match ui.popover {
             PopoverKind::ShareMenu => {
-                let pw = 224.0;
-                let row_h = 34.0;
-                let ph = 5.0 * row_h + 12.0;
+                let pw = 236.0;
+                let row_h = 32.0;
+                let ph = 8.0 * row_h + 12.0;
                 let px = (m.share_btn[0] + m.share_btn[2] - pw).clamp(12.0, (width - pw - 12.0).max(12.0));
                 let py = m.share_btn[1] + m.share_btn[3] + 6.0;
                 if x >= px && x <= px + pw && y >= py && y <= py + ph {
                     let slot = ((y - (py + 6.0)) / row_h).floor() as usize;
                     return Some(match slot {
-                        0 => HitRegion::ShareExportPdf,
-                        1 => HitRegion::ShareCopyImage,
-                        2 => HitRegion::ShareSaveImage,
-                        3 => HitRegion::ShareSaveDoc,
-                        _ => HitRegion::ShareCopyText,
+                        0 => HitRegion::SharePrint,
+                        1 => HitRegion::ShareExportPdf,
+                        2 => HitRegion::ShareCopyImage,
+                        3 => HitRegion::ShareSaveImage,
+                        4 => HitRegion::ShareSaveDoc,
+                        5 => HitRegion::ShareCopyText,
+                        6 => HitRegion::ShareBacklinks,
+                        _ => HitRegion::ShareHistory,
                     });
                 }
             }
@@ -2583,15 +2691,15 @@ impl ScreenPainter {
             }
             PopoverKind::ActionOverflow => {
                 let pw = 248.0;
-                let row_h = 28.0;
-                let ph = 13.0 * row_h + 12.0;
+                let row_h = 26.0;
+                let ph = 17.0 * row_h + 12.0;
                 let anchor_x = if m.overflow_btn[2] > 0.0 { m.overflow_btn[0] } else { m.vault_w + 14.0 };
                 let px = anchor_x.clamp(12.0, (width - pw - 12.0).max(12.0));
                 let py = m.editor_top + m.action_bar_h + 4.0;
                 if x >= px && x <= px + pw && y >= py && y <= py + ph {
                     if y >= py + 6.0 {
                         let slot = ((y - (py + 6.0)) / row_h).floor() as usize;
-                        if slot < 13 {
+                        if slot < 17 {
                             return Some(HitRegion::ActionOverflowItem(slot as u8));
                         }
                     }
@@ -2633,7 +2741,13 @@ impl ScreenPainter {
                 let pw = 236.0;
                 let row_h = 30.0;
                 let ph = 28.0 + total_rows as f32 * row_h + extra_sep + 8.0;
-                let anchor_x = if m.insert_btn[2] > 0.0 { m.insert_btn[0] } else { m.vault_w + 18.0 };
+                let anchor_x = if m.insert_btn[2] > 0.0 {
+                    m.insert_btn[0]
+                } else if m.overflow_btn[2] > 0.0 {
+                    m.overflow_btn[0]
+                } else {
+                    m.vault_w + 14.0
+                };
                 let px = anchor_x.clamp(12.0, (width - pw - 12.0).max(12.0));
                 let py = m.editor_top + m.action_bar_h + 4.0;
                 if x >= px && x <= px + pw && y >= py && y <= py + ph {
@@ -2651,6 +2765,40 @@ impl ScreenPainter {
                                 return Some(HitRegion::TemplateOption(3 + i));
                             }
                             ry += row_h;
+                        }
+                    }
+                    return Some(HitRegion::OverlayBody);
+                }
+            }
+            PopoverKind::BacklinksMenu => {
+                let rows = ui.backlinks.len().min(10);
+                let pw = 320.0;
+                let row_h = 46.0;
+                let ph = 34.0 + rows.max(1) as f32 * row_h + 10.0;
+                let px = (m.share_btn[0] + m.share_btn[2] - pw).clamp(12.0, (width - pw - 12.0).max(12.0));
+                let py = m.editor_top + m.action_bar_h + 4.0;
+                if x >= px && x <= px + pw && y >= py && y <= py + ph {
+                    if !ui.backlinks.is_empty() && y >= py + 32.0 {
+                        let slot = ((y - (py + 32.0)) / row_h).floor() as usize;
+                        if slot < rows {
+                            return Some(HitRegion::BacklinkOption(slot));
+                        }
+                    }
+                    return Some(HitRegion::OverlayBody);
+                }
+            }
+            PopoverKind::HistoryMenu => {
+                let rows = ui.history_entries.len().min(12);
+                let pw = 300.0;
+                let row_h = 34.0;
+                let ph = 34.0 + rows.max(1) as f32 * row_h + 10.0;
+                let px = (m.share_btn[0] + m.share_btn[2] - pw).clamp(12.0, (width - pw - 12.0).max(12.0));
+                let py = m.editor_top + m.action_bar_h + 4.0;
+                if x >= px && x <= px + pw && y >= py && y <= py + ph {
+                    if y >= py + 32.0 {
+                        let slot = ((y - (py + 32.0)) / row_h).floor() as usize;
+                        if let Some(entry) = ui.history_entries.get(slot) {
+                            return Some(HitRegion::HistoryOption(entry.id));
                         }
                     }
                     return Some(HitRegion::OverlayBody);
@@ -2678,7 +2826,13 @@ impl ScreenPainter {
                 let gap = 4.0;
                 let pw = 24.0 + 8.0 * cell + 7.0 * gap;
                 let ph = 38.0 + 6.0 * cell + 5.0 * gap + 14.0;
-                let anchor_x = if m.table_btn[2] > 0.0 { m.table_btn[0] } else { m.vault_w + 260.0 };
+                let anchor_x = if m.table_btn[2] > 0.0 {
+                    m.table_btn[0]
+                } else if m.overflow_btn[2] > 0.0 {
+                    m.overflow_btn[0]
+                } else {
+                    m.vault_w + 14.0
+                };
                 let px = anchor_x.clamp(12.0, (width - pw - 12.0).max(12.0));
                 let py = m.editor_top + m.action_bar_h + 4.0;
                 if x >= px && x <= px + pw && y >= py && y <= py + ph {
@@ -2698,7 +2852,13 @@ impl ScreenPainter {
                 let pw = 212.0;
                 let row_h = 33.0;
                 let ph = 6.0 * row_h + 18.0;
-                let anchor_x = if m.insert_btn[2] > 0.0 { m.insert_btn[0] } else { m.vault_w + 300.0 };
+                let anchor_x = if m.insert_btn[2] > 0.0 {
+                    m.insert_btn[0]
+                } else if m.overflow_btn[2] > 0.0 {
+                    m.overflow_btn[0]
+                } else {
+                    m.vault_w + 14.0
+                };
                 let px = anchor_x.clamp(12.0, (width - pw - 12.0).max(12.0));
                 let py = m.editor_top + m.action_bar_h + 4.0;
                 if x >= px && x <= px + pw && y >= py && y <= py + ph {
@@ -2733,11 +2893,32 @@ impl ScreenPainter {
             }
             PopoverKind::NoteStyle => {
                 let pw = 308.0;
-                let ph = 326.0;
-                let anchor_x = if m.style_btn[2] > 0.0 { m.style_btn[0] } else { m.vault_w + 360.0 };
+                let ph = 376.0;
+                let anchor_x = if m.style_btn[2] > 0.0 {
+                    m.style_btn[0]
+                } else if m.overflow_btn[2] > 0.0 {
+                    m.overflow_btn[0]
+                } else {
+                    m.vault_w + 14.0
+                };
                 let px = anchor_x.clamp(12.0, (width - pw - 12.0).max(12.0));
                 let py = m.editor_top + m.action_bar_h + 4.0;
                 if x >= px && x <= px + pw && y >= py && y <= py + ph {
+                    let ry = py + 324.0;
+                    if y >= ry + 4.0 && y <= ry + 32.0 {
+                        if x >= px + 16.0 && x <= px + 48.0 {
+                            return Some(HitRegion::NoteFontDown);
+                        }
+                        if x >= px + 52.0 && x <= px + 84.0 {
+                            return Some(HitRegion::NoteFontUp);
+                        }
+                        for si in 0u8..3 {
+                            let bx = px + 96.0 + si as f32 * 66.0;
+                            if x >= bx && x <= bx + 62.0 {
+                                return Some(HitRegion::NoteLineSpacing(si));
+                            }
+                        }
+                    }
                     let y0 = py + 32.0;
                     if y >= y0 && y <= y0 + 148.0 {
                         let col = ((x - (px + 16.0)) / 71.0).floor() as isize;

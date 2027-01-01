@@ -42,8 +42,20 @@ pub enum PopoverKind {
     ActionOverflow,
     TextColorMenu,
     TemplateMenu,
+    BacklinksMenu,
+    HistoryMenu,
     VertTabsMenu,
     PdfColorPicker,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormatPainterStyle {
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strike: bool,
+    pub highlight: bool,
+    pub text_color: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -229,6 +241,14 @@ pub const PALETTE_COMMANDS: &[PaletteItem] = &[
     PaletteItem { id: "rollover_tasks", label: "Rollover Unfinished Tasks to Today", shortcut: "" },
     PaletteItem { id: "new_from_template", label: "New Note from Template…", shortcut: "" },
     PaletteItem { id: "ocr_image", label: "Extract Text from Selected Image (OCR)", shortcut: "" },
+    PaletteItem { id: "format_painter", label: "Format Painter (Copy / Apply Style)", shortcut: "Alt+Shift+C" },
+    PaletteItem { id: "paste_as_table", label: "Paste Spreadsheet / CSV as Table", shortcut: "" },
+    PaletteItem { id: "copy_action_items", label: "Copy Meeting Action Items Summary", shortcut: "" },
+    PaletteItem { id: "backlinks", label: "Show Backlinks (Notes Linking Here)", shortcut: "Ctrl+Shift+B" },
+    PaletteItem { id: "history_timeline", label: "Version History Timeline", shortcut: "Alt+H" },
+    PaletteItem { id: "print_note", label: "Print Note…", shortcut: "Ctrl+Shift+P" },
+    PaletteItem { id: "reading_mode", label: "Toggle Reading Mode", shortcut: "F11" },
+    PaletteItem { id: "line_spacing_cycle", label: "Cycle Line Spacing (Compact / Normal / Relaxed)", shortcut: "" },
     PaletteItem { id: "insert_image", label: "Insert Photo…", shortcut: "" },
     PaletteItem { id: "import_pdf", label: "Import PDF as Note…", shortcut: "" },
     PaletteItem { id: "insert_table", label: "Insert Table (3×3)", shortcut: "" },
@@ -366,6 +386,9 @@ impl TabDoc {
 
     #[inline]
     pub fn is_dirty(&self) -> bool {
+        if self.pdf.as_ref().is_some_and(|p| p.has_unsaved_edits()) {
+            return true;
+        }
         if self.ephemeral {
             return !self.engine.is_empty();
         }
@@ -409,7 +432,8 @@ impl TabDoc {
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            self.is_markdown = matches!(ext.as_str(), "md" | "markdown" | "");
+            self.is_markdown = matches!(ext.as_str(), "md" | "markdown" | "mdx" | "")
+                || (self.is_markdown && ext == "txt");
         }
     }
 
@@ -469,6 +493,8 @@ pub struct UiSnapshot {
     pub clean_markdown: bool,
     pub page_style: String,
     pub sheet_tint: String,
+    pub line_spacing: f32,
+    pub reading_mode: bool,
     pub font_size: f32,
     pub active_tab: usize,
     pub vertical_tabs: bool,
@@ -514,6 +540,9 @@ pub struct UiSnapshot {
     pub pending_strike: bool,
     pub pending_highlight: bool,
     pub pending_text_color: Option<String>,
+    pub format_painter: Option<FormatPainterStyle>,
+    pub backlinks: Vec<crate::vault_store::VaultBacklink>,
+    pub history_entries: Vec<slate_core::HistoryEntry>,
     pub focus_mode: bool,
     pub selecting: bool,
     pub hover_sel_btn: Option<u8>,
@@ -615,6 +644,7 @@ pub enum HitRegion {
     FmtHighlight,
     FmtTextColor,
     FmtClearFormat,
+    FmtFormatPainter,
     FmtAlignLeft,
     FmtAlignCenter,
     FmtAlignRight,
@@ -633,6 +663,14 @@ pub enum HitRegion {
     ActionOverflowItem(u8),
     TextColorOption(usize),
     TemplateOption(usize),
+    BacklinkOption(usize),
+    HistoryOption(u64),
+    NoteFontDown,
+    NoteFontUp,
+    NoteLineSpacing(u8),
+    SharePrint,
+    ShareBacklinks,
+    ShareHistory,
     InsertOption(u8),
     StyleTemplate(u8),
     StyleTint(u8),
@@ -906,6 +944,14 @@ mod tests {
             "rollover_tasks",
             "new_from_template",
             "ocr_image",
+            "format_painter",
+            "paste_as_table",
+            "copy_action_items",
+            "backlinks",
+            "history_timeline",
+            "print_note",
+            "reading_mode",
+            "line_spacing_cycle",
         ] {
             assert!(
                 PALETTE_COMMANDS.iter().any(|p| p.id == req),

@@ -60,6 +60,14 @@ pub const PALETTE_SPECS: &[PaletteCommandSpec] = &[
     PaletteCommandSpec { id: "rollover_tasks", label: "Rollover Unfinished Tasks to Today", shortcut: "" },
     PaletteCommandSpec { id: "new_from_template", label: "New Note from Template…", shortcut: "" },
     PaletteCommandSpec { id: "ocr_image", label: "Extract Text from Selected Image (OCR)", shortcut: "" },
+    PaletteCommandSpec { id: "format_painter", label: "Format Painter (Copy / Apply Style)", shortcut: "Alt+Shift+C" },
+    PaletteCommandSpec { id: "paste_as_table", label: "Paste Spreadsheet / CSV as Table", shortcut: "" },
+    PaletteCommandSpec { id: "copy_action_items", label: "Copy Meeting Action Items Summary", shortcut: "" },
+    PaletteCommandSpec { id: "backlinks", label: "Show Backlinks (Notes Linking Here)", shortcut: "Ctrl+Shift+B" },
+    PaletteCommandSpec { id: "history_timeline", label: "Version History Timeline", shortcut: "Alt+H" },
+    PaletteCommandSpec { id: "print_note", label: "Print Note…", shortcut: "Ctrl+Shift+P" },
+    PaletteCommandSpec { id: "reading_mode", label: "Toggle Reading Mode", shortcut: "F11" },
+    PaletteCommandSpec { id: "line_spacing_cycle", label: "Cycle Line Spacing (Compact / Normal / Relaxed)", shortcut: "" },
     PaletteCommandSpec { id: "vault_toggle", label: "Show / Hide Folders Sidebar", shortcut: "Ctrl+\\" },
     PaletteCommandSpec { id: "vertical_tabs", label: "Toggle Vertical Tabs", shortcut: "Ctrl+Alt+V" },
     PaletteCommandSpec { id: "insert_image", label: "Insert Photo…", shortcut: "" },
@@ -210,6 +218,128 @@ pub fn commands_registry_json() -> String {
     Json::Obj(root).to_json_string()
 }
 
+/// Extracts unique non-empty action items (`- [ ]`, `* [ ]`, `TODO:`, `ACTION:`, `TASK:`)
+/// outside code fences — great for pasting clean follow-ups into Outlook/Teams/Slack.
+pub fn extract_meeting_action_items(markdown: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut in_fence = false;
+    let mut fence_ch = b'`';
+    let mut fence_len = 0usize;
+    for raw_line in markdown.lines() {
+        let trimmed = raw_line.trim();
+        if let Some((fc, fl)) = crate::rich_doc::parse_fence_marker(trimmed) {
+            if !in_fence {
+                in_fence = true;
+                fence_ch = fc;
+                fence_len = fl;
+            } else if fc == fence_ch && fl >= fence_len {
+                in_fence = false;
+            }
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let low = trimmed.to_ascii_lowercase();
+        let body = trimmed
+            .strip_prefix("- [ ] ")
+            .or_else(|| trimmed.strip_prefix("* [ ] "))
+            .or_else(|| low.strip_prefix("todo:").map(|r| &trimmed[trimmed.len() - r.len()..]))
+            .or_else(|| low.strip_prefix("action:").map(|r| &trimmed[trimmed.len() - r.len()..]))
+            .or_else(|| low.strip_prefix("task:").map(|r| &trimmed[trimmed.len() - r.len()..]));
+        if let Some(task_body) = body {
+            let clean = task_body.trim();
+            let key = clean.to_ascii_lowercase();
+            if !clean.is_empty() && seen.insert(key) {
+                out.push(format!("- [ ] {clean}"));
+            }
+        }
+    }
+    out
+}
+
+fn parse_delimited_row(line: &str, sep: char) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '"' && cur.is_empty() {
+            in_quotes = true;
+        } else if ch == sep {
+            fields.push(cur.trim().replace('|', "\\|"));
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    fields.push(cur.trim().replace('|', "\\|"));
+    fields
+}
+
+/// Converts Excel / Google Sheets TSV (or optionally CSV) clipboard text into a clean
+/// Markdown table with RFC-4180 quote handling and escaped pipe characters.
+pub fn tsv_or_csv_to_markdown_table(raw: &str, allow_csv: bool) -> Option<String> {
+    let clean = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+    let lines: Vec<&str> = clean
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if lines.len() < 2 || lines.len() > 500 {
+        return None;
+    }
+    let sep = if lines.iter().filter(|l| l.contains('\t')).count() >= 2 {
+        '\t'
+    } else if allow_csv && lines.iter().filter(|l| l.contains(',')).count() >= 2 {
+        ','
+    } else {
+        return None;
+    };
+    let rows: Vec<Vec<String>> = lines.iter().map(|l| parse_delimited_row(l, sep)).collect();
+    let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+    if cols < 2 || cols > 24 {
+        return None;
+    }
+    // Require genuine tabular consistency: at least half the rows must have >= 2 cells.
+    if rows.iter().filter(|r| r.len() >= 2).count() * 2 < rows.len() {
+        return None;
+    }
+    let mut out = String::new();
+    let push_row = |buf: &mut String, row: &[String]| {
+        buf.push('|');
+        for ci in 0..cols {
+            let val = row.get(ci).map(String::as_str).unwrap_or("");
+            buf.push(' ');
+            buf.push_str(val);
+            buf.push_str(" |");
+        }
+        buf.push('\n');
+    };
+    push_row(&mut out, &rows[0]);
+    out.push('|');
+    for _ in 0..cols {
+        out.push_str(" --- |");
+    }
+    out.push('\n');
+    for r in &rows[1..] {
+        push_row(&mut out, r);
+    }
+    Some(out)
+}
+
 /// VS Code QuickInput-style subsequence fuzzy matcher returning `(score, matched_utf16_indices)`.
 pub fn fuzzy_match_utf16(query: &str, candidate: &str) -> Option<(i32, Vec<usize>)> {
     let q: Vec<char> = query.trim().chars().flat_map(|c| c.to_lowercase()).collect();
@@ -219,9 +349,11 @@ pub fn fuzzy_match_utf16(query: &str, candidate: &str) -> Option<(i32, Vec<usize
     let mut cand_chars: Vec<(usize, char, char)> = Vec::new();
     let mut u16_pos = 0usize;
     for ch in candidate.chars() {
-        let low = ch.to_lowercase().next().unwrap_or(ch);
-        cand_chars.push((u16_pos, ch, low));
-        u16_pos += ch.len_utf16();
+        let ch_u16 = ch.len_utf16();
+        for low in ch.to_lowercase() {
+            cand_chars.push((u16_pos, ch, low));
+        }
+        u16_pos += ch_u16;
     }
     let mut matched = Vec::with_capacity(q.len());
     let mut score = 0i32;

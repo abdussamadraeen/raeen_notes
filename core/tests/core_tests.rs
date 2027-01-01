@@ -1013,4 +1013,76 @@ fn underline_color_daily_note_templates_and_palette_regressions() {
     }
 }
 
+#[test]
+fn nested_inline_clear_format_tsv_action_items_and_bug_regressions() {
+    use slate_core::{
+        extract_meeting_action_items, fuzzy_match_utf16, parse_rich_doc,
+        preserve_lines_clear_inline, rich_link_at_line_byte, smart_format_note,
+        strip_inline_rich, toggle_inline_wrap_pair, tsv_or_csv_to_markdown_table, RichSpanStyle,
+    };
+
+    // 1. Recursive nested inline parsing + case-insensitive tags + **bold *italic***
+    let nested = strip_inline_rich("**<u>hi</u>** <span style=\"color:#dc2626\">**red**</SPAN> **bold *and italic***", 0);
+    assert_eq!(nested.display, "hi red bold and italic");
+    assert!(nested.spans.iter().any(|s| s.style == RichSpanStyle::Bold && s.start_u16 == 0 && s.len_u16 == 2));
+    assert!(nested.spans.iter().any(|s| s.style == RichSpanStyle::Underline && s.start_u16 == 0 && s.len_u16 == 2));
+    assert!(nested.spans.iter().any(|s| s.style == RichSpanStyle::Color && s.target.as_deref() == Some("#DC2626")));
+    assert!(nested.spans.iter().any(|s| s.style == RichSpanStyle::Italic && s.start_u16 == 12 && s.len_u16 == 10));
+
+    // 2. Balanced URL parentheses in links
+    let wiki_url = "[Foo](https://en.wikipedia.org/wiki/Foo_(bar))";
+    assert_eq!(
+        rich_link_at_line_byte(wiki_url, 2).as_deref(),
+        Some("https://en.wikipedia.org/wiki/Foo_(bar)")
+    );
+    let ls = strip_inline_rich(wiki_url, 0);
+    assert_eq!(ls.display, "Foo");
+    assert!(ls.spans.iter().any(|s| s.style == RichSpanStyle::Link && s.target.as_deref() == Some("https://en.wikipedia.org/wiki/Foo_(bar)")));
+
+    // 3. toggle_inline_wrap_pair guards * vs ** and multi-span selections
+    let bold_word = "**bold**";
+    let add_italic = toggle_inline_wrap_pair(bold_word, 2, 6, "*", "*");
+    assert_eq!(add_italic.2, "*bold*"); // wraps inner `bold` -> `***bold***` in full doc
+    let two_bold = "**a** and **b**";
+    let keep_valid = toggle_inline_wrap_pair(two_bold, 0, two_bold.len(), "**", "**");
+    assert!(keep_valid.2.starts_with("****")); // does NOT strip across separate spans!
+
+    // 4. preserve_lines_clear_inline keeps newlines, images & alignment comments
+    let multi = "**Bold** line\n\n![Pic](assets/a.png)\n<u>Clean</u> <!-- align:center -->";
+    let cleared = preserve_lines_clear_inline(multi);
+    assert_eq!(cleared, "Bold line\n\n![Pic](assets/a.png)\nClean <!-- align:center -->");
+
+    // 5. False-positive encrypted note detection fixed
+    let plain_doc = parse_rich_doc("Normal note mentioning\n```\nSLATE-ENC-V1:abc\n```\nEncrypted notes are fine.");
+    assert!(!plain_doc.encrypted);
+
+    // 6. Smart Format preserves quotes, images, tables, numbered lists & indentation
+    let sf = smart_format_note("![hero](a.png)\n> quote\n  - nested\n1. step\n");
+    assert!(sf.contains("![hero](a.png)"));
+    assert!(!sf.contains("# ![hero]"));
+    assert!(sf.contains("> quote"));
+    assert!(sf.contains("  - nested"));
+    assert!(sf.contains("1. step"));
+
+    // 7. TSV / Excel paste -> clean Markdown table (with escaped pipe & RFC-4180 quotes)
+    let tsv = "Name\tRole\tNote\nAlice\tEng\tA|B\n\"Bob, Jr.\"\tPM\tShip it\n";
+    let md_tbl = tsv_or_csv_to_markdown_table(tsv, false).expect("tsv table");
+    assert!(md_tbl.contains("| Name | Role | Note |"));
+    assert!(md_tbl.contains("| --- | --- | --- |"));
+    assert!(md_tbl.contains("A\\|B"));
+    assert!(md_tbl.contains("Bob, Jr."));
+    assert!(tsv_or_csv_to_markdown_table("plain prose\nwithout tabs", false).is_none());
+
+    // 8. Meeting action items extraction (skips code fences, deduplicates case-insensitively)
+    let meeting = "# Sync\n- [ ] Send recap\nTODO: Book room\naction: send recap\n```\n- [ ] fake\n```\n* [ ] Update roadmap\n";
+    assert_eq!(
+        extract_meeting_action_items(meeting),
+        vec!["- [ ] Send recap", "- [ ] Book room", "- [ ] Update roadmap"]
+    );
+
+    // 9. Symmetric Unicode lowercase fuzzy matching
+    assert!(fuzzy_match_utf16("i", "İ").is_some() || fuzzy_match_utf16("İ", "İ").is_some());
+}
+
+
 

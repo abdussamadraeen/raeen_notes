@@ -293,6 +293,128 @@ pub fn split_table_cell_ranges(raw: &str) -> Vec<(usize, usize)> {
     out
 }
 
+fn find_balanced_url_end(s: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, b) in s.bytes().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                if depth == 0 {
+                    return Some(i);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() || hb.len() < nb.len() {
+        return None;
+    }
+    for i in 0..=hb.len() - nb.len() {
+        if hb[i..i + nb.len()].eq_ignore_ascii_case(nb) && haystack.is_char_boundary(i) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn has_single_star(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'*' {
+            let mut run = 1usize;
+            while i + run < b.len() && b[i + run] == b'*' {
+                run += 1;
+            }
+            if run == 1 {
+                return true;
+            }
+            i += run;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn find_closing_double_star(slice: &str) -> Option<usize> {
+    let b = slice.as_bytes();
+    let mut i = 0usize;
+    while i + 1 < b.len() {
+        if b[i] == b'*' && b[i + 1] == b'*' {
+            if i + 2 < b.len() && b[i + 2] == b'*' && has_single_star(&slice[..i]) {
+                return Some(i + 1);
+            }
+            if slice.is_char_boundary(i) {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_closing_single_star(slice: &str) -> Option<usize> {
+    let b = slice.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'*' {
+            let prev_star = i > 0 && b[i - 1] == b'*';
+            let next_star = i + 1 < b.len() && b[i + 1] == b'*';
+            if !prev_star && !next_star && slice.is_char_boundary(i) {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_real_encrypted_doc(md: &str) -> bool {
+    let mut in_fence = false;
+    let mut fence_ch = b'`';
+    let mut fence_len = 0usize;
+    for raw in md.lines() {
+        let t = raw.trim();
+        if let Some((fc, fl)) = parse_fence_marker(t) {
+            if !in_fence {
+                in_fence = true;
+                fence_ch = fc;
+                fence_len = fl;
+            } else if fc == fence_ch && fl >= fence_len {
+                in_fence = false;
+            }
+            continue;
+        }
+        if !in_fence && t.starts_with("SLATE-ENC-V1:") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parses an opening fenced-code delimiter (```` ``` ```` or `~~~` with length >= 3).
+pub fn parse_fence_marker(trimmed: &str) -> Option<(u8, usize)> {
+    let b = trimmed.as_bytes();
+    let first = *b.first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let len = b.iter().take_while(|&&x| x == first).count();
+    if len >= 3 {
+        Some((first, len))
+    } else {
+        None
+    }
+}
+
 /// Returns `"https://..."` or `"wiki:Title"` if `byte_in_line` lies inside a link.
 pub fn rich_link_at_line_byte(raw: &str, byte_in_line: usize) -> Option<String> {
     let bytes = raw.as_bytes();
@@ -322,7 +444,7 @@ pub fn rich_link_at_line_byte(raw: &str, byte_in_line: usize) -> Option<String> 
         if bytes[i] == b'[' && !bytes[i..].starts_with(b"![") {
             if let Some(mid) = raw[i + 1..].find("](") {
                 let url_start = i + 1 + mid + 2;
-                if let Some(url_end) = raw[url_start..].find(')') {
+                if let Some(url_end) = find_balanced_url_end(&raw[url_start..]) {
                     let close = url_start + url_end + 1;
                     if byte_in_line >= i && byte_in_line <= close {
                         let url = raw[url_start..url_start + url_end].trim();
@@ -351,327 +473,290 @@ pub fn strip_inline_rich(raw: &str, trim_prefix_bytes: usize) -> StrippedRichTex
     let raw_bytes = vis_raw.as_bytes();
     let total_raw_u16: usize = raw.encode_utf16().count();
     let vis_raw_u16: usize = vis_raw.encode_utf16().count();
-    let mut raw_to_disp_u16 = vec![0u16; total_raw_u16 + 1];
-    let mut disp_to_raw_u16 = Vec::with_capacity(vis_raw_u16 + 1);
-    let mut display = String::with_capacity(vis_raw.len());
-    let mut spans = Vec::new();
-    let mut highlight_ranges = Vec::new();
+    let raw_to_disp_u16 = vec![0u16; total_raw_u16 + 1];
+    let disp_to_raw_u16 = Vec::with_capacity(vis_raw_u16 + 1);
+    let display = String::with_capacity(vis_raw.len());
+    let spans = Vec::new();
+    let highlight_ranges = Vec::new();
 
     let mut i = trim_prefix_bytes.min(raw_bytes.len());
     while i > 0 && !vis_raw.is_char_boundary(i) {
         i -= 1;
     }
-    let mut raw_u16_idx = vis_raw[..i].encode_utf16().count();
-    let mut disp_u16_idx = 0usize;
 
-    let push_char = |ch: char,
-                     raw_pos: &mut usize,
-                     disp_pos: &mut usize,
-                     d_str: &mut String,
-                     r2d: &mut Vec<u16>,
-                     d2r: &mut Vec<u16>| {
-        let len_u16 = ch.len_utf16();
-        let d_clamped = (*disp_pos).min(u16::MAX as usize) as u16;
-        let r_clamped = (*raw_pos).min(u16::MAX as usize) as u16;
-        if *raw_pos < r2d.len() {
-            r2d[*raw_pos] = d_clamped;
-        }
-        d2r.push(r_clamped);
-        if len_u16 == 2 {
-            let d1_clamped = (*disp_pos + 1).min(u16::MAX as usize) as u16;
-            let r1_clamped = (*raw_pos + 1).min(u16::MAX as usize) as u16;
-            if *raw_pos + 1 < r2d.len() {
-                r2d[*raw_pos + 1] = d1_clamped;
-            }
-            d2r.push(r1_clamped);
-        }
-        d_str.push(ch);
-        *raw_pos += len_u16;
-        *disp_pos += len_u16;
-    };
+    struct InlineCtx<'a> {
+        vis_raw: &'a str,
+        raw_u16_idx: usize,
+        disp_u16_idx: usize,
+        display: String,
+        raw_to_disp_u16: Vec<u16>,
+        disp_to_raw_u16: Vec<u16>,
+        spans: Vec<RichSpan>,
+        highlight_ranges: Vec<(u32, u32)>,
+    }
 
-    let skip_u16 = |count: usize, raw_pos: &mut usize, disp_pos: usize, r2d: &mut Vec<u16>| {
-        let d_clamped = disp_pos.min(u16::MAX as usize) as u16;
-        for _ in 0..count {
-            if *raw_pos < r2d.len() {
-                r2d[*raw_pos] = d_clamped;
-                *raw_pos += 1;
+    impl<'a> InlineCtx<'a> {
+        fn push_char(&mut self, ch: char) {
+            let len_u16 = ch.len_utf16();
+            let d_clamped = self.disp_u16_idx.min(u16::MAX as usize) as u16;
+            let r_clamped = self.raw_u16_idx.min(u16::MAX as usize) as u16;
+            if self.raw_u16_idx < self.raw_to_disp_u16.len() {
+                self.raw_to_disp_u16[self.raw_u16_idx] = d_clamped;
             }
+            self.disp_to_raw_u16.push(r_clamped);
+            if len_u16 == 2 {
+                let d1_clamped = (self.disp_u16_idx + 1).min(u16::MAX as usize) as u16;
+                let r1_clamped = (self.raw_u16_idx + 1).min(u16::MAX as usize) as u16;
+                if self.raw_u16_idx + 1 < self.raw_to_disp_u16.len() {
+                    self.raw_to_disp_u16[self.raw_u16_idx + 1] = d1_clamped;
+                }
+                self.disp_to_raw_u16.push(r1_clamped);
+            }
+            self.display.push(ch);
+            self.raw_u16_idx += len_u16;
+            self.disp_u16_idx += len_u16;
         }
-    };
 
-    while i < raw_bytes.len() {
-        // ***bold italic***
-        if raw_bytes[i..].starts_with(b"***") {
-            if let Some(rel_end) = vis_raw[i + 3..].find("***") {
-                if rel_end > 0 {
-                    skip_u16(3, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
-                    let start_d = disp_u16_idx as u32;
-                    for ch in vis_raw[i + 3..i + 3 + rel_end].chars() {
-                        push_char(ch, &mut raw_u16_idx, &mut disp_u16_idx, &mut display, &mut raw_to_disp_u16, &mut disp_to_raw_u16);
-                    }
-                    let len_d = (disp_u16_idx as u32).saturating_sub(start_d);
-                    spans.push(RichSpan {
-                        start_u16: start_d,
-                        len_u16: len_d,
-                        style: RichSpanStyle::Bold,
-                        target: None,
-                    });
-                    spans.push(RichSpan {
-                        start_u16: start_d,
-                        len_u16: len_d,
-                        style: RichSpanStyle::Italic,
-                        target: None,
-                    });
-                    skip_u16(3, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
-                    i += 3 + rel_end + 3;
-                    continue;
+        fn skip_u16(&mut self, count: usize) {
+            let d_clamped = self.disp_u16_idx.min(u16::MAX as usize) as u16;
+            for _ in 0..count {
+                if self.raw_u16_idx < self.raw_to_disp_u16.len() {
+                    self.raw_to_disp_u16[self.raw_u16_idx] = d_clamped;
+                    self.raw_u16_idx += 1;
                 }
             }
         }
-        // **bold**
-        if raw_bytes[i..].starts_with(b"**") {
-            if let Some(rel_end) = vis_raw[i + 2..].find("**") {
-                if rel_end == 0 {
-                    skip_u16(4, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
-                    i += 4;
-                    continue;
-                }
-                if rel_end > 0 {
-                    skip_u16(2, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
-                    let start_d = disp_u16_idx as u32;
-                    for ch in vis_raw[i + 2..i + 2 + rel_end].chars() {
-                        push_char(ch, &mut raw_u16_idx, &mut disp_u16_idx, &mut display, &mut raw_to_disp_u16, &mut disp_to_raw_u16);
-                    }
-                    spans.push(RichSpan {
-                        start_u16: start_d,
-                        len_u16: (disp_u16_idx as u32).saturating_sub(start_d),
-                        style: RichSpanStyle::Bold,
-                        target: None,
-                    });
-                    skip_u16(2, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
-                    i += 2 + rel_end + 2;
-                    continue;
-                }
-            }
-        }
-        // <u>underline</u>
-        if raw_bytes[i..].starts_with(b"<u>") || raw_bytes[i..].starts_with(b"<U>") {
-            if let Some(rel_end) = vis_raw[i + 3..].find("</u>").or_else(|| vis_raw[i + 3..].find("</U>")) {
-                if rel_end == 0 {
-                    skip_u16(7, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
-                    i += 7;
-                    continue;
-                }
-                skip_u16(3, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
-                let start_d = disp_u16_idx as u32;
-                for ch in vis_raw[i + 3..i + 3 + rel_end].chars() {
-                    push_char(ch, &mut raw_u16_idx, &mut disp_u16_idx, &mut display, &mut raw_to_disp_u16, &mut disp_to_raw_u16);
-                }
-                spans.push(RichSpan {
-                    start_u16: start_d,
-                    len_u16: (disp_u16_idx as u32).saturating_sub(start_d),
-                    style: RichSpanStyle::Underline,
-                    target: None,
-                });
-                skip_u16(4, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
-                i += 3 + rel_end + 4;
-                continue;
-            }
-        }
-        // <span style="color:#RRGGBB">text</span>
-        if raw_bytes[i] == b'<' {
-            if let Some((open_len, color_hex)) = parse_color_span_open(&vis_raw[i..]) {
-                let inner_start = i + open_len;
-                if let Some(rel_end) = vis_raw[inner_start..].find("</span>") {
-                    let open_u16 = vis_raw[i..inner_start].encode_utf16().count();
-                    if rel_end == 0 {
-                        skip_u16(open_u16 + 7, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
-                        i = inner_start + 7;
-                        continue;
-                    }
-                    skip_u16(open_u16, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
-                    let start_d = disp_u16_idx as u32;
-                    for ch in vis_raw[inner_start..inner_start + rel_end].chars() {
-                        push_char(ch, &mut raw_u16_idx, &mut disp_u16_idx, &mut display, &mut raw_to_disp_u16, &mut disp_to_raw_u16);
-                    }
-                    spans.push(RichSpan {
-                        start_u16: start_d,
-                        len_u16: (disp_u16_idx as u32).saturating_sub(start_d),
-                        style: RichSpanStyle::Color,
-                        target: Some(color_hex),
-                    });
-                    skip_u16(7, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
-                    i = inner_start + rel_end + 7;
-                    continue;
-                }
-            }
-        }
-        // ~~strikethrough~~
-        if raw_bytes[i..].starts_with(b"~~") {
-            if let Some(rel_end) = vis_raw[i + 2..].find("~~") {
-                if rel_end == 0 {
-                    skip_u16(4, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
-                    i += 4;
-                    continue;
-                }
-                if rel_end > 0 {
-                    skip_u16(2, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
-                    let start_d = disp_u16_idx as u32;
-                    for ch in vis_raw[i + 2..i + 2 + rel_end].chars() {
-                        push_char(ch, &mut raw_u16_idx, &mut disp_u16_idx, &mut display, &mut raw_to_disp_u16, &mut disp_to_raw_u16);
-                    }
-                    spans.push(RichSpan {
-                        start_u16: start_d,
-                        len_u16: (disp_u16_idx as u32).saturating_sub(start_d),
-                        style: RichSpanStyle::Strike,
-                        target: None,
-                    });
-                    skip_u16(2, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
-                    i += 2 + rel_end + 2;
-                    continue;
-                }
-            }
-        }
-        // ==highlight==
-        if raw_bytes[i..].starts_with(b"==") {
-            if let Some(rel_end) = vis_raw[i + 2..].find("==") {
-                if rel_end == 0 {
-                    skip_u16(4, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
-                    i += 4;
-                    continue;
-                }
-                if rel_end > 0 {
-                    skip_u16(2, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
-                    let start_d = disp_u16_idx as u32;
-                    for ch in vis_raw[i + 2..i + 2 + rel_end].chars() {
-                        push_char(ch, &mut raw_u16_idx, &mut disp_u16_idx, &mut display, &mut raw_to_disp_u16, &mut disp_to_raw_u16);
-                    }
-                    let len_d = (disp_u16_idx as u32).saturating_sub(start_d);
-                    spans.push(RichSpan {
-                        start_u16: start_d,
-                        len_u16: len_d,
-                        style: RichSpanStyle::Highlight,
-                        target: None,
-                    });
-                    highlight_ranges.push((start_d, len_d));
-                    skip_u16(2, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
-                    i += 2 + rel_end + 2;
-                    continue;
-                }
-            }
-        }
-        // *italic*
-        if raw_bytes[i] == b'*'
-            && raw_bytes.get(i + 1).copied().map(|b| b != b' ' && b != b'*').unwrap_or(false)
-        {
-            if let Some(rel_end) = vis_raw[i + 1..].find('*') {
-                if rel_end > 0 && !vis_raw[i + 1..i + 1 + rel_end].ends_with(' ') {
-                    skip_u16(1, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
-                    let start_d = disp_u16_idx as u32;
-                    for ch in vis_raw[i + 1..i + 1 + rel_end].chars() {
-                        push_char(ch, &mut raw_u16_idx, &mut disp_u16_idx, &mut display, &mut raw_to_disp_u16, &mut disp_to_raw_u16);
-                    }
-                    spans.push(RichSpan {
-                        start_u16: start_d,
-                        len_u16: (disp_u16_idx as u32).saturating_sub(start_d),
-                        style: RichSpanStyle::Italic,
-                        target: None,
-                    });
-                    skip_u16(1, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
-                    i += 1 + rel_end + 1;
-                    continue;
-                }
-            }
-        }
-        // `inline code`
-        if raw_bytes[i] == b'`' {
-            if let Some(rel_end) = vis_raw[i + 1..].find('`') {
-                if rel_end > 0 {
-                    skip_u16(1, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
-                    let start_d = disp_u16_idx as u32;
-                    for ch in vis_raw[i + 1..i + 1 + rel_end].chars() {
-                        push_char(ch, &mut raw_u16_idx, &mut disp_u16_idx, &mut display, &mut raw_to_disp_u16, &mut disp_to_raw_u16);
-                    }
-                    spans.push(RichSpan {
-                        start_u16: start_d,
-                        len_u16: (disp_u16_idx as u32).saturating_sub(start_d),
-                        style: RichSpanStyle::Code,
-                        target: None,
-                    });
-                    skip_u16(1, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
-                    i += 1 + rel_end + 1;
-                    continue;
-                }
-            }
-        }
-        // [[WikiLink]]
-        if raw_bytes[i..].starts_with(b"[[") {
-            if let Some(rel_end) = vis_raw[i + 2..].find("]]") {
-                if rel_end > 0 {
-                    let inner = &vis_raw[i + 2..i + 2 + rel_end];
-                    let link_target = inner
-                        .split('|')
-                        .next()
-                        .unwrap_or(inner)
-                        .split('#')
-                        .next()
-                        .unwrap_or(inner)
-                        .trim();
-                    skip_u16(2, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
-                    let start_d = disp_u16_idx as u32;
-                    for ch in inner.chars() {
-                        push_char(ch, &mut raw_u16_idx, &mut disp_u16_idx, &mut display, &mut raw_to_disp_u16, &mut disp_to_raw_u16);
-                    }
-                    spans.push(RichSpan {
-                        start_u16: start_d,
-                        len_u16: (disp_u16_idx as u32).saturating_sub(start_d),
-                        style: RichSpanStyle::Link,
-                        target: Some(format!("wiki:{link_target}")),
-                    });
-                    skip_u16(2, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
-                    i += 2 + rel_end + 2;
-                    continue;
-                }
-            }
-        }
-        // [Label](url)
-        if raw_bytes[i] == b'[' && !raw_bytes[i..].starts_with(b"![") {
-            if let Some(mid) = vis_raw[i + 1..].find("](") {
-                let url_start = i + 1 + mid + 2;
-                if mid > 0 {
-                    if let Some(url_rel_end) = vis_raw[url_start..].find(')') {
-                        let url = vis_raw[url_start..url_start + url_rel_end].trim();
-                        skip_u16(1, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
-                        let start_d = disp_u16_idx as u32;
-                        for ch in vis_raw[i + 1..i + 1 + mid].chars() {
-                            push_char(ch, &mut raw_u16_idx, &mut disp_u16_idx, &mut display, &mut raw_to_disp_u16, &mut disp_to_raw_u16);
+
+        fn parse_range(&mut self, start_b: usize, end_b: usize, depth: u8) {
+            let raw_bytes = self.vis_raw.as_bytes();
+            let mut i = start_b;
+            while i < end_b {
+                let slice = &self.vis_raw[i..end_b];
+                if depth < 8 {
+                    if slice.starts_with("***") && i + 3 <= end_b {
+                        if let Some(rel_end) = self.vis_raw[i + 3..end_b].find("***") {
+                            if rel_end > 0 {
+                                self.skip_u16(3);
+                                let start_d = self.disp_u16_idx as u32;
+                                self.parse_range(i + 3, i + 3 + rel_end, depth + 1);
+                                let len_d = (self.disp_u16_idx as u32).saturating_sub(start_d);
+                                if len_d > 0 {
+                                    self.spans.push(RichSpan { start_u16: start_d, len_u16: len_d, style: RichSpanStyle::Bold, target: None });
+                                    self.spans.push(RichSpan { start_u16: start_d, len_u16: len_d, style: RichSpanStyle::Italic, target: None });
+                                }
+                                self.skip_u16(3);
+                                i += 3 + rel_end + 3;
+                                continue;
+                            }
                         }
-                        spans.push(RichSpan {
-                            start_u16: start_d,
-                            len_u16: (disp_u16_idx as u32).saturating_sub(start_d),
-                            style: RichSpanStyle::Link,
-                            target: Some(url.to_owned()),
-                        });
-                        let suffix_u16 = vis_raw[i + 1 + mid..=url_start + url_rel_end]
-                            .encode_utf16()
-                            .count();
-                        skip_u16(suffix_u16, &mut raw_u16_idx, disp_u16_idx, &mut raw_to_disp_u16);
-                        i = url_start + url_rel_end + 1;
-                        continue;
+                    }
+                    if slice.starts_with("**") && i + 2 <= end_b {
+                        if let Some(rel_end) = find_closing_double_star(&self.vis_raw[i + 2..end_b]) {
+                            self.skip_u16(2);
+                            if rel_end > 0 {
+                                let start_d = self.disp_u16_idx as u32;
+                                self.parse_range(i + 2, i + 2 + rel_end, depth + 1);
+                                let len_d = (self.disp_u16_idx as u32).saturating_sub(start_d);
+                                if len_d > 0 {
+                                    self.spans.push(RichSpan { start_u16: start_d, len_u16: len_d, style: RichSpanStyle::Bold, target: None });
+                                }
+                            }
+                            self.skip_u16(2);
+                            i += 2 + rel_end + 2;
+                            continue;
+                        }
+                    }
+                    if raw_bytes[i..end_b].len() >= 3 && raw_bytes[i..i + 3].eq_ignore_ascii_case(b"<u>") {
+                        if let Some(rel_end) = find_ascii_ci(&self.vis_raw[i + 3..end_b], "</u>") {
+                            self.skip_u16(3);
+                            if rel_end > 0 {
+                                let start_d = self.disp_u16_idx as u32;
+                                self.parse_range(i + 3, i + 3 + rel_end, depth + 1);
+                                let len_d = (self.disp_u16_idx as u32).saturating_sub(start_d);
+                                if len_d > 0 {
+                                    self.spans.push(RichSpan { start_u16: start_d, len_u16: len_d, style: RichSpanStyle::Underline, target: None });
+                                }
+                            }
+                            self.skip_u16(4);
+                            i += 3 + rel_end + 4;
+                            continue;
+                        }
+                    }
+                    if raw_bytes[i] == b'<' {
+                        if let Some((open_len, color_hex)) = parse_color_span_open(slice) {
+                            let inner_start = i + open_len;
+                            if inner_start <= end_b {
+                                if let Some(rel_end) = find_ascii_ci(&self.vis_raw[inner_start..end_b], "</span>") {
+                                    let open_u16 = self.vis_raw[i..inner_start].encode_utf16().count();
+                                    self.skip_u16(open_u16);
+                                    if rel_end > 0 {
+                                        let start_d = self.disp_u16_idx as u32;
+                                        self.parse_range(inner_start, inner_start + rel_end, depth + 1);
+                                        let len_d = (self.disp_u16_idx as u32).saturating_sub(start_d);
+                                        if len_d > 0 {
+                                            self.spans.push(RichSpan { start_u16: start_d, len_u16: len_d, style: RichSpanStyle::Color, target: Some(color_hex) });
+                                        }
+                                    }
+                                    self.skip_u16(7);
+                                    i = inner_start + rel_end + 7;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    if slice.starts_with("~~") && i + 2 <= end_b {
+                        if let Some(rel_end) = self.vis_raw[i + 2..end_b].find("~~") {
+                            self.skip_u16(2);
+                            if rel_end > 0 {
+                                let start_d = self.disp_u16_idx as u32;
+                                self.parse_range(i + 2, i + 2 + rel_end, depth + 1);
+                                let len_d = (self.disp_u16_idx as u32).saturating_sub(start_d);
+                                if len_d > 0 {
+                                    self.spans.push(RichSpan { start_u16: start_d, len_u16: len_d, style: RichSpanStyle::Strike, target: None });
+                                }
+                            }
+                            self.skip_u16(2);
+                            i += 2 + rel_end + 2;
+                            continue;
+                        }
+                    }
+                    if slice.starts_with("==") && i + 2 <= end_b {
+                        if let Some(rel_end) = self.vis_raw[i + 2..end_b].find("==") {
+                            self.skip_u16(2);
+                            if rel_end > 0 {
+                                let start_d = self.disp_u16_idx as u32;
+                                self.parse_range(i + 2, i + 2 + rel_end, depth + 1);
+                                let len_d = (self.disp_u16_idx as u32).saturating_sub(start_d);
+                                if len_d > 0 {
+                                    self.spans.push(RichSpan { start_u16: start_d, len_u16: len_d, style: RichSpanStyle::Highlight, target: None });
+                                    self.highlight_ranges.push((start_d, len_d));
+                                }
+                            }
+                            self.skip_u16(2);
+                            i += 2 + rel_end + 2;
+                            continue;
+                        }
+                    }
+                    if raw_bytes[i] == b'*'
+                        && i + 1 < end_b
+                        && raw_bytes[i + 1] != b' '
+                        && raw_bytes[i + 1] != b'*'
+                    {
+                        if let Some(rel_end) = find_closing_single_star(&self.vis_raw[i + 1..end_b]) {
+                            if rel_end > 0 && !self.vis_raw[i + 1..i + 1 + rel_end].ends_with(' ') {
+                                self.skip_u16(1);
+                                let start_d = self.disp_u16_idx as u32;
+                                self.parse_range(i + 1, i + 1 + rel_end, depth + 1);
+                                let len_d = (self.disp_u16_idx as u32).saturating_sub(start_d);
+                                if len_d > 0 {
+                                    self.spans.push(RichSpan { start_u16: start_d, len_u16: len_d, style: RichSpanStyle::Italic, target: None });
+                                }
+                                self.skip_u16(1);
+                                i += 1 + rel_end + 1;
+                                continue;
+                            }
+                        }
+                    }
+                    if raw_bytes[i] == b'`' && i + 1 < end_b {
+                        if let Some(rel_end) = self.vis_raw[i + 1..end_b].find('`') {
+                            if rel_end > 0 {
+                                self.skip_u16(1);
+                                let start_d = self.disp_u16_idx as u32;
+                                for ch in self.vis_raw[i + 1..i + 1 + rel_end].chars() {
+                                    self.push_char(ch);
+                                }
+                                let len_d = (self.disp_u16_idx as u32).saturating_sub(start_d);
+                                if len_d > 0 {
+                                    self.spans.push(RichSpan { start_u16: start_d, len_u16: len_d, style: RichSpanStyle::Code, target: None });
+                                }
+                                self.skip_u16(1);
+                                i += 1 + rel_end + 1;
+                                continue;
+                            }
+                        }
+                    }
+                    if slice.starts_with("[[") && i + 2 < end_b {
+                        if let Some(rel_end) = self.vis_raw[i + 2..end_b].find("]]") {
+                            if rel_end > 0 {
+                                let inner = &self.vis_raw[i + 2..i + 2 + rel_end];
+                                let link_target = inner
+                                    .split('|')
+                                    .next()
+                                    .unwrap_or(inner)
+                                    .split('#')
+                                    .next()
+                                    .unwrap_or(inner)
+                                    .trim()
+                                    .to_owned();
+                                self.skip_u16(2);
+                                let start_d = self.disp_u16_idx as u32;
+                                for ch in self.vis_raw[i + 2..i + 2 + rel_end].chars() {
+                                    self.push_char(ch);
+                                }
+                                let len_d = (self.disp_u16_idx as u32).saturating_sub(start_d);
+                                if len_d > 0 {
+                                    self.spans.push(RichSpan { start_u16: start_d, len_u16: len_d, style: RichSpanStyle::Link, target: Some(format!("wiki:{link_target}")) });
+                                }
+                                self.skip_u16(2);
+                                i += 2 + rel_end + 2;
+                                continue;
+                            }
+                        }
+                    }
+                    if raw_bytes[i] == b'[' && !slice.starts_with("![") && i + 1 < end_b {
+                        if let Some(mid) = self.vis_raw[i + 1..end_b].find("](") {
+                            let url_start = i + 1 + mid + 2;
+                            if mid > 0 && url_start < end_b {
+                                if let Some(url_rel_end) = find_balanced_url_end(&self.vis_raw[url_start..end_b]) {
+                                    let url = self.vis_raw[url_start..url_start + url_rel_end].trim().to_owned();
+                                    self.skip_u16(1);
+                                    let start_d = self.disp_u16_idx as u32;
+                                    self.parse_range(i + 1, i + 1 + mid, depth + 1);
+                                    let len_d = (self.disp_u16_idx as u32).saturating_sub(start_d);
+                                    if len_d > 0 {
+                                        self.spans.push(RichSpan { start_u16: start_d, len_u16: len_d, style: RichSpanStyle::Link, target: Some(url) });
+                                    }
+                                    let suffix_u16 = self.vis_raw[i + 1 + mid..=url_start + url_rel_end]
+                                        .encode_utf16()
+                                        .count();
+                                    self.skip_u16(suffix_u16);
+                                    i = url_start + url_rel_end + 1;
+                                    continue;
+                                }
+                            }
+                        }
                     }
                 }
+                if let Some(ch) = slice.chars().next() {
+                    self.push_char(ch);
+                    i += ch.len_utf8();
+                } else {
+                    break;
+                }
             }
-        }
-
-        if let Some(ch) = vis_raw[i..].chars().next() {
-            push_char(ch, &mut raw_u16_idx, &mut disp_u16_idx, &mut display, &mut raw_to_disp_u16, &mut disp_to_raw_u16);
-            i += ch.len_utf8();
-        } else {
-            break;
         }
     }
 
+    let mut ctx = InlineCtx {
+        vis_raw,
+        raw_u16_idx: vis_raw[..i].encode_utf16().count(),
+        disp_u16_idx: 0,
+        display,
+        raw_to_disp_u16,
+        disp_to_raw_u16,
+        spans,
+        highlight_ranges,
+    };
+    ctx.parse_range(i, raw_bytes.len(), 0);
+    let InlineCtx {
+        display,
+        mut raw_to_disp_u16,
+        mut disp_to_raw_u16,
+        spans,
+        highlight_ranges,
+        disp_u16_idx,
+        ..
+    } = ctx;
     for slot in raw_to_disp_u16.iter_mut().skip(vis_raw_u16) {
         *slot = disp_u16_idx.min(u16::MAX as usize) as u16;
     }
@@ -684,6 +769,89 @@ pub fn strip_inline_rich(raw: &str, trim_prefix_bytes: usize) -> StrippedRichTex
         spans,
         highlight_ranges,
     }
+}
+
+/// Strips inline formatting markers (`**`, `*`, `<u>`, `</u>`, `~~`, `==`, `` ` ``,
+/// `<span style="color:#RRGGBB">`, `</span>`) while preserving line breaks, whitespace,
+/// alignment comments, and `![image](url)` embeds verbatim.
+pub fn preserve_lines_clear_inline(raw: &str) -> String {
+    let mut out_lines = Vec::new();
+    for part in raw.split('\n') {
+        let cr = part.ends_with('\r');
+        let line = part.strip_suffix('\r').unwrap_or(part);
+        let (vis, align) = split_align_comment(line);
+        let mut out = String::with_capacity(vis.len());
+        let bytes = vis.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i..].starts_with(b"![") {
+                if let Some(mid) = vis[i + 2..].find("](") {
+                    let us = i + 4 + mid;
+                    if let Some(end) = find_balanced_url_end(&vis[us..]) {
+                        out.push_str(&vis[i..us + end + 1]);
+                        i = us + end + 1;
+                        continue;
+                    }
+                }
+            }
+            if bytes[i..].len() >= 3 && bytes[i..i + 3].eq_ignore_ascii_case(b"<u>") {
+                i += 3;
+                continue;
+            }
+            if bytes[i..].len() >= 4 && bytes[i..i + 4].eq_ignore_ascii_case(b"</u>") {
+                i += 4;
+                continue;
+            }
+            if bytes[i..].len() >= 7 && bytes[i..i + 7].eq_ignore_ascii_case(b"</span>") {
+                i += 7;
+                continue;
+            }
+            if bytes[i] == b'<' {
+                if let Some((open_len, _)) = parse_color_span_open(&vis[i..]) {
+                    i += open_len;
+                    continue;
+                }
+            }
+            if bytes[i..].starts_with(b"***") {
+                i += 3;
+                continue;
+            }
+            if bytes[i..].starts_with(b"**")
+                || bytes[i..].starts_with(b"==")
+                || bytes[i..].starts_with(b"~~")
+            {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'`' {
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b'*'
+                && bytes.get(i + 1).copied().map(|b| b != b' ' && b != b'*').unwrap_or(false)
+            {
+                if let Some(end) = find_closing_single_star(&vis[i + 1..]) {
+                    if end > 0 && !vis[i + 1..i + 1 + end].ends_with(' ') {
+                        out.push_str(&preserve_lines_clear_inline(&vis[i + 1..i + 1 + end]));
+                        i += 1 + end + 1;
+                        continue;
+                    }
+                }
+            }
+            if let Some(ch) = vis[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let mut rebuilt = set_line_alignment(&out, align);
+        if cr {
+            rebuilt.push('\r');
+        }
+        out_lines.push(rebuilt);
+    }
+    out_lines.join("\n")
 }
 
 /// Strips Markdown formatting into clean plain text for previews, excerpts, and sharing.
@@ -799,7 +967,7 @@ pub fn clean_markdown_text(raw: &str, strip_leading_markers: bool) -> String {
 /// Parses a complete UTF-8 Markdown note into structured blocks identically for Windows & Android.
 pub fn parse_rich_doc(markdown: &str) -> RichDocument {
     let md = markdown.strip_prefix('\u{FEFF}').unwrap_or(markdown);
-    if md.contains("SLATE-ENC-V1:") {
+    if is_real_encrypted_doc(md) {
         return RichDocument {
             encrypted: true,
             body_start_line: 0,
@@ -813,6 +981,8 @@ pub fn parse_rich_doc(markdown: &str) -> RichDocument {
     let body_start = frontmatter_body_start_line(md);
     let mut blocks = Vec::with_capacity(lines.len().saturating_sub(body_start));
     let mut in_fence = false;
+    let mut fence_ch = b'`';
+    let mut fence_len = 0usize;
     let mut word_count = 0usize;
 
     let empty_text = |raw_u16_len: usize| StrippedRichText {
@@ -828,12 +998,13 @@ pub fn parse_rich_doc(markdown: &str) -> RichDocument {
         let trimmed = raw.trim();
         let raw_u16_len = raw.encode_utf16().count();
 
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+        if let Some((fc, fl)) = parse_fence_marker(trimmed) {
             if !in_fence {
                 in_fence = true;
+                fence_ch = fc;
+                fence_len = fl;
                 let lang = trimmed
-                    .trim_start_matches('`')
-                    .trim_start_matches('~')
+                    .trim_start_matches(fc as char)
                     .trim()
                     .to_owned();
                 blocks.push(RichBlock {
@@ -844,7 +1015,8 @@ pub fn parse_rich_doc(markdown: &str) -> RichDocument {
                     kind: RichBlockKind::CodeFenceOpen { lang },
                     text: empty_text(raw_u16_len),
                 });
-            } else {
+                continue;
+            } else if fc == fence_ch && fl >= fence_len {
                 in_fence = false;
                 blocks.push(RichBlock {
                     line_idx,
@@ -854,8 +1026,8 @@ pub fn parse_rich_doc(markdown: &str) -> RichDocument {
                     kind: RichBlockKind::CodeFenceClose,
                     text: empty_text(raw_u16_len),
                 });
+                continue;
             }
-            continue;
         }
 
         if in_fence {
@@ -1000,18 +1172,18 @@ pub fn parse_rich_doc(markdown: &str) -> RichDocument {
         let after = &vis_raw[leading..];
         let indent = (leading / 2).min(4);
 
-        let (kind, trim_prefix_bytes) = if let Some(rest) = after.strip_prefix("# ") {
-            (RichBlockKind::H1, leading + 2 + (rest.len() - rest.trim_start().len()))
-        } else if let Some(rest) = after.strip_prefix("## ") {
-            (RichBlockKind::H2, leading + 3 + (rest.len() - rest.trim_start().len()))
-        } else if let Some(rest) = after.strip_prefix("### ") {
-            (RichBlockKind::H3, leading + 4 + (rest.len() - rest.trim_start().len()))
-        } else if let Some(rest) = after.strip_prefix("#### ") {
-            (RichBlockKind::H4, leading + 5 + (rest.len() - rest.trim_start().len()))
-        } else if let Some(rest) = after.strip_prefix("##### ") {
-            (RichBlockKind::H5, leading + 6 + (rest.len() - rest.trim_start().len()))
-        } else if let Some(rest) = after.strip_prefix("###### ") {
-            (RichBlockKind::H6, leading + 7 + (rest.len() - rest.trim_start().len()))
+        let (kind, trim_prefix_bytes) = if after.starts_with("# ") {
+            (RichBlockKind::H1, leading + 2)
+        } else if after.starts_with("## ") {
+            (RichBlockKind::H2, leading + 3)
+        } else if after.starts_with("### ") {
+            (RichBlockKind::H3, leading + 4)
+        } else if after.starts_with("#### ") {
+            (RichBlockKind::H4, leading + 5)
+        } else if after.starts_with("##### ") {
+            (RichBlockKind::H5, leading + 6)
+        } else if after.starts_with("###### ") {
+            (RichBlockKind::H6, leading + 7)
         } else if after.starts_with("- [ ] ") || after.starts_with("* [ ] ") {
             (RichBlockKind::Task { done: false, indent }, leading + 6)
         } else if after.starts_with("- [x] ")
@@ -1086,17 +1258,47 @@ pub fn toggle_inline_wrap_pair(
         return (s, s, format!("{open}{close}"), s + olen, s + olen);
     }
     let sel = &full_text[s..e];
-    let outer = s >= olen
-        && e + clen <= full_text.len()
-        && full_text.is_char_boundary(s - olen)
-        && full_text.is_char_boundary(e + clen)
-        && &full_text[s - olen..s] == open
-        && &full_text[e..e + clen] == close;
+    let is_single_star = open == "*" && close == "*";
+    let outer_left_ok = if is_single_star {
+        s >= 1
+            && &full_text[s - 1..s] == "*"
+            && !(s >= 2 && &full_text[s - 2..s] == "**" && !(s >= 3 && &full_text[s - 3..s] == "***"))
+    } else {
+        s >= olen && full_text.is_char_boundary(s - olen) && &full_text[s - olen..s] == open
+    };
+    let outer_right_ok = if is_single_star {
+        e + 1 <= full_text.len()
+            && &full_text[e..e + 1] == "*"
+            && !(e + 2 <= full_text.len()
+                && &full_text[e..e + 2] == "**"
+                && !(e + 3 <= full_text.len() && &full_text[e..e + 3] == "***"))
+    } else {
+        e + clen <= full_text.len()
+            && full_text.is_char_boundary(e + clen)
+            && &full_text[e..e + clen] == close
+    };
+    let outer = outer_left_ok && outer_right_ok;
+    let inner_pairs_match = sel.len() >= olen + clen
+        && sel.starts_with(open)
+        && sel.ends_with(close)
+        && (!is_single_star || (!sel.starts_with("**") || sel.starts_with("***")) && (!sel.ends_with("**") || sel.ends_with("***")))
+        && {
+            let mid = &sel[olen..sel.len() - clen];
+            if open == close {
+                if is_single_star {
+                    find_closing_single_star(mid).is_none()
+                } else {
+                    !mid.contains(open)
+                }
+            } else {
+                find_ascii_ci(mid, close).is_none()
+            }
+        };
     if outer {
         let rep = sel.to_owned();
         let len = rep.len();
         (s - olen, e + clen, rep, s - olen, s - olen + len)
-    } else if sel.starts_with(open) && sel.ends_with(close) && sel.len() >= olen + clen {
+    } else if inner_pairs_match {
         let rep = sel[olen..sel.len() - clen].to_owned();
         let len = rep.len();
         (s, e, rep, s, s + len)
@@ -1165,24 +1367,39 @@ pub fn enclosing_inline_span(line: &str, col_b: usize, marker: &str) -> Option<(
     let mbytes = marker.as_bytes();
     let mut i = 0usize;
     while i + mlen <= bytes.len() {
+        if marker != "`" && bytes[i] == b'`' {
+            if let Some(rel) = line[i + 1..].find('`') {
+                i += 1 + rel + 1;
+                continue;
+            }
+        }
         let matches_marker = bytes[i..].starts_with(mbytes)
-            && (marker != "*"
-                || (!bytes[i..].starts_with(b"**") && (i == 0 || bytes[i - 1] != b'*')));
+            && match marker {
+                "*" => !bytes[i..].starts_with(b"**") && (i == 0 || bytes[i - 1] != b'*'),
+                "**" => {
+                    (!bytes[i..].starts_with(b"***") || bytes[i..].starts_with(b"****"))
+                        && (i == 0 || bytes[i - 1] != b'*')
+                }
+                _ => true,
+            };
         if matches_marker {
             let inner_start = i + mlen;
-            if let Some(rel) = line[inner_start..].find(marker) {
+            let found_close = if marker == "**" {
+                find_closing_double_star(&line[inner_start..])
+                    .filter(|&rel| !bytes[inner_start + rel..].starts_with(b"***") || has_single_star(&line[inner_start..inner_start + rel]))
+            } else if marker == "*" {
+                find_closing_single_star(&line[inner_start..])
+            } else {
+                line[inner_start..].find(marker)
+            };
+            if let Some(rel) = found_close {
                 let close_start = inner_start + rel;
-                let valid_close = marker != "*"
-                    || (!bytes[close_start..].starts_with(b"**")
-                        && (close_start == 0 || bytes[close_start - 1] != b'*'));
-                if valid_close {
-                    let close_end = close_start + mlen;
-                    if c >= inner_start && c <= close_start {
-                        return Some((i, close_end));
-                    }
-                    i = close_end;
-                    continue;
+                let close_end = close_start + mlen;
+                if c >= inner_start && c <= close_start {
+                    return Some((i, close_end));
                 }
+                i = close_end;
+                continue;
             }
         }
         if let Some(ch) = line[i..].chars().next() {
@@ -1208,9 +1425,9 @@ pub fn enclosing_inline_pair(line: &str, col_b: usize, open: &str, close: &str) 
     }
     let mut i = 0usize;
     while i + olen <= line.len() {
-        if line.as_bytes()[i..].starts_with(open.as_bytes()) {
+        if line.as_bytes()[i..].len() >= olen && line.as_bytes()[i..i + olen].eq_ignore_ascii_case(open.as_bytes()) {
             let inner_start = i + olen;
-            if let Some(rel) = line[inner_start..].find(close) {
+            if let Some(rel) = find_ascii_ci(&line[inner_start..], close) {
                 let close_start = inner_start + rel;
                 let close_end = close_start + clen;
                 if c >= inner_start && c <= close_start {
@@ -1300,11 +1517,22 @@ fn count_unmatched_marker(before: &str, marker: &str) -> usize {
 /// returns how many bytes to jump past them so Enter never splits `**bold\n**` across lines!
 pub fn inline_close_advance(line: &str, col_b: usize) -> usize {
     let mut cur = col_b.min(line.len());
+    while cur > 0 && !line.is_char_boundary(cur) {
+        cur -= 1;
+    }
     let start = cur;
-    for _ in 0..4 {
+    for _ in 0..6 {
         let rest = &line[cur..];
         let before = &line[..cur];
-        if rest.starts_with("**") && count_unmatched_marker(before, "**") % 2 == 1 {
+        let before_low = before.to_ascii_lowercase();
+        if rest.starts_with("***")
+            && count_unmatched_marker(before, "***") % 2 == 1
+        {
+            cur += 3;
+        } else if rest.starts_with("**")
+            && !rest.starts_with("***")
+            && count_unmatched_marker(before, "**") % 2 == 1
+        {
             cur += 2;
         } else if rest.starts_with("==") && count_unmatched_marker(before, "==") % 2 == 1 {
             cur += 2;
@@ -1317,12 +1545,14 @@ pub fn inline_close_advance(line: &str, col_b: usize) -> usize {
             cur += 1;
         } else if rest.starts_with('`') && count_unmatched_marker(before, "`") % 2 == 1 {
             cur += 1;
-        } else if rest.starts_with("</u>")
-            && before.matches("<u>").count() > before.matches("</u>").count()
+        } else if rest.len() >= 4
+            && rest.as_bytes()[..4].eq_ignore_ascii_case(b"</u>")
+            && before_low.matches("<u>").count() > before_low.matches("</u>").count()
         {
             cur += 4;
-        } else if rest.starts_with("</span>")
-            && before.matches("<span style=\"color:").count() > before.matches("</span>").count()
+        } else if rest.len() >= 7
+            && rest.as_bytes()[..7].eq_ignore_ascii_case(b"</span>")
+            && before_low.matches("<span style=\"color:").count() > before_low.matches("</span>").count()
         {
             cur += 7;
         } else {
