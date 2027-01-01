@@ -3,19 +3,29 @@ use std::path::Path;
 use windows::core::HSTRING;
 use windows::Data::Pdf::PdfDocument;
 use windows::Globalization::Language;
-use windows::Graphics::Imaging::{BitmapDecoder, SoftwareBitmap};
+use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapDecoder, BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
 use windows::Storage::{FileAccessMode, StorageFile};
+
+fn strip_win_verbatim_path(abs: &Path) -> String {
+    let clean = abs.to_string_lossy();
+    if let Some(unc) = clean.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = clean.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        clean.into_owned()
+    }
+}
 
 /// Extracts text from an image file using Windows' free, built-in, offline OCR engine.
 /// Uses the user's installed profile languages first, then falls back to `en-US` / `en-GB`
 /// or the first available installed recognizer language.
 pub fn ocr_image_file(path: &Path) -> Result<String, String> {
     let abs = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let clean = abs.to_string_lossy();
-    let clean = clean.strip_prefix(r"\\?\").unwrap_or(&clean);
+    let clean = strip_win_verbatim_path(&abs);
 
-    let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(clean))
+    let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(clean.as_str()))
         .map_err(|e| format!("open image for OCR failed: {e}"))?
         .join()
         .map_err(|e| format!("load image for OCR failed: {e}"))?;
@@ -29,7 +39,7 @@ pub fn ocr_image_file(path: &Path) -> Result<String, String> {
         .join()
         .map_err(|e| format!("image decode wait failed: {e}"))?;
     let bmp = decoder
-        .GetSoftwareBitmapAsync()
+        .GetSoftwareBitmapConvertedAsync(BitmapPixelFormat::Bgra8, BitmapAlphaMode::Premultiplied)
         .map_err(|e| format!("bitmap extract failed: {e}"))?
         .join()
         .map_err(|e| format!("bitmap wait failed: {e}"))?;
@@ -141,9 +151,8 @@ pub fn pdf_page_count(pdf_path: &Path) -> Result<u32, String> {
     let abs = pdf_path
         .canonicalize()
         .unwrap_or_else(|_| pdf_path.to_path_buf());
-    let clean = abs.to_string_lossy();
-    let clean = clean.strip_prefix(r"\\?\").unwrap_or(&clean);
-    let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(clean))
+    let clean = strip_win_verbatim_path(&abs);
+    let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(clean.as_str()))
         .map_err(|e| format!("open PDF failed: {e}"))?
         .join()
         .map_err(|e| format!("load PDF file failed: {e}"))?;

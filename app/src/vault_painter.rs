@@ -1197,6 +1197,7 @@ impl ScreenPainter {
         _height: f32,
         tab_count: usize,
         ui: &UiSnapshot,
+        vault_root: &Path,
     ) -> Option<HitRegion> {
         let m = self.last_metrics;
         if y < m.editor_top {
@@ -1307,7 +1308,7 @@ impl ScreenPainter {
                 return Some(HitRegion::VaultFolderNew);
             }
             iy += 24.0;
-            if y >= iy && y < ty {
+            if y >= iy && y < ty - 6.0 {
                 let fy_off = y - iy + ui.vault.folders_scroll;
                 let idx = (fy_off / 29.0).floor() as isize;
                 if idx >= 0 && (idx as usize) < ui.vault.folders.len() {
@@ -1384,17 +1385,14 @@ impl ScreenPainter {
                         }
                     }
                     if y >= cy && y <= cy + card_h {
-                        let bx0 = if note.first_image.as_ref().is_some_and(|_| !note.encrypted) {
-                            lx + lw - 104.0
-                        } else {
-                            lx + lw - 58.0
-                        };
-                        let split_x = if note.first_image.as_ref().is_some_and(|_| !note.encrypted) {
-                            lx + lw - 80.0
-                        } else {
-                            lx + lw - 34.0
-                        };
-                        let by0 = if note.first_image.as_ref().is_some_and(|_| !note.encrypted) { cy + 20.0 } else { cy + 8.0 };
+                        let has_thumb = note
+                            .first_image
+                            .as_deref()
+                            .filter(|_| !note.encrypted)
+                            .is_some_and(|t| resolve_note_asset(Some(&note.abs_path), vault_root, t).exists());
+                        let bx0 = if has_thumb { lx + lw - 104.0 } else { lx + lw - 58.0 };
+                        let split_x = if has_thumb { lx + lw - 80.0 } else { lx + lw - 34.0 };
+                        let by0 = if has_thumb { cy + 20.0 } else { cy + 8.0 };
                         if y >= by0 && y <= by0 + 24.0 && x >= bx0 && x <= bx0 + 48.0 {
                             if x < split_x {
                                 return Some(HitRegion::VaultCardPin(idx));
@@ -1467,7 +1465,7 @@ impl ScreenPainter {
         // Tasks Full Canvas
         if ui.vault.view == VaultView::Tasks && x >= m.vault_w {
             let x0 = m.vault_w;
-            let w = (width - x0).max(200.0);
+            let w = (m.primary.x + m.primary.w - x0).max(200.0);
             let col_w = (w - 64.0).clamp(300.0, 720.0);
             let cx = x0 + (w - col_w) * 0.5;
             if x >= cx && x <= cx + col_w {

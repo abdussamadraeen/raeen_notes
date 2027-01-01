@@ -135,11 +135,11 @@ fn has_any_live_markdown(dir: &Path, root: &Path) -> bool {
             if has_any_live_markdown(&p, root) {
                 return true;
             }
-        } else if p
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case("md"))
-        {
+        } else if p.extension().and_then(|s| s.to_str()).is_some_and(|s| {
+            s.eq_ignore_ascii_case("md")
+                || s.eq_ignore_ascii_case("markdown")
+                || s.eq_ignore_ascii_case("txt")
+        }) {
             if p.parent() == Some(root) || p.strip_prefix(root).is_ok() {
                 return true;
             }
@@ -401,7 +401,12 @@ fn write_atelier_sketch(path: &Path) -> Result<(), String> {
 
 pub fn seed_welcome_vault(vault_root: &Path) -> Result<(), String> {
     fs::create_dir_all(vault_root).map_err(|e| format!("create vault root failed: {e}"))?;
+    let marker = vault_root.join(".raeen-seeded");
+    if marker.exists() {
+        return Ok(());
+    }
     if has_any_live_markdown(vault_root, vault_root) {
+        let _ = fs::write(&marker, b"1");
         return Ok(());
     }
 
@@ -682,6 +687,7 @@ tags: [template, review]
 1. 
 ";
     let _ = save_file_atomic(&templates.join("Weekly Review.md"), weekly_tpl);
+    let _ = fs::write(&marker, b"1");
     Ok(())
 }
 

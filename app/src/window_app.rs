@@ -2129,68 +2129,69 @@ impl WindowState {
                 _ => {}
             }
         }
-        if alt && !ctrl && !shift {
+        if alt && !ctrl && !shift && self.ui.overlay == OverlayKind::None && !self.ui.vault.search_focused && !self.ui.vault.task_input_focused {
             match vk {
                 VK_UP => { self.move_current_line(false); return true; }
                 VK_DOWN => { self.move_current_line(true); return true; }
-                VIRTUAL_KEY(0x55) /* U */ if self.ui.overlay == OverlayKind::None => { self.soft_undo_cursor(); return true; }
+                VIRTUAL_KEY(0x55) /* U */ => { self.soft_undo_cursor(); return true; }
                 VIRTUAL_KEY(0x5A) /* Z */ => { self.toggle_wrap(); return true; }
                 _ => {}
             }
         }
         if ctrl && !alt {
+            let ed_focus = self.ui.overlay == OverlayKind::None && !self.ui.vault.search_focused && !self.ui.vault.task_input_focused;
             match vk.0 {
                 0x42 /* B */ => {
                     if shift && self.ui.overlay == OverlayKind::None {
                         self.open_backlinks_popover();
-                    } else if self.ui.overlay == OverlayKind::None && !self.ui.vault.search_focused && !self.ui.vault.task_input_focused && self.active_tab().is_markdown {
+                    } else if ed_focus && self.active_tab().is_markdown {
                         self.toggle_inline_wrap("**");
                     } else if self.ui.overlay == OverlayKind::None {
                         self.toggle_vault();
                     }
                     return true;
                 }
-                0x49 /* I */ if self.ui.overlay == OverlayKind::None && !self.ui.vault.search_focused && !self.ui.vault.task_input_focused && self.active_tab().is_markdown => {
+                0x49 /* I */ if ed_focus && self.active_tab().is_markdown => {
                     self.toggle_inline_wrap("*");
                     return true;
                 }
-                0x55 /* U */ if self.ui.overlay == OverlayKind::None && !self.ui.vault.search_focused && !self.ui.vault.task_input_focused && self.active_tab().is_markdown => {
+                0x55 /* U */ if ed_focus && self.active_tab().is_markdown => {
                     self.toggle_inline_wrap_pair("<u>", "</u>");
                     return true;
                 }
-                0x4B /* K */ if !shift && self.ui.overlay == OverlayKind::None && self.active_tab().is_markdown => {
+                0x4B /* K */ if !shift && ed_focus && self.active_tab().is_markdown => {
                     self.wrap_selection_as_link();
                     return true;
                 }
-                0x4C /* L */ if !shift && self.ui.overlay == OverlayKind::None && self.active_tab().is_markdown => {
+                0x4C /* L */ if !shift && ed_focus && self.active_tab().is_markdown => {
                     self.set_paragraph_alignment(TextAlign::Left);
                     return true;
                 }
-                0x45 /* E */ if !shift && self.ui.overlay == OverlayKind::None && self.active_tab().is_markdown => {
+                0x45 /* E */ if !shift && ed_focus && self.active_tab().is_markdown => {
                     self.set_paragraph_alignment(TextAlign::Center);
                     return true;
                 }
-                0x52 /* R */ if !shift && self.ui.overlay == OverlayKind::None && self.active_tab().is_markdown => {
+                0x52 /* R */ if !shift && ed_focus && self.active_tab().is_markdown => {
                     self.set_paragraph_alignment(TextAlign::Right);
                     return true;
                 }
-                0x4A /* J */ if shift && self.ui.overlay == OverlayKind::None && self.active_tab().is_markdown => {
+                0x4A /* J */ if shift && ed_focus && self.active_tab().is_markdown => {
                     self.set_paragraph_alignment(TextAlign::Justify);
                     return true;
                 }
-                0x58 /* X */ if shift && self.ui.overlay == OverlayKind::None && self.active_tab().is_markdown => {
+                0x58 /* X */ if shift && ed_focus && self.active_tab().is_markdown => {
                     self.toggle_inline_wrap("~~");
                     return true;
                 }
-                0x48 /* H */ if shift && self.ui.overlay == OverlayKind::None && self.active_tab().is_markdown => {
+                0x48 /* H */ if shift && ed_focus && self.active_tab().is_markdown => {
                     self.toggle_inline_wrap("==");
                     return true;
                 }
-                0xC0 /* ` */ if self.ui.overlay == OverlayKind::None && self.active_tab().is_markdown => {
+                0xC0 /* ` */ if ed_focus && self.active_tab().is_markdown => {
                     self.toggle_inline_wrap("`");
                     return true;
                 }
-                0x31 /* 1 */ | 0x32 /* 2 */ | 0x33 /* 3 */ if !shift && self.ui.overlay == OverlayKind::None && self.active_tab().is_markdown => {
+                0x31 /* 1 */ | 0x32 /* 2 */ | 0x33 /* 3 */ if !shift && ed_focus && self.active_tab().is_markdown => {
                     let p = match vk.0 { 0x31 => "# ", 0x32 => "## ", _ => "### " };
                     self.set_line_heading_prefix(p);
                     return true;
@@ -2335,15 +2336,15 @@ impl WindowState {
                     return true;
                 }
                 0x56 /* V */ => { self.paste_clipboard(); return true; }
-                0x44 /* D */ if self.ui.overlay == OverlayKind::None => {
+                0x44 /* D */ if ed_focus => {
                     if shift { self.duplicate_line(); } else { self.add_next_match_cursor(); }
                     return true;
                 }
-                0x4A /* J */ if self.ui.overlay == OverlayKind::None => { self.join_selected_lines(); return true; }
-                0xBF /* / */ if self.ui.overlay == OverlayKind::None => { self.toggle_comment(); return true; }
-                0xDB /* [ */ if shift && self.ui.overlay == OverlayKind::None => { self.toggle_fold_at_caret(); return true; }
-                0xDD /* ] */ if shift && self.ui.overlay == OverlayKind::None => { self.unfold_at_caret(); return true; }
-                0x4B /* K */ if shift && self.ui.overlay == OverlayKind::None => { self.delete_current_line(); return true; }
+                0x4A /* J */ if ed_focus => { self.join_selected_lines(); return true; }
+                0xBF /* / */ if ed_focus => { self.toggle_comment(); return true; }
+                0xDB /* [ */ if shift && ed_focus => { self.toggle_fold_at_caret(); return true; }
+                0xDD /* ] */ if shift && ed_focus => { self.unfold_at_caret(); return true; }
+                0x4B /* K */ if shift && ed_focus => { self.delete_current_line(); return true; }
                 0xBB /* = */ | 0x6B /* + */ => {
                     let idx = self.editing_tab_idx();
                     if let Some(ref mut pdf) = self.tabs[idx].pdf {
@@ -3039,7 +3040,7 @@ impl WindowState {
             if !is_line_in_fence(&tab.engine, line)
                 && lt.trim_start().starts_with('|')
                 && !slate_core::is_table_separator(&lt)
-                && lt.matches('|').count() >= 2
+                && slate_core::unescaped_pipe_indices(&lt).len() >= 2
             {
                 let eol = tab.line_ending.as_str().to_owned();
                 let total = tab.engine.line_count();
@@ -3288,7 +3289,7 @@ impl WindowState {
             let (line, col_b) = tab.engine.byte_to_line_col(tab.cursor);
             let lt = tab.engine.line_text(line);
             if lt.trim_start().starts_with('|') && !is_line_in_fence(&tab.engine, line) {
-                let pipes: Vec<usize> = lt.match_indices('|').map(|(i, _)| i).collect();
+                let pipes = slate_core::unescaped_pipe_indices(&lt);
                 if pipes.len() >= 2 {
                     let ranges = slate_core::split_table_cell_ranges(&lt);
                     let cur_cell = pipes
@@ -4929,7 +4930,7 @@ impl WindowState {
                         format!("{lead}{n}. {body}")
                     } else {
                         let (_, body) = strip_any_prefix(vis_line_s);
-                        format!("{prefix}{body}")
+                        format!("{lead}{prefix}{body}")
                     };
                     let new_line = slate_core::set_line_alignment(&new_vis, line_align);
                     let _ = tab.engine.replace(ls, le, &new_line);
@@ -5000,7 +5001,7 @@ impl WindowState {
             // Active Markdown table cell: update column alignment in the table separator row
             if !is_line_in_fence(&self.active_tab().engine, sl)
                 && tr.starts_with('|')
-                && tr.matches('|').count() >= 2
+                && slate_core::unescaped_pipe_indices(tr).len() >= 2
                 && !slate_core::is_table_separator(tr)
             {
                 let mut t0 = sl;
@@ -5011,7 +5012,7 @@ impl WindowState {
                 if sep_line < self.active_tab().engine.line_count() {
                     let sep_s = self.active_tab().engine.line_text(sep_line);
                     if slate_core::is_table_separator(&sep_s) {
-                        let pipes: Vec<usize> = lt.match_indices('|').map(|(i, _)| i).collect();
+                        let pipes = slate_core::unescaped_pipe_indices(&lt);
                         let ci = pipes.windows(2).position(|w| col_b_cur <= w[1]).unwrap_or(0);
                         let new_sep = slate_core::set_table_col_alignment(&sep_s, ci, align);
                         let tab = self.active_tab_mut();
@@ -5409,7 +5410,7 @@ impl WindowState {
         if focus {
             self.ui.vault.gallery_mode = false;
         }
-        if let Some(existing) = self.tabs.iter().position(|t| t.path.as_deref() == Some(clean_p.as_path())) {
+        if let Some(existing) = self.tabs.iter().position(|t| t.path.as_deref().is_some_and(|p| paths_eq_ci(p, &clean_p))) {
             if focus { self.ui.active_tab = existing; }
             self.ensure_tab_visible_in_strip(self.ui.active_tab);
             if let Some(ln) = goto_line { self.goto_line(ln, 1); }
@@ -5418,7 +5419,7 @@ impl WindowState {
             self.request_redraw();
             return;
         }
-        let is_md = clean_p.starts_with(&self.vault.vault_root)
+        let is_md = path_starts_with_ci(&clean_p, &self.vault.vault_root)
             || matches!(
                 clean_p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(),
                 Some("md") | Some("markdown") | Some("mdx")
@@ -5548,7 +5549,27 @@ impl WindowState {
         let Some(dst) = self.dialog_save_pdf_path(stem) else { return false; };
         match crate::pdf_viewer::save_annotated_pdf_incremental(&src, &dst, &sizes, &annots, &rots) {
             Ok(n) => {
-                if let Some(ref mut pdf) = self.tabs[idx].pdf {
+                if paths_eq_ci(&src, &dst) {
+                    let old_sidecar = self.tabs[idx].pdf.as_ref().map(|p| p.annot_store_path());
+                    let old_hash = self.tabs[idx].pdf.as_ref().map(|p| p.doc_hash.clone());
+                    if let Some(sc) = old_sidecar {
+                        let _ = std::fs::remove_file(sc);
+                    }
+                    if let Some(h) = old_hash {
+                        self.painter.invalidate_pdf_cache(&h);
+                    }
+                    if let Ok(reloaded) = crate::pdf_viewer::PdfTabState::open(&dst) {
+                        let old_scroll = self.tabs[idx].scroll_px;
+                        self.tabs[idx].pdf = Some(reloaded);
+                        self.tabs[idx].scroll_px = old_scroll;
+                        self.tabs[idx].target_scroll_px = old_scroll;
+                        self.tabs[idx].disk_stamp = file_stamp(&dst);
+                    } else if let Some(ref mut pdf) = self.tabs[idx].pdf {
+                        pdf.annots.clear();
+                        pdf.page_rotations.clear();
+                        pdf.dirty_annots = false;
+                    }
+                } else if let Some(ref mut pdf) = self.tabs[idx].pdf {
                     pdf.dirty_annots = false;
                 }
                 self.painter.invalidate_cache();
@@ -5602,7 +5623,7 @@ impl WindowState {
                 let saved_abs = tab.path.clone();
                 self.sync_window_title();
                 if let Some(ref sp) = saved_abs {
-                    if sp.starts_with(&self.vault.vault_root) {
+                    if path_starts_with_ci(sp, &self.vault.vault_root) {
                         let _ = self.vault.reindex_file(sp);
                         if self.ui.vault.open { let _ = self.refresh_vault(false); }
                     }
@@ -6805,7 +6826,8 @@ impl WindowState {
                         )
                     });
                     let cur = st.cursor.min(rec.text.len_bytes());
-                    let history = HistoryTree::new(rec.text.clone(), cur);
+                    let mut history = HistoryTree::new(rec.text.clone(), cur);
+                    history.mark_unsaved();
                     let default_title = if path_opt.is_none() {
                         draft_seq += 1;
                         if draft_seq == 1 { "Untitled".to_owned() } else { format!("Untitled {draft_seq}") }
@@ -7091,7 +7113,19 @@ impl WindowState {
             None
         };
         self.ui.vault.notes = if self.ui.vault.view == VaultView::Locked {
-            self.vault.list_locked_notes()
+            let q = self.ui.vault.search_query.trim().to_ascii_lowercase();
+            self.vault
+                .list_locked_notes()
+                .into_iter()
+                .filter(|n| {
+                    let tag_ok = tag_ref.is_none_or(|tg| n.tags.iter().any(|t| t.eq_ignore_ascii_case(tg)));
+                    let q_ok = q.is_empty()
+                        || n.title.to_ascii_lowercase().contains(&q)
+                        || n.rel_path.to_ascii_lowercase().contains(&q)
+                        || n.tags.iter().any(|t| t.to_ascii_lowercase().contains(&q));
+                    tag_ok && q_ok
+                })
+                .collect()
         } else if self.ui.vault.search_query.trim().is_empty() {
             let mut list = self.vault.list_notes_in_folder(folder_ref, pinned_only, trashed_only, tag_ref, 400);
             if self.ui.vault.view == VaultView::Today {
@@ -7307,7 +7341,7 @@ impl WindowState {
         let (y, m, d, _, _) = local_now_parts();
         let date_iso = format!("{y:04}-{m:02}-{d:02}");
         let daily_path = self.vault.vault_root.join("Daily").join(format!("{date_iso}.md"));
-        if let Some(open_idx) = self.tabs.iter().position(|t| t.path.as_deref() == Some(daily_path.as_path())) {
+        if let Some(open_idx) = self.tabs.iter().position(|t| t.path.as_deref().is_some_and(|p| paths_eq_ci(p, &daily_path))) {
             // Update open tab directly in memory so unsaved edits & undo history are NEVER wiped!
             let cur_txt = self.tabs[open_idx].engine.slice_to_string(0, self.tabs[open_idx].engine.len_bytes());
             let missing = self.vault.missing_rollover_tasks(&date_iso, &cur_txt);
@@ -7442,7 +7476,7 @@ impl WindowState {
                             let old_dir = self.vault.vault_root.join(old_rel.replace('/', "\\"));
                             let new_dir = self.vault.vault_root.join(new_rel.replace('/', "\\"));
                             for i in 0..self.tabs.len() {
-                                if let Some(rel_sub) = self.tabs[i].path.as_ref().and_then(|p| p.strip_prefix(&old_dir).ok()).map(Path::to_path_buf) {
+                                if let Some(rel_sub) = self.tabs[i].path.as_ref().and_then(|p| strip_path_prefix_ci(p, &old_dir)) {
                                     self.rebind_open_tab_path(i, new_dir.join(rel_sub));
                                 }
                             }
@@ -7978,7 +8012,7 @@ impl WindowState {
                 if let Some(n) = self.ui.vault.notes.get(idx).cloned() {
                     if n.trashed {
                         if let Ok(restored_p) = self.vault.restore_note(&n.abs_path) {
-                            if let Some(ti) = self.tabs.iter().position(|t| t.path.as_deref() == Some(n.abs_path.as_path())) {
+                            if let Some(ti) = self.tabs.iter().position(|t| t.path.as_deref().is_some_and(|p| paths_eq_ci(p, &n.abs_path))) {
                                 self.rebind_open_tab_path(ti, restored_p);
                             }
                             self.show_toast("Restored");
@@ -7994,7 +8028,7 @@ impl WindowState {
             }
             HitRegion::VaultTaskToggle(idx) => {
                 if let Some(t) = self.ui.vault.tasks.get(idx).cloned() {
-                    if let Some(ti) = self.tabs.iter().position(|tab| tab.path.as_deref() == Some(t.abs_path.as_path())) {
+                    if let Some(ti) = self.tabs.iter().position(|tab| tab.path.as_deref().is_some_and(|p| paths_eq_ci(p, &t.abs_path))) {
                         if self.tabs[ti].read_only {
                             self.show_toast("Note is locked / read-only");
                             return;
@@ -8293,7 +8327,7 @@ impl WindowState {
     }
 
     fn sync_open_tab_from_disk(&mut self, path: &Path) {
-        if let Some(idx) = self.tabs.iter().position(|t| t.path.as_deref() == Some(path)) {
+        if let Some(idx) = self.tabs.iter().position(|t| t.path.as_deref().is_some_and(|p| paths_eq_ci(p, path))) {
             if !self.tabs[idx].is_dirty() {
                 if let Ok(loaded) = load_file(path) {
                     let tab = &mut self.tabs[idx];
@@ -8562,8 +8596,23 @@ impl WindowState {
         let title = self.tabs[idx].title.clone();
         match encrypt_note_markdown(&title, &plain, &pw) {
             Ok(env) => {
+                let enc_eng = TextEngine::from_text(&env);
+                if let Some(p) = self.tabs[idx].path.clone() {
+                    if let Err(e) = save_atomic(&p, &enc_eng, false) {
+                        self.show_toast(format!("Lock save failed: {e}"));
+                        return;
+                    }
+                    SafetyLog::clear(&self.paths.recovery_path_for_id(&self.tabs[idx].doc_id));
+                    self.tabs[idx].disk_stamp = file_stamp(&p);
+                    self.tabs[idx].disk_conflict = false;
+                    self.tabs[idx].log_dirty_pending = false;
+                    self.tabs[idx].recovery_needs_rewrite = false;
+                    if path_starts_with_ci(&p, &self.vault.vault_root) {
+                        let _ = self.vault.reindex_file(&p);
+                    }
+                }
                 let tab = &mut self.tabs[idx];
-                tab.engine = TextEngine::from_text(&env);
+                tab.engine = enc_eng;
                 tab.history = HistoryTree::new(tab.engine.clone(), 0);
                 tab.display.unfold_all();
                 tab.cursor = 0;
@@ -8571,9 +8620,13 @@ impl WindowState {
                 tab.extra_carets.clear();
                 tab.read_only = true;
                 tab.revision += 1;
-                if let Some(p) = tab.path.clone() { let _ = self.save_tab_to_path(idx, &p); }
+                if tab.path.is_none() {
+                    tab.history.mark_unsaved();
+                }
                 let _ = self.refresh_vault(false);
                 self.painter.invalidate_cache();
+                self.refresh_active_note_meta();
+                self.sync_window_title();
                 self.show_toast("Note locked");
             }
             Err(e) => self.show_toast(e),
@@ -8614,6 +8667,7 @@ impl WindowState {
                     let tab = &mut self.tabs[idx];
                     tab.engine = TextEngine::from_text(&plain);
                     tab.history = HistoryTree::new(tab.engine.clone(), 0);
+                    tab.history.mark_unsaved();
                     tab.display.unfold_all();
                     tab.cursor = 0;
                     tab.anchor = 0;
@@ -8623,7 +8677,7 @@ impl WindowState {
                     self.painter.invalidate_cache();
                     self.refresh_active_note_meta();
                     self.sync_window_title();
-                    self.show_toast("Note unlocked");
+                    self.show_toast("Note unlocked (unsaved)");
                 }
                 Err(_) => self.show_toast("Wrong password"),
             }
@@ -8761,7 +8815,7 @@ impl WindowState {
                             let (li, col_b) = self.tabs[idx].engine.byte_to_line_col(byte_pos);
                             let lt = self.tabs[idx].engine.line_text(li);
                             if lt.trim_start().starts_with('|') {
-                                let col_i = lt[..col_b.min(lt.len())].matches('|').count().saturating_sub(1);
+                                let col_i = slate_core::unescaped_pipe_indices(&lt[..col_b.min(lt.len())]).len().saturating_sub(1);
                                 tbl_hit = Some((li, col_i));
                             }
                         }
@@ -8873,7 +8927,7 @@ impl WindowState {
                     if let Some(n) = self.ui.vault.notes.get(card_i).cloned() {
                         match self.vault.delete_trashed_note(&n.abs_path) {
                             Ok(()) => {
-                                self.detach_or_close_deleted_tabs(&n.abs_path, true);
+                                self.detach_or_close_deleted_tabs(&n.abs_path, false);
                                 let _ = self.refresh_vault(false);
                                 self.sync_window_title();
                                 self.show_toast("Deleted permanently");
@@ -9372,6 +9426,33 @@ fn set_winmm_timer_period(begin: bool) {
     });
     if let Some(f) = if begin { begin_fn } else { end_fn } {
         let _ = unsafe { f(1) };
+    }
+}
+
+fn paths_eq_ci(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy()
+        .replace('/', "\\")
+        .eq_ignore_ascii_case(&b.to_string_lossy().replace('/', "\\"))
+}
+
+fn path_starts_with_ci(path: &Path, base: &Path) -> bool {
+    let p = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    let b = base.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    let b_trim = b.trim_end_matches('\\');
+    p == b_trim || p.starts_with(&format!("{b_trim}\\"))
+}
+
+fn strip_path_prefix_ci(path: &Path, base: &Path) -> Option<PathBuf> {
+    let p_str = path.to_string_lossy().replace('/', "\\");
+    let b_str = base.to_string_lossy().replace('/', "\\");
+    let b_trim = b_str.trim_end_matches('\\');
+    let p_low = p_str.to_ascii_lowercase();
+    let b_low = b_trim.to_ascii_lowercase();
+    let prefix = format!("{b_low}\\");
+    if p_low.starts_with(&prefix) {
+        Some(PathBuf::from(&p_str[prefix.len()..]))
+    } else {
+        None
     }
 }
 

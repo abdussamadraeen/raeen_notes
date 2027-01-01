@@ -171,9 +171,10 @@ pub(crate) unsafe fn encode_wic_source_to_jpeg(wic: &IWICImagingFactory, src: &I
     unsafe { encode_wic_source_with_format(wic, src, &GUID_ContainerFormatJpeg, &GUID_WICPixelFormat24bppBGR) }
 }
 
-unsafe fn wic_decode_source_pbgra(
+unsafe fn wic_decode_source_pbgra_impl(
     wic: &IWICImagingFactory,
     src: &IWICBitmapSource,
+    max_dim: Option<u32>,
 ) -> Result<(Vec<u8>, u32, u32), String> {
     unsafe {
         let mut sw = 0u32;
@@ -182,23 +183,26 @@ unsafe fn wic_decode_source_pbgra(
         if sw == 0 || sh == 0 || sw > 16384 || sh > 16384 {
             return Err("invalid image dimensions".to_owned());
         }
-        const MAX_GPU_DIM: u32 = 2048;
-        let scaled_src: IWICBitmapSource = if sw > MAX_GPU_DIM || sh > MAX_GPU_DIM {
-            let scale = (MAX_GPU_DIM as f64 / sw.max(sh) as f64).min(1.0);
-            let nw = (sw as f64 * scale).round().max(1.0) as u32;
-            let nh = (sh as f64 * scale).round().max(1.0) as u32;
-            let scaler = wic
-                .CreateBitmapScaler()
-                .map_err(|e| format!("CreateBitmapScaler failed: {e}"))?;
-            scaler
-                .Initialize(
-                    src,
-                    nw,
-                    nh,
-                    windows::Win32::Graphics::Imaging::WICBitmapInterpolationModeFant,
-                )
-                .map_err(|e| format!("BitmapScaler Initialize failed: {e}"))?;
-            windows::core::Interface::cast(&scaler).map_err(|e| format!("{e}"))?
+        let scaled_src: IWICBitmapSource = if let Some(limit) = max_dim {
+            if sw > limit || sh > limit {
+                let scale = (limit as f64 / sw.max(sh) as f64).min(1.0);
+                let nw = (sw as f64 * scale).round().max(1.0) as u32;
+                let nh = (sh as f64 * scale).round().max(1.0) as u32;
+                let scaler = wic
+                    .CreateBitmapScaler()
+                    .map_err(|e| format!("CreateBitmapScaler failed: {e}"))?;
+                scaler
+                    .Initialize(
+                        src,
+                        nw,
+                        nh,
+                        windows::Win32::Graphics::Imaging::WICBitmapInterpolationModeFant,
+                    )
+                    .map_err(|e| format!("BitmapScaler Initialize failed: {e}"))?;
+                windows::core::Interface::cast(&scaler).map_err(|e| format!("{e}"))?
+            } else {
+                src.clone()
+            }
         } else {
             src.clone()
         };
@@ -215,11 +219,46 @@ unsafe fn wic_decode_source_pbgra(
         }
         let stride = (w as usize).checked_mul(4).ok_or("stride overflow")?;
         let buf_len = stride.checked_mul(h as usize).ok_or("pixel buffer overflow")?;
+        if buf_len > 256 * 1024 * 1024 {
+            return Err("image pixel buffer exceeds safety limit".to_owned());
+        }
         let mut buf = vec![0u8; buf_len];
         converter
             .CopyPixels(std::ptr::null(), stride as u32, &mut buf)
             .map_err(|e| format!("CopyPixels failed: {e}"))?;
         Ok((buf, w, h))
+    }
+}
+
+unsafe fn wic_decode_source_pbgra(
+    wic: &IWICImagingFactory,
+    src: &IWICBitmapSource,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    unsafe { wic_decode_source_pbgra_impl(wic, src, Some(2048)) }
+}
+
+unsafe fn wic_decode_source_pbgra_full(
+    wic: &IWICImagingFactory,
+    src: &IWICBitmapSource,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    unsafe { wic_decode_source_pbgra_impl(wic, src, None) }
+}
+
+fn decode_image_pbgra_full(path: &Path) -> Result<(Vec<u8>, u32, u32), String> {
+    unsafe {
+        let wic = wic_factory()?;
+        let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+        let decoder = wic
+            .CreateDecoderFromFilename(
+                PCWSTR(wide.as_ptr()),
+                None,
+                windows::Win32::Foundation::GENERIC_READ,
+                WICDecodeMetadataCacheOnDemand,
+            )
+            .map_err(|e| format!("decode image failed: {e}"))?;
+        let frame = decoder.GetFrame(0).map_err(|e| format!("{e}"))?;
+        let src: IWICBitmapSource = windows::core::Interface::cast(&frame).map_err(|e| format!("{e}"))?;
+        wic_decode_source_pbgra_full(&wic, &src)
     }
 }
 
@@ -270,7 +309,7 @@ pub fn save_image_as_png(src: &Path, dst: &Path) -> Result<(), String> {
         fs::copy(src, dst).map_err(|e| format!("copy PNG failed: {e}"))?;
         return Ok(());
     }
-    let (pbgra, w, h) = decode_image_pbgra(src)?;
+    let (pbgra, w, h) = decode_image_pbgra_full(src)?;
     unsafe {
         let wic = wic_factory()?;
         let mem_bmp = wic
@@ -289,7 +328,7 @@ pub fn crop_image_file_dedup(
     src: &Path,
     rect01: [f32; 4],
 ) -> Result<(PathBuf, String), String> {
-    let (pbgra, w, h) = decode_image_pbgra(src)?;
+    let (pbgra, w, h) = decode_image_pbgra_full(src)?;
     let x0 = ((rect01[0].min(rect01[2])).clamp(0.0, 0.98) * w as f32).floor() as u32;
     let y0 = ((rect01[1].min(rect01[3])).clamp(0.0, 0.98) * h as f32).floor() as u32;
     let x1 = ((rect01[0].max(rect01[2])).clamp(0.02, 1.0) * w as f32).ceil() as u32;
@@ -1048,7 +1087,7 @@ pub fn render_note_to_card_buffers(
 
         let src: IWICBitmapSource = windows::core::Interface::cast(&bmp).map_err(|e| format!("{e}"))?;
         let png_bytes = encode_wic_source_to_png(&wic, &src)?;
-        let (pbgra, out_w, out_h) = wic_decode_source_pbgra(&wic, &src)?;
+        let (pbgra, out_w, out_h) = wic_decode_source_pbgra_full(&wic, &src)?;
         Ok((pbgra, png_bytes, out_w, out_h))
     }
 }

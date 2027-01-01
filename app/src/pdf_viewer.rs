@@ -1001,6 +1001,18 @@ pub fn save_annotated_pdf_incremental(
         .rfind("trailer")
         .ok_or("PDF uses PDF 1.5+ xref streams; annotations remain safely saved in Slate.")?;
     let trailer_slice = &text[trailer_pos..];
+    if find_pdf_key(trailer_slice, "/Encrypt").is_some() {
+        return Err("Encrypted PDF cannot be saved incrementally; annotations remain safely saved in Slate.".to_owned());
+    }
+    let id_entry = find_pdf_key(trailer_slice, "/ID").and_then(|pos| {
+        let rest = &trailer_slice[pos + 3..];
+        let ws = rest.len() - rest.trim_start().len();
+        if rest[ws..].starts_with('[') {
+            find_matching_bracket(rest, ws).map(|rb| format!(" /ID {}", &rest[ws..=rb]))
+        } else {
+            None
+        }
+    }).unwrap_or_default();
     let orig_size_i64 = parse_dict_int(trailer_slice, "/Size")
         .ok_or("Could not read PDF /Size")?;
     if orig_size_i64 <= 0 || orig_size_i64 > 10_000_000 {
@@ -1011,7 +1023,7 @@ pub fn save_annotated_pdf_incremental(
         .ok_or("Could not read PDF /Root")?;
 
     // Collect page object references via classic `/Pages` `/Kids [...]` walk.
-    let page_refs = collect_classic_page_refs(&text, root_ref.0)?;
+    let page_refs = collect_classic_page_refs(&text, root_ref.0, root_ref.1)?;
     if page_refs.is_empty() {
         return Err("No editable page objects found; annotations remain safely saved in Slate.".to_owned());
     }
@@ -1022,7 +1034,7 @@ pub fn save_annotated_pdf_incremental(
     }
 
     let mut next_id = orig_size.max(1);
-    let mut new_objs: Vec<(u32, usize)> = Vec::new();
+    let mut new_objs: Vec<(u32, u32, usize)> = Vec::new();
     let mut total_written = 0usize;
 
     let mut sorted_pages: Vec<u32> = annots_by_page
@@ -1047,7 +1059,7 @@ pub fn save_annotated_pdf_incremental(
             )
             .as_bytes(),
         );
-        new_objs.push((fid, off));
+        new_objs.push((fid, 0, off));
         Some(fid)
     } else {
         None
@@ -1270,11 +1282,11 @@ pub fn save_annotated_pdf_incremental(
             };
             let ap_off = out.len();
             out.extend_from_slice(ap_stream_obj.1.as_bytes());
-            new_objs.push((ap_stream_obj.0, ap_off));
+            new_objs.push((ap_stream_obj.0, 0, ap_off));
 
             let a_off = out.len();
             out.extend_from_slice(annot_obj_str.1.as_bytes());
-            new_objs.push((annot_obj_str.0, a_off));
+            new_objs.push((annot_obj_str.0, 0, a_off));
             annot_refs_str.push(format!("{} 0 R", annot_obj_str.0));
             total_written += 1;
         }
@@ -1295,7 +1307,7 @@ pub fn save_annotated_pdf_incremental(
         out.extend_from_slice(
             format!("{page_obj_id} {page_obj_gen} obj\n{patched_dict}\nendobj\n").as_bytes(),
         );
-        new_objs.push((page_obj_id, p_offset));
+        new_objs.push((page_obj_id, page_obj_gen, p_offset));
     }
 
     if new_objs.is_empty() {
@@ -1305,12 +1317,12 @@ pub fn save_annotated_pdf_incremental(
     // Write incremental xref table (1 subsection per object id for simplicity & strict ISO 32000 validity).
     let xref_offset = out.len();
     out.extend_from_slice(b"xref\n");
-    for &(id, off) in &new_objs {
-        out.extend_from_slice(format!("{id} 1\n{off:010} 00000 n \n").as_bytes());
+    for &(id, gen_num, off) in &new_objs {
+        out.extend_from_slice(format!("{id} 1\n{off:010} {gen_num:05} n \n").as_bytes());
     }
     out.extend_from_slice(
         format!(
-            "trailer\n<< /Size {next_id} /Root {} {} R /Prev {prev_xref} >>\nstartxref\n{xref_offset}\n%%EOF\n",
+            "trailer\n<< /Size {next_id} /Root {} {} R /Prev {prev_xref}{id_entry} >>\nstartxref\n{xref_offset}\n%%EOF\n",
             root_ref.0, root_ref.1
         )
         .as_bytes(),
@@ -1439,25 +1451,24 @@ fn parse_dict_ref(s: &str, key: &str) -> Option<(u32, u32)> {
     }
 }
 
-fn extract_obj_dict(text: &str, obj_id: u32) -> Option<String> {
-    extract_obj_dict_gen(text, obj_id, 0)
-}
-
 fn extract_obj_dict_gen(text: &str, obj_id: u32, obj_gen: u32) -> Option<String> {
     let needle = format!("{obj_id} {obj_gen} obj");
     let mut search_from = 0usize;
     let mut found = None;
     while let Some(pos) = text[search_from..].find(&needle) {
         let abs = search_from + pos;
+        let after = abs + needle.len();
         let ok_prev = abs == 0
             || matches!(
                 text.as_bytes()[abs - 1],
                 b'\n' | b'\r' | b' ' | b'\t'
             );
-        if ok_prev {
+        let ok_next = after >= text.len()
+            || is_pdf_delim_or_ws(text.as_bytes()[after]);
+        if ok_prev && ok_next {
             found = Some(abs);
         }
-        search_from = abs + needle.len();
+        search_from = after;
     }
     let start = found?;
     let body = &text[start + needle.len()..];
@@ -1484,19 +1495,19 @@ fn extract_obj_dict_gen(text: &str, obj_id: u32, obj_gen: u32) -> Option<String>
     None
 }
 
-fn collect_classic_page_refs(text: &str, root_id: u32) -> Result<Vec<(u32, u32)>, String> {
-    let root_dict = extract_obj_dict(text, root_id).ok_or("Missing catalog dict")?;
+fn collect_classic_page_refs(text: &str, root_id: u32, root_gen: u32) -> Result<Vec<(u32, u32)>, String> {
+    let root_dict = extract_obj_dict_gen(text, root_id, root_gen).ok_or("Missing catalog dict")?;
     let pages_ref = parse_dict_ref(&root_dict, "/Pages").ok_or("Missing /Pages ref")?;
     let mut out = Vec::new();
-    walk_pages_node(text, pages_ref.0, &mut out, 0);
+    walk_pages_node(text, pages_ref.0, pages_ref.1, &mut out, 0);
     Ok(out)
 }
 
-fn walk_pages_node(text: &str, node_id: u32, out: &mut Vec<(u32, u32)>, depth: u32) {
+fn walk_pages_node(text: &str, node_id: u32, node_gen: u32, out: &mut Vec<(u32, u32)>, depth: u32) {
     if depth > 16 {
         return;
     }
-    let Some(dict) = extract_obj_dict(text, node_id) else {
+    let Some(dict) = extract_obj_dict_gen(text, node_id, node_gen) else {
         return;
     };
     if let Some(ks) = find_pdf_key(&dict, "/Kids") {
@@ -1511,11 +1522,11 @@ fn walk_pages_node(text: &str, node_id: u32, out: &mut Vec<(u32, u32)>, depth: u
                         if let (Ok(id), Ok(gen_num)) =
                             (toks[i].parse::<u32>(), toks[i + 1].parse::<u32>())
                         {
-                            if let Some(child) = extract_obj_dict(text, id) {
+                            if let Some(child) = extract_obj_dict_gen(text, id, gen_num) {
                                 if find_pdf_key(&child, "/Kids").is_some()
                                     && (child.contains("/Type /Pages") || child.contains("/Type/Pages"))
                                 {
-                                    walk_pages_node(text, id, out, depth + 1);
+                                    walk_pages_node(text, id, gen_num, out, depth + 1);
                                 } else {
                                     out.push((id, gen_num));
                                 }
@@ -1531,8 +1542,8 @@ fn walk_pages_node(text: &str, node_id: u32, out: &mut Vec<(u32, u32)>, depth: u
     }
 }
 
-fn extract_obj_body(text: &str, obj_id: u32) -> Option<String> {
-    let needle = format!("{obj_id} 0 obj");
+fn extract_obj_body_gen(text: &str, obj_id: u32, obj_gen: u32) -> Option<String> {
+    let needle = format!("{obj_id} {obj_gen} obj");
     let mut search_from = 0usize;
     let mut found = None;
     while let Some(pos) = text[search_from..].find(&needle) {
@@ -1542,7 +1553,9 @@ fn extract_obj_body(text: &str, obj_id: u32) -> Option<String> {
                 text.as_bytes()[abs - 1],
                 b'\n' | b'\r' | b' ' | b'\t'
             );
-        if ok_prev {
+        let after = abs + needle.len();
+        let ok_next = after == text.len() || is_pdf_delim_or_ws(text.as_bytes()[after]);
+        if ok_prev && ok_next {
             found = Some(abs);
         }
         search_from = abs + needle.len();
@@ -1553,7 +1566,7 @@ fn extract_obj_body(text: &str, obj_id: u32) -> Option<String> {
     Some(body[..end].trim().to_owned())
 }
 
-fn parse_indirect_ref_end(rest: &str) -> Option<(u32, usize)> {
+fn parse_indirect_ref_end(rest: &str) -> Option<(u32, u32, usize)> {
     let bytes = rest.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
@@ -1563,10 +1576,10 @@ fn parse_indirect_ref_end(rest: &str) -> Option<(u32, usize)> {
     while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
     let gen_s = i;
     while i < bytes.len() && bytes[i].is_ascii_digit() { i += 1; }
-    let _gen = rest[gen_s..i].parse::<u32>().ok()?;
+    let gen_num = rest[gen_s..i].parse::<u32>().ok()?;
     while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
     if bytes.get(i) == Some(&b'R') && (i + 1 == bytes.len() || is_pdf_delim_or_ws(bytes[i + 1])) {
-        Some((id, i + 1))
+        Some((id, gen_num, i + 1))
     } else {
         None
     }
@@ -1581,8 +1594,8 @@ fn extract_existing_annots(text: &str, page_dict: &str) -> Vec<String> {
     let trimmed = rest.trim_start();
     let array_body = if let Some(lb_rel) = trimmed.starts_with('[').then_some(0) {
         find_matching_bracket(trimmed, lb_rel).map(|rb| trimmed[1..rb].to_owned())
-    } else if let Some((id, _)) = parse_indirect_ref_end(rest) {
-        extract_obj_body(text, id).and_then(|body| {
+    } else if let Some((id, gen_num, _)) = parse_indirect_ref_end(rest) {
+        extract_obj_body_gen(text, id, gen_num).and_then(|body| {
             let b = body.trim();
             find_matching_bracket(b, 0).map(|rb| b[1..rb].to_owned())
         })
@@ -1590,15 +1603,48 @@ fn extract_existing_annots(text: &str, page_dict: &str) -> Vec<String> {
         None
     };
     if let Some(inner) = array_body {
-        let toks: Vec<&str> = inner.split_whitespace().collect();
-        let mut i = 0;
-        while i + 2 < toks.len() {
-            if toks[i + 2] == "R" {
-                refs.push(format!("{} {} R", toks[i], toks[i + 1]));
-                i += 3;
-            } else {
-                i += 1;
+        // Walk top-level items tracking <<...>>, [...], and (...) so inline annotation dicts
+        // are preserved verbatim instead of dropping them or hoisting nested `X Y R` refs.
+        let b = inner.as_bytes();
+        let mut i = 0usize;
+        while i < b.len() {
+            while i < b.len() && b[i].is_ascii_whitespace() { i += 1; }
+            if i >= b.len() { break; }
+            if i + 1 < b.len() && b[i] == b'<' && b[i + 1] == b'<' {
+                let start = i;
+                let mut depth = 0i32;
+                let mut paren = 0i32;
+                while i < b.len() {
+                    if paren == 0 && i + 1 < b.len() && b[i] == b'<' && b[i + 1] == b'<' {
+                        depth += 1;
+                        i += 2;
+                    } else if paren == 0 && i + 1 < b.len() && b[i] == b'>' && b[i + 1] == b'>' {
+                        depth -= 1;
+                        i += 2;
+                        if depth == 0 {
+                            refs.push(inner[start..i].to_owned());
+                            break;
+                        }
+                    } else if b[i] == b'\\' && paren > 0 {
+                        i = (i + 2).min(b.len());
+                    } else if b[i] == b'(' {
+                        paren += 1;
+                        i += 1;
+                    } else if b[i] == b')' && paren > 0 {
+                        paren -= 1;
+                        i += 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+                continue;
             }
+            if let Some((id, gen_num, consumed)) = parse_indirect_ref_end(&inner[i..]) {
+                refs.push(format!("{id} {gen_num} R"));
+                i += consumed;
+                continue;
+            }
+            i += 1;
         }
     }
     refs
@@ -1616,7 +1662,7 @@ fn replace_or_insert_annots(page_dict: &str, refs_joined: &str) -> String {
                 s.push_str(&page_dict[rb + 1..]);
                 return s;
             }
-        } else if let Some((_, end_rel)) = parse_indirect_ref_end(rest) {
+        } else if let Some((_, _, end_rel)) = parse_indirect_ref_end(rest) {
             let mut s = String::new();
             s.push_str(&page_dict[..pos]);
             s.push_str(&format!("/Annots [{refs_joined}]"));
@@ -1863,11 +1909,20 @@ mod tests {
         assert!(saved.contains("/Annots [99 0 R "), "existing indirect /Annots ref must be preserved");
         assert!(saved.contains("/Rotate 180"), "90 + 90 should compose to /Rotate 180");
 
-        // Nested inline dict inside /Annots must keep trailing keys intact.
-        let nested_dict = "<< /Type /Page /Annots [<< /Subtype /Text /AP << /N 7 0 R >> >>] /MediaBox [0 0 612 792] >>";
+        // Nested inline dict inside /Annots must be preserved verbatim (not hoisting nested /AP /N ref).
+        let nested_dict = "<< /Type /Page /Annots [<< /Subtype /Text /AP << /N 7 0 R >> >> 9 0 R] /MediaBox [0 0 612 792] >>";
+        let extracted = extract_existing_annots("", nested_dict);
+        assert_eq!(extracted, vec!["<< /Subtype /Text /AP << /N 7 0 R >> >>", "9 0 R"]);
         let replaced = replace_or_insert_annots(nested_dict, "10 0 R");
         assert!(replaced.contains("/MediaBox [0 0 612 792]"));
         assert!(replaced.contains("/Annots [10 0 R]"));
+
+        // Reject encrypted PDF trailers cleanly instead of dropping /Encrypt.
+        let enc_pdf = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\nxref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \ntrailer\n<< /Size 4 /Root 1 0 R /Encrypt 9 0 R >>\nstartxref\n186\n%%EOF\n";
+        let esrc = dir.join("enc.pdf");
+        fs::write(&esrc, enc_pdf).unwrap();
+        let enc_err = save_annotated_pdf_incremental(&esrc, &dst, &[(612.0, 792.0)], &annots, &HashMap::new()).unwrap_err();
+        assert!(enc_err.to_lowercase().contains("encrypt"), "expected encrypt rejection, got: {enc_err}");
 
         // Reject PDF 1.5+ /XRef object cleanly instead of writing malformed xref.
         let xref_stream_pdf = b"%PDF-1.5\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n10 0 obj\n<< /Type /XRef /Size 11 >>\nstream\n\nendstream\nendobj\nstartxref\n56\n%%EOF\n";

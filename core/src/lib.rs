@@ -53,7 +53,7 @@ pub use rich_doc::{
     rich_link_at_line_byte, set_line_alignment, set_table_col_alignment,
     should_delete_empty_pair, smart_code_newline_plan, smart_enter_continuation, sort_lines_smart,
     split_align_comment, split_table_cell_ranges, sticky_heading_trail, strip_inline_rich,
-    table_col_alignments, table_modify_row_col, toggle_comments_lines, toggle_inline_wrap_pair,
+    strip_table_cell_rich, table_col_alignments, table_modify_row_col, toggle_comments_lines, toggle_inline_wrap_pair,
     toggle_inline_wrap_text, transform_text_case, trim_trailing_ws_lines, unescaped_pipe_indices,
     AutoPairOutcome, CaseTransform, OutlineHeading,
     RichBlock, RichBlockKind, RichDocument, RichSpan, RichSpanStyle, RichTableCell,

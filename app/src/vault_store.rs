@@ -666,10 +666,16 @@ impl VaultStore {
             return self.sync_vault(false).map(|_| ());
         };
         let rel_path = normalize_rel(rel);
+        if !is_indexable_note_rel(path, &rel_path) {
+            return Ok(());
+        }
         let trashed = is_trashed_rel(&rel_path);
         let Ok(meta) = fs::metadata(path) else {
             return self.sync_vault(false).map(|_| ());
         };
+        if meta.len() > MAX_INDEX_FILE_BYTES {
+            return Ok(());
+        }
         let (size_bytes, mtime_ms) = file_meta_nums(&meta);
 
         db.exec("BEGIN IMMEDIATE;")?;
@@ -1169,10 +1175,23 @@ impl VaultStore {
             &self.vault_root,
             &self.vault_root.join(new_rel.replace('/', "\\")),
         )?;
-        if new_dir.exists() && new_dir != old_dir {
+        let same_ci = new_dir
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&old_dir.to_string_lossy());
+        if new_dir.exists() && !same_ci {
             return Err("a folder with that name already exists".to_owned());
         }
-        fs::rename(&old_dir, &new_dir).map_err(|e| format!("rename folder failed: {e}"))?;
+        if same_ci && new_dir != old_dir {
+            let tmp_name = format!(".raeen-ren-{}", slate_core::history_tree::now_ms());
+            let tmp_dir = old_dir.parent().unwrap_or(&self.vault_root).join(tmp_name);
+            fs::rename(&old_dir, &tmp_dir).map_err(|e| format!("rename folder failed: {e}"))?;
+            if let Err(e) = fs::rename(&tmp_dir, &new_dir) {
+                let _ = fs::rename(&tmp_dir, &old_dir);
+                return Err(format!("rename folder failed: {e}"));
+            }
+        } else {
+            fs::rename(&old_dir, &new_dir).map_err(|e| format!("rename folder failed: {e}"))?;
+        }
         let _ = self.sync_vault(false);
         Ok(new_rel)
     }
@@ -1437,7 +1456,11 @@ impl VaultStore {
                     in_fence = false;
                 }
             } else if !in_fence && t == "## Tasks" {
-                let after = (offset + line.len() + 1).min(cur_txt.len());
+                let nl_end = offset + line.len();
+                if nl_end >= cur_txt.len() {
+                    return format!("{cur_txt}{eol}{add_block}{eol}");
+                }
+                let after = (nl_end + 1).min(cur_txt.len());
                 return format!("{}{add_block}{eol}{}", &cur_txt[..after], &cur_txt[after..]);
             }
             offset += line.len() + 1;
@@ -1772,8 +1795,12 @@ impl VaultStore {
     pub fn restore_note(&mut self, trashed_path: &Path) -> Result<PathBuf, String> {
         let checked = slate_core::verify_inside_vault(&self.vault_root, trashed_path)?;
         let trash_dir = self.vault_root.join(".trash");
-        let rel = checked
-            .strip_prefix(&trash_dir)
+        let canon_trash = fs::canonicalize(&trash_dir)
+            .map_err(|_| "note is not inside .trash".to_owned())?;
+        let canon_chk = fs::canonicalize(&checked)
+            .map_err(|_| "note is not inside .trash".to_owned())?;
+        let rel = canon_chk
+            .strip_prefix(&canon_trash)
             .map_err(|_| "note is not inside .trash".to_owned())?;
         let dst = unique_dest_path(self.vault_root.join(rel), "restored");
         if let Some(parent) = dst.parent() {
@@ -1868,6 +1895,7 @@ impl<'a> UpsertStmts<'a> {
         size_bytes: i64,
     ) -> Result<Option<[i8; VEC_DIM]>, String> {
         let Ok(raw) = fs::read_to_string(abs_path) else {
+            let _ = self.delete_note(rel_path);
             return Ok(None);
         };
         let parsed = parse_note_metadata(&raw, &file_stem_title(abs_path));
@@ -1962,7 +1990,7 @@ fn collect_vault_dirs(
                 return None;
             }
             let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') || matches!(name.as_str(), "assets" | "exports" | "node_modules" | "target") {
+            if name.starts_with('.') || is_ignored_vault_dir(&name) {
                 return None;
             }
             Some((name, e.path()))
@@ -2031,10 +2059,7 @@ fn collect_note_files(
         let name_str = name.to_string_lossy();
         if let Ok(ft) = entry.file_type() {
             if ft.is_dir() {
-                if matches!(
-                    name_str.to_ascii_lowercase().as_str(),
-                    ".git" | "node_modules" | "target" | ".obsidian" | ".slate" | "assets" | "exports" | "templates"
-                ) {
+                if is_ignored_vault_dir(&name_str) {
                     continue;
                 }
                 collect_note_files(root, &p, out);
@@ -2076,8 +2101,41 @@ fn norm_path_key(p: &Path) -> String {
     p.to_string_lossy().to_lowercase()
 }
 
+fn is_ignored_vault_dir(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        ".git" | "node_modules" | "target" | ".obsidian" | ".slate" | "assets" | "exports" | "templates"
+    )
+}
+
+fn is_indexable_note_rel(path: &Path, rel_path: &str) -> bool {
+    let is_note = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("txt"));
+    if !is_note {
+        return false;
+    }
+    let parts: Vec<&str> = rel_path.split('/').collect();
+    if let Some(fname) = parts.last() {
+        if fname.starts_with('.') || fname.ends_with(".slate.tmp") {
+            return false;
+        }
+    }
+    for seg in &parts[..parts.len().saturating_sub(1)] {
+        if seg.eq_ignore_ascii_case(".trash") {
+            continue;
+        }
+        if seg.starts_with('.') || is_ignored_vault_dir(seg) {
+            return false;
+        }
+    }
+    true
+}
+
 fn is_trashed_rel(rel: &str) -> bool {
-    rel == ".trash" || rel.starts_with(".trash/")
+    let low = rel.to_ascii_lowercase();
+    low == ".trash" || low.starts_with(".trash/")
 }
 
 fn file_stem_title(p: &Path) -> String {

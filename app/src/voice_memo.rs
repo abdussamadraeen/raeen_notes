@@ -204,7 +204,13 @@ impl VoiceMemo {
         fs::create_dir_all(&assets).map_err(|e| format!("create assets dir failed: {e}"))?;
         let (y, m, d, hh, mm) = local_now_parts();
         let ss = (slate_core::history_tree::now_ms() / 1000) % 60;
-        let path = assets.join(format!("voice-{y:04}{m:02}{d:02}-{hh:02}{mm:02}{ss:02}.wav"));
+        let base_stem = format!("voice-{y:04}{m:02}{d:02}-{hh:02}{mm:02}{ss:02}");
+        let mut path = assets.join(format!("{base_stem}.wav"));
+        let mut n = 2usize;
+        while path.exists() {
+            path = assets.join(format!("{base_stem}-{n}.wav"));
+            n += 1;
+        }
 
         let candidates: &[(u32, u16, u16)] = &[
             (44100, 1, 16),
@@ -280,9 +286,12 @@ impl VoiceMemo {
             }
             let _ = w_start(hwi);
 
+            let mut ring_head = 0usize;
             while !stop_clone.load(Ordering::Relaxed) {
                 let mut any = false;
-                for hdr in &mut hdrs {
+                for step in 0..BUF_COUNT {
+                    let idx = (ring_head + step) % BUF_COUNT;
+                    let hdr = &mut hdrs[idx];
                     let hp: *mut WaveHdr = hdr;
                     std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
                     let flags = ptr::read_volatile(ptr::addr_of!((*hp).dw_flags));
@@ -305,6 +314,7 @@ impl VoiceMemo {
                         ptr::write_volatile(ptr::addr_of_mut!((*hp).dw_bytes_recorded), 0);
                         ptr::write_volatile(ptr::addr_of_mut!((*hp).dw_flags), flags & !WHDR_DONE);
                         let _ = w_add(hwi, hdr, hdr_sz);
+                        ring_head = (idx + 1) % BUF_COUNT;
                     }
                 }
                 if !any {
@@ -315,16 +325,22 @@ impl VoiceMemo {
             let _ = w_stop(hwi);
             let _ = w_reset(hwi);
             std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-            for hdr in &mut hdrs {
+            for step in 0..BUF_COUNT {
+                let idx = (ring_head + step) % BUF_COUNT;
+                let hdr = &mut hdrs[idx];
                 let hp: *mut WaveHdr = hdr;
                 let rec_bytes = ptr::read_volatile(ptr::addr_of!((*hp).dw_bytes_recorded)) as usize;
                 let buf_cap = ptr::read_volatile(ptr::addr_of!((*hp).dw_buffer_length)) as usize;
                 let data_ptr = ptr::read_volatile(ptr::addr_of!((*hp).lp_data));
                 if rec_bytes > 0 && !data_ptr.is_null() {
+                    const MAX_PCM_BYTES: usize = 256 * 1024 * 1024;
                     let rec = rec_bytes.min(buf_cap);
                     if let Ok(mut out) = pcm_clone.lock() {
-                        let slice = std::slice::from_raw_parts(data_ptr, rec);
-                        out.extend_from_slice(slice);
+                        if out.len() < MAX_PCM_BYTES {
+                            let take = rec.min(MAX_PCM_BYTES - out.len());
+                            let slice = std::slice::from_raw_parts(data_ptr, take);
+                            out.extend_from_slice(slice);
+                        }
                     }
                 }
                 let _ = w_unprep(hwi, hdr, hdr_sz);
@@ -355,7 +371,7 @@ impl VoiceMemo {
         let pcm = job
             .pcm_samples
             .lock()
-            .map(|g| g.clone())
+            .map(|mut g| std::mem::take(&mut *g))
             .unwrap_or_default();
         Some((pcm, job.sample_rate, job.channels, job.bits_per_sample))
     }

@@ -493,9 +493,18 @@ pub fn rich_link_at_line_byte(raw: &str, byte_in_line: usize) -> Option<String> 
     None
 }
 
+/// Strips inline Markdown inside a table cell, collapsing `\|` -> `|` with exact UTF-16 maps.
+pub fn strip_table_cell_rich(raw: &str) -> StrippedRichText {
+    strip_inline_rich_inner(raw, 0, true)
+}
+
 /// Strips inline Markdown (`**bold**`, `*italic*`, `~~strike~~`, `==highlight==`, `` `code` ``,
 /// `[[wiki]]`, `[label](url)`) while keeping exact bidirectional UTF-16 index maps.
 pub fn strip_inline_rich(raw: &str, trim_prefix_bytes: usize) -> StrippedRichText {
+    strip_inline_rich_inner(raw, trim_prefix_bytes, false)
+}
+
+fn strip_inline_rich_inner(raw: &str, trim_prefix_bytes: usize, collapse_escaped_pipe: bool) -> StrippedRichText {
     let (vis_raw, _) = split_align_comment(raw);
     let raw_bytes = vis_raw.as_bytes();
     let total_raw_u16: usize = raw.encode_utf16().count();
@@ -513,6 +522,7 @@ pub fn strip_inline_rich(raw: &str, trim_prefix_bytes: usize) -> StrippedRichTex
 
     struct InlineCtx<'a> {
         vis_raw: &'a str,
+        collapse_escaped_pipe: bool,
         raw_u16_idx: usize,
         disp_u16_idx: usize,
         display: String,
@@ -689,8 +699,29 @@ pub fn strip_inline_rich(raw: &str, trim_prefix_bytes: usize) -> StrippedRichTex
                             if rel_end > 0 {
                                 self.skip_u16(1);
                                 let start_d = self.disp_u16_idx as u32;
-                                for ch in self.vis_raw[i + 1..i + 1 + rel_end].chars() {
-                                    self.push_char(ch);
+                                let code_inner = &self.vis_raw[i + 1..i + 1 + rel_end];
+                                let mut ci = 0usize;
+                                while ci < code_inner.len() {
+                                    if self.collapse_escaped_pipe && code_inner[ci..].starts_with("\\|") {
+                                        let d_c = self.disp_u16_idx.min(u16::MAX as usize) as u16;
+                                        let r_c = self.raw_u16_idx.min(u16::MAX as usize) as u16;
+                                        if self.raw_u16_idx < self.raw_to_disp_u16.len() {
+                                            self.raw_to_disp_u16[self.raw_u16_idx] = d_c;
+                                        }
+                                        if self.raw_u16_idx + 1 < self.raw_to_disp_u16.len() {
+                                            self.raw_to_disp_u16[self.raw_u16_idx + 1] = d_c;
+                                        }
+                                        self.disp_to_raw_u16.push(r_c);
+                                        self.display.push('|');
+                                        self.raw_u16_idx += 2;
+                                        self.disp_u16_idx += 1;
+                                        ci += 2;
+                                    } else if let Some(ch) = code_inner[ci..].chars().next() {
+                                        self.push_char(ch);
+                                        ci += ch.len_utf8();
+                                    } else {
+                                        break;
+                                    }
                                 }
                                 let len_d = (self.disp_u16_idx as u32).saturating_sub(start_d);
                                 if len_d > 0 {
@@ -754,6 +785,22 @@ pub fn strip_inline_rich(raw: &str, trim_prefix_bytes: usize) -> StrippedRichTex
                         }
                     }
                 }
+                if self.collapse_escaped_pipe && slice.starts_with("\\|") && i + 2 <= end_b {
+                    let d_c = self.disp_u16_idx.min(u16::MAX as usize) as u16;
+                    let r_c = self.raw_u16_idx.min(u16::MAX as usize) as u16;
+                    if self.raw_u16_idx < self.raw_to_disp_u16.len() {
+                        self.raw_to_disp_u16[self.raw_u16_idx] = d_c;
+                    }
+                    if self.raw_u16_idx + 1 < self.raw_to_disp_u16.len() {
+                        self.raw_to_disp_u16[self.raw_u16_idx + 1] = d_c;
+                    }
+                    self.disp_to_raw_u16.push(r_c);
+                    self.display.push('|');
+                    self.raw_u16_idx += 2;
+                    self.disp_u16_idx += 1;
+                    i += 2;
+                    continue;
+                }
                 if let Some(ch) = slice.chars().next() {
                     self.push_char(ch);
                     i += ch.len_utf8();
@@ -766,6 +813,7 @@ pub fn strip_inline_rich(raw: &str, trim_prefix_bytes: usize) -> StrippedRichTex
 
     let mut ctx = InlineCtx {
         vis_raw,
+        collapse_escaped_pipe,
         raw_u16_idx: vis_raw[..i].encode_utf16().count(),
         disp_u16_idx: 0,
         display,
@@ -1103,15 +1151,15 @@ pub fn parse_rich_doc(markdown: &str) -> RichDocument {
             continue;
         }
 
-        if vis_trimmed.starts_with('|') && vis_trimmed.matches('|').count() >= 2 {
+        if vis_trimmed.starts_with('|') && unescaped_pipe_indices(vis_trimmed).len() >= 2 {
             let neighbor_is_pipe = lines
                 .get(line_idx.saturating_sub(1))
                 .filter(|_| line_idx > 0)
-                .map(|l| l.trim_start().starts_with('|') && l.matches('|').count() >= 2)
+                .map(|l| l.trim_start().starts_with('|') && unescaped_pipe_indices(l).len() >= 2)
                 .unwrap_or(false)
                 || lines
                     .get(line_idx + 1)
-                    .map(|l| l.trim_start().starts_with('|') && l.matches('|').count() >= 2)
+                    .map(|l| l.trim_start().starts_with('|') && unescaped_pipe_indices(l).len() >= 2)
                     .unwrap_or(false);
             if is_table_separator(vis_trimmed) {
                 blocks.push(RichBlock {
@@ -1285,24 +1333,23 @@ pub fn toggle_inline_wrap_pair(
         return (s, s, format!("{open}{close}"), s + olen, s + olen);
     }
     let sel = &full_text[s..e];
+    let fbytes = full_text.as_bytes();
     let is_single_star = open == "*" && close == "*";
     let outer_left_ok = if is_single_star {
         s >= 1
-            && &full_text[s - 1..s] == "*"
-            && !(s >= 2 && &full_text[s - 2..s] == "**" && !(s >= 3 && &full_text[s - 3..s] == "***"))
+            && fbytes[s - 1] == b'*'
+            && !(s >= 2 && fbytes[s - 2] == b'*' && !(s >= 3 && fbytes[s - 3] == b'*'))
     } else {
-        s >= olen && full_text.is_char_boundary(s - olen) && &full_text[s - olen..s] == open
+        s >= olen && fbytes[s - olen..s] == *open.as_bytes()
     };
     let outer_right_ok = if is_single_star {
-        e + 1 <= full_text.len()
-            && &full_text[e..e + 1] == "*"
-            && !(e + 2 <= full_text.len()
-                && &full_text[e..e + 2] == "**"
-                && !(e + 3 <= full_text.len() && &full_text[e..e + 3] == "***"))
+        e < fbytes.len()
+            && fbytes[e] == b'*'
+            && !(e + 1 < fbytes.len()
+                && fbytes[e + 1] == b'*'
+                && !(e + 2 < fbytes.len() && fbytes[e + 2] == b'*'))
     } else {
-        e + clen <= full_text.len()
-            && full_text.is_char_boundary(e + clen)
-            && &full_text[e..e + clen] == close
+        e + clen <= fbytes.len() && fbytes[e..e + clen] == *close.as_bytes()
     };
     let outer = outer_left_ok && outer_right_ok;
     let inner_pairs_match = sel.len() >= olen + clen
@@ -1675,9 +1722,16 @@ pub fn renumber_numbered_list_lines(lines: &[String], seed_line: usize) -> Vec<(
 
 fn parse_table_cells(line: &str) -> Vec<String> {
     let tr = line.trim();
+    let ranges = split_table_cell_ranges(tr);
+    if !ranges.is_empty() {
+        return ranges
+            .into_iter()
+            .map(|(cs, ce)| tr[cs..ce].trim().to_owned())
+            .collect();
+    }
     let inner = tr.strip_prefix('|').unwrap_or(tr);
     let inner = inner.strip_suffix('|').unwrap_or(inner);
-    inner.split('|').map(|s| s.trim().to_owned()).collect()
+    vec![inner.trim().to_owned()]
 }
 
 fn format_table_row(cells: &[String]) -> String {

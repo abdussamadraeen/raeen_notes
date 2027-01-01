@@ -187,6 +187,15 @@ impl HistoryTree {
         self.saved_id = Some(self.current_id);
     }
 
+    /// Marks the entire tree unsaved (e.g. after replaying a dirty recovery log or in-memory unlock).
+    pub fn mark_unsaved(&mut self) {
+        if let Some(prev) = self.saved_id.take() {
+            if let Some(node) = self.nodes.get_mut(&prev) {
+                node.saved = false;
+            }
+        }
+    }
+
     /// Breaks coalescing so the next keystroke starts a distinct history step.
     pub fn seal_current(&mut self) {
         if let Some(cur) = self.nodes.get_mut(&self.current_id) {

@@ -1103,6 +1103,36 @@ fn nested_inline_clear_format_tsv_action_items_and_bug_regressions() {
     assert_eq!(&esc_row[esc_cells[0].0..esc_cells[0].1], "Escaped (`A\\|B`)");
     assert_eq!(&esc_row[esc_cells[1].0..esc_cells[1].1], "Safe");
     assert_eq!(&esc_row[esc_cells[2].0..esc_cells[2].1], "Exact");
+
+    // 13. UTF-8 boundary safety for single-star *italic* toggle adjacent to multibyte char
+    let mb = "éhello";
+    let it_res = slate_core::toggle_inline_wrap_pair(mb, "é".len(), mb.len(), "*", "*");
+    assert_eq!(it_res.2, "*hello*");
+
+    // 14. strip_table_cell_rich collapses `\|` -> `|` with exact UTF-16 offset maps
+    let cell_st = slate_core::strip_table_cell_rich("A\\|B");
+    assert_eq!(cell_st.display, "A|B");
+    assert_eq!(cell_st.raw_to_disp_u16.len(), 5);
+    assert_eq!(cell_st.raw_to_disp_u16[4], 3);
+    assert_eq!(cell_st.disp_to_raw_u16[3], 4);
+
+    // 15. table_modify_row_col preserves `A\|B` as one column
+    let tbl_lines = vec![
+        "| Col1 | Col2 | Col3 |".to_owned(),
+        "| --- | --- | --- |".to_owned(),
+        "| A\\|B | ok | 1 |".to_owned(),
+    ];
+    let (_, _, new_tbl) = slate_core::table_modify_row_col(&tbl_lines, 2, 0, "add_row").expect("add_row");
+    assert_eq!(new_tbl.len(), 4);
+    assert!(new_tbl[2].contains("A\\|B"));
+    assert_eq!(slate_core::split_table_cell_ranges(&new_tbl[2]).len(), 3);
+
+    // 16. HistoryTree::mark_unsaved preserves dirty state for replayed WAL recovery
+    let eng_h = slate_core::TextEngine::from_text("recovered");
+    let mut ht = slate_core::HistoryTree::new(eng_h, 0);
+    assert!(!ht.is_dirty());
+    ht.mark_unsaved();
+    assert!(ht.is_dirty());
 }
 
 #[test]
@@ -1152,6 +1182,20 @@ fn demo_vault_seeds_all_features_cleanly() {
     std::fs::write(&welcome_p, "# Custom User Note\n").expect("write custom");
     slate_core::seed_welcome_vault(&dir).expect("re-seed");
     assert_eq!(std::fs::read_to_string(&welcome_p).unwrap(), "# Custom User Note\n");
+
+    // Deleting all notes does NOT resurrect demo notes because `.raeen-seeded` marker exists
+    let empty_dir = std::env::temp_dir().join(format!("slate_demo_marker_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&empty_dir);
+    slate_core::seed_welcome_vault(&empty_dir).expect("seed");
+    assert!(empty_dir.join(".raeen-seeded").exists());
+    for entry in std::fs::read_dir(&empty_dir).unwrap().flatten() {
+        let p = entry.path();
+        if p.file_name().and_then(|s| s.to_str()) == Some(".raeen-seeded") { continue; }
+        if p.is_dir() { let _ = std::fs::remove_dir_all(&p); } else { let _ = std::fs::remove_file(&p); }
+    }
+    slate_core::seed_welcome_vault(&empty_dir).expect("re-seed after wipe");
+    assert!(!empty_dir.join("Welcome to Raeen Notes.md").exists());
+    let _ = std::fs::remove_dir_all(&empty_dir);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

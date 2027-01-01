@@ -510,7 +510,10 @@ fn current_line_active_flags(tab: &TabDoc) -> LineActiveFlags {
             slate_core::MediaAlign::Right => slate_core::TextAlign::Right,
             slate_core::MediaAlign::Left => slate_core::TextAlign::Left,
         };
-    } else if tr.starts_with('|') && tr.matches('|').count() >= 2 && !crate::media_store::is_table_separator(tr) {
+    } else if tr.starts_with('|')
+        && slate_core::unescaped_pipe_indices(tr).len() >= 2
+        && !crate::media_store::is_table_separator(tr)
+    {
         let mut t0 = l;
         while t0 > 0 && tab.engine.line_text(t0 - 1).trim_start().starts_with('|') {
             t0 -= 1;
@@ -518,7 +521,7 @@ fn current_line_active_flags(tab: &TabDoc) -> LineActiveFlags {
         if t0 + 1 < tab.engine.line_count() {
             let sep = tab.engine.line_text(t0 + 1);
             if crate::media_store::is_table_separator(&sep) {
-                let pipes: Vec<usize> = lt.match_indices('|').map(|(i, _)| i).collect();
+                let pipes = slate_core::unescaped_pipe_indices(&lt);
                 let ci = pipes.windows(2).position(|w| col_b <= w[1]).unwrap_or(0);
                 if let Some(&ca) = slate_core::table_col_alignments(&sep).get(ci) {
                     f.align = ca;

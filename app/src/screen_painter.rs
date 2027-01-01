@@ -733,6 +733,10 @@ impl ScreenPainter {
         self.sketch_cache.remove(path);
     }
 
+    pub fn invalidate_pdf_cache(&mut self, doc_hash: &str) {
+        self.pdf_page_cache.retain(|(h, _, _), _| h != doc_hash);
+    }
+
     pub fn resize(&mut self, width_px: u32, height_px: u32) {
         if width_px == 0 || height_px == 0 {
             return;
@@ -1864,8 +1868,7 @@ impl ScreenPainter {
                         let pipe_end_b = pipes.get(ci + 1).copied().unwrap_or(vis_raw.len());
                         let ro_u16 = vis_raw[..pipe_end_b].encode_utf16().count().max(re_u16);
                         let sub = &vis_raw[cs_b..ce_b];
-                        let sub_owned = sub.replace("\\|", "|");
-                        let stripped = strip_inline_rich(&sub_owned, 0);
+                        let stripped = slate_core::strip_table_cell_rich(sub);
                         let (layout, du16, disp_len, ch) =
                             build_styled_layout(&stripped, fmt, (col_w - 20.0).max(16.0), cell_align, next_is_sep, false, false, false);
                         max_ch = max_ch.max(ch);
@@ -5374,7 +5377,7 @@ impl ScreenPainter {
             }
         }
 
-        if let Some(hit) = self.hit_test_vault(x, y, width, height, tabs.len(), ui) {
+        if let Some(hit) = self.hit_test_vault(x, y, width, height, tabs.len(), ui, vault_root) {
             return hit;
         }
 
