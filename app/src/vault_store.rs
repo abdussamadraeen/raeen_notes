@@ -1750,6 +1750,25 @@ impl VaultStore {
         Ok(dst)
     }
 
+    pub fn delete_trashed_note(&mut self, trashed_path: &Path) -> Result<(), String> {
+        let meta = fs::symlink_metadata(trashed_path)
+            .map_err(|e| format!("stat trashed note failed: {e}"))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("refusing to permanently delete non-file or symlink".to_owned());
+        }
+        let trash_dir = self.vault_root.join(".trash");
+        let canon_trash = fs::canonicalize(&trash_dir)
+            .map_err(|_| "trash folder does not exist".to_owned())?;
+        let canon_target = fs::canonicalize(trashed_path)
+            .map_err(|e| format!("resolve trashed note failed: {e}"))?;
+        if !canon_target.starts_with(&canon_trash) {
+            return Err("note is not inside Trash".to_owned());
+        }
+        fs::remove_file(&canon_target).map_err(|e| format!("permanent delete failed: {e}"))?;
+        let _ = self.sync_vault(false);
+        Ok(())
+    }
+
     pub fn restore_note(&mut self, trashed_path: &Path) -> Result<PathBuf, String> {
         let checked = slate_core::verify_inside_vault(&self.vault_root, trashed_path)?;
         let trash_dir = self.vault_root.join(".trash");
@@ -2204,6 +2223,18 @@ mod tests {
         let restored = store.restore_note(&trashed).expect("restore");
         assert!(restored.exists());
         assert_eq!(store.list_notes(true, None, 20).len(), 0);
+
+        // Single-note permanent delete inside Trash refuses live notes & leaves sibling trashed notes alone
+        assert!(store.delete_trashed_note(&restored).is_err());
+        let throwaway = store.create_note("Delete Only Me", "bye", None, CardColor::None, &[]).expect("throwaway");
+        let trashed_a = store.trash_note(&throwaway).expect("trash a");
+        let extra = store.create_note("Keep Trashed", "stay", None, CardColor::None, &[]).expect("extra");
+        let trashed_b = store.trash_note(&extra).expect("trash b");
+        store.delete_trashed_note(&trashed_a).expect("delete single trashed");
+        assert!(!trashed_a.exists());
+        assert!(trashed_b.exists());
+        assert_eq!(store.list_notes(true, None, 20).len(), 1);
+        store.delete_trashed_note(&trashed_b).expect("cleanup b");
 
         // Custom templates discovery in <vault>/Templates/*.md
         let tpl_dir = vault_dir.join("Templates");

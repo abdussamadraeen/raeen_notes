@@ -8682,17 +8682,26 @@ impl WindowState {
             }
             HitRegion::VaultCard(idx) | HitRegion::VaultCardPin(idx) | HitRegion::VaultCardTrash(idx) => {
                 let Some(n) = self.ui.vault.notes.get(idx) else { return };
+                let mut items = vec![
+                    ContextMenuItem { action_id: "open", label: "Open Note", shortcut: "", danger: false },
+                    ContextMenuItem { action_id: "pin", label: if n.pinned { "Unpin Note" } else { "Pin Note" }, shortcut: "", danger: false },
+                    ContextMenuItem { action_id: "export_pdf", label: "Export as PDF…", shortcut: "", danger: false },
+                    ContextMenuItem { action_id: "trash", label: if n.trashed { "Restore Note" } else { "Move to Trash" }, shortcut: "", danger: !n.trashed },
+                ];
+                if n.trashed {
+                    items.push(ContextMenuItem {
+                        action_id: "delete_perm",
+                        label: "Delete Permanently",
+                        shortcut: "",
+                        danger: true,
+                    });
+                }
                 self.ui.context_menu = ContextMenuState {
                     open: true,
                     x,
                     y,
                     kind: ContextMenuKind::NoteCard(idx),
-                    items: vec![
-                        ContextMenuItem { action_id: "open", label: "Open Note", shortcut: "", danger: false },
-                        ContextMenuItem { action_id: "pin", label: if n.pinned { "Unpin Note" } else { "Pin Note" }, shortcut: "", danger: false },
-                        ContextMenuItem { action_id: "export_pdf", label: "Export as PDF…", shortcut: "", danger: false },
-                        ContextMenuItem { action_id: "trash", label: if n.trashed { "Restore Note" } else { "Move to Trash" }, shortcut: "", danger: !n.trashed },
-                    ],
+                    items,
                 };
             }
             HitRegion::VaultFolderRow(idx) | HitRegion::VaultFolderRename(idx) | HitRegion::VaultFolderDelete(idx) => {
@@ -8837,6 +8846,19 @@ impl WindowState {
                     }
                 }
                 "trash" => self.handle_ui_action(HitRegion::VaultCardTrash(card_i), 0.0, 0.0),
+                "delete_perm" => {
+                    if let Some(n) = self.ui.vault.notes.get(card_i).cloned() {
+                        match self.vault.delete_trashed_note(&n.abs_path) {
+                            Ok(()) => {
+                                self.detach_or_close_deleted_tabs(&n.abs_path, true);
+                                let _ = self.refresh_vault(false);
+                                self.sync_window_title();
+                                self.show_toast("Deleted permanently");
+                            }
+                            Err(e) => self.show_toast(e),
+                        }
+                    }
+                }
                 _ => {}
             },
             ContextMenuKind::FolderRow(fi) => match item.action_id {

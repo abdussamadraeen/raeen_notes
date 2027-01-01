@@ -1130,6 +1130,21 @@ fn demo_vault_seeds_all_features_cleanly() {
         let parsed = slate_core::parse_rich_doc(&raw);
         assert!(!parsed.encrypted, "note {} should not be locked", n.rel_path);
         assert!(!slate_core::is_encrypted_note_doc(&raw), "note {} flagged encrypted", n.rel_path);
+        for leaked in [
+            "Rust",
+            "Direct2D",
+            "DirectComposition",
+            "Electron",
+            "SQLite",
+            "AES-GCM",
+            "slate-core",
+            "SLATE-ENC-V1",
+            "ACTION_OVERFLOW_ITEMS",
+            "UTF-8",
+            "TSV/CSV",
+        ] {
+            assert!(!raw.contains(leaked), "demo note {} leaked internal term {}", n.rel_path, leaked);
+        }
     }
 
     // Re-seeding never overwrites user edits

@@ -420,42 +420,42 @@ pub fn seed_welcome_vault(vault_root: &Path) -> Result<(), String> {
     let welcome = "\
 ---
 pinned: true
-tags: [welcome, demo, guide]
+tags: [welcome, guide]
 ---
 
 # Welcome to Raeen Notes
 
 ![Atelier Studio Banner|width=520|align=center](assets/studio-banner.png)
 
-A fast, tactile desktop notebook built in pure Rust & Direct2D — your notes live as ==plain UTF-8 Markdown files== inside real folders, ready for **Windows** and **Android** with zero lock-in.
+A calm, fast personal notebook designed for focused writing — your notes stay safely on your device inside real folders, ready for **Windows** and **Android** with zero lock-in.
 
-> [!TIP] Press `Ctrl+P` for the command palette, `/` inside any line for quick blocks, or `F11` to enter distraction-free Reading Mode.
+> [!TIP] Press `Ctrl+P` to jump to any note or command, type `/` on any line for quick blocks, or press `F11` for distraction-free Reading Mode.
 
-## What's Inside This Demo Vault
-| Demo Note | Features Tested | Location |
+## What's Inside This Starter Notebook
+| Note | What You Can Try | Folder |
 | :--- | :---: | ---: |
-| [[Feature Showcase/Rich Formatting & Colors]] | H1–H6, Colors, Alignment, Code | Showcase |
-| [[Feature Showcase/Tables & Spreadsheets]] | Aligned Pipes & Escaped Cells | Showcase |
-| [[Feature Showcase/Media, Sketch & Diagrams]] | Inline PNG & Vector `.ink.json` | Showcase |
-| [[Feature Showcase/Safe Code & Encryption Guide]] | Fence-Aware Lock Check | Showcase |
-| [[Work/Product Roadmap & Meeting]] | Action Items & Backlinks | Work |
-| [[Personal/Tasks & Daily Habits]] | Interactive Checklists | Personal |
+| [[Feature Showcase/Rich Formatting & Colors]] | Headings, Colors, Alignment, Code | Showcase |
+| [[Feature Showcase/Tables & Spreadsheets]] | Aligned Tables & Spreadsheet Paste | Showcase |
+| [[Feature Showcase/Media, Sketch & Diagrams]] | Photos, Captions, Sketches & Text Scan | Showcase |
+| [[Feature Showcase/Privacy & Locked Notes]] | Password-Locking Private Notes | Showcase |
+| [[Work/Product Roadmap & Meeting]] | Meeting Notes, Actions & Links | Work |
+| [[Personal/Tasks & Daily Habits]] | Checklists & Everyday Routines | Personal |
 
 ## Quick Tour Checklist
-1. Click any formatting pill in the **floating glass toolbar** above
-2. Switch paper templates or fonts from **Style** (top toolbar)
-3. Open **Gallery View** or **Tasks View** from the left sidebar
+1. Try any formatting button in the floating toolbar above
+2. Switch page styles (blank, ruled, grid, dots) or fonts from **Style**
+3. Explore **Gallery View** or **Tasks** from the left sidebar
 
-- [x] Seed default demo vault with images & vector sketch
-- [ ] Click a note on the left to test every feature live
-- [ ] Try switching themes from the top-right **Palette** button
-- [ ] Open [[Work/Project Brief]] and inspect **Backlinks**
+- [x] Starter notebook created with sample image & sketch
+- [ ] Open a note on the left to explore each feature
+- [ ] Try switching themes from the top-right theme switcher
+- [ ] Open [[Work/Project Brief]] and check **Backlinks**
 ";
     let _ = save_file_atomic(&vault_root.join("Welcome to Raeen Notes.md"), welcome);
 
     let rich = "\
 ---
-tags: [demo, formatting, typography]
+tags: [guide, formatting, typography]
 ---
 
 # Rich Formatting & Colors
@@ -466,61 +466,59 @@ tags: [demo, formatting, typography]
 
 Every inline style works cleanly together: **bold**, *italic*, ***bold italic***, <u>underlined</u>, ~~strikethrough~~, ==highlighted==, and `inline code`.
 
-## Palette Text Colors
-Try mixing pigment accents right inside prose: <span style=\"color:#DC2626\">Crimson Alert</span>, <span style=\"color:#EA580C\">Warm Amber</span>, <span style=\"color:#16A34A\">Emerald Done</span>, <span style=\"color:#2563EB\">Cobalt Link</span>, and <span style=\"color:#7C3AED\">Violet Insight</span>.
+## Text Colors
+Highlight key ideas with subtle accent colors: <span style=\"color:#DC2626\">Important Note</span>, <span style=\"color:#EA580C\">Warm Amber</span>, <span style=\"color:#16A34A\">Completed</span>, <span style=\"color:#2563EB\">Reference</span>, and <span style=\"color:#7C3AED\">Insight</span>.
 
 ## Paragraph Alignment
 Centered pull quote for editorial rhythm. <!-- align:center -->
 
-Right-aligned sign-off — Raeen Studio. <!-- align:right -->
+Right-aligned sign-off — Raeen Notes. <!-- align:right -->
 
-Justified copy keeps longer essays aligned along both left and right paper margins so reading on wide desktop monitors feels calm, balanced, and publication-grade. <!-- align:justify -->
+Justified copy keeps longer essays aligned along both left and right page margins so reading on wide screens feels calm, balanced, and easy on the eyes. <!-- align:justify -->
 
-## Callouts & Code
-> [!NOTE] Clean Markdown hides raw syntax while keeping your underlying `.md` file readable anywhere.
+## Callouts & Notes
+> [!NOTE] Clean View hides formatting symbols while keeping your notes easy to edit and share anywhere.
 
-> [!WARNING] Toggle **Source** on the top right whenever you want to inspect the exact Markdown characters.
+> [!WARNING] Click **Source** on the top right anytime you want to view or edit the raw formatting text.
 
-> [!STICKY] Sticky reminder: Use `Alt+Shift+F` to run Smart Format on pasted drafts.
+> [!STICKY] Quick tip: Press `Alt+Shift+F` to tidy up pasted drafts with Smart Format.
 
-```rust
-fn hello_raeen() -> &'static str {
-    \"Zero Electron, pure Direct2D speed!\"
-}
+```
+Tip: You can keep code snippets, commands, or checklists cleanly formatted right inside any note.
 ```
 
 ---
 
-Return to [[Welcome to Raeen Notes]] or inspect [[Feature Showcase/Tables & Spreadsheets]].
+Return to [[Welcome to Raeen Notes]] or browse [[Feature Showcase/Tables & Spreadsheets]].
 ";
     let _ = save_file_atomic(&showcase.join("Rich Formatting & Colors.md"), rich);
 
     let tables = "\
 ---
-tags: [demo, tables, spreadsheets]
+tags: [guide, tables]
 ---
 
 # Tables & Spreadsheets
 
-Use the **Table** button on the floating toolbar for an interactive grid picker, right-click any cell to add/remove rows or columns, or copy cells directly from Excel / Google Sheets and run **Paste as Table**.
+Click the **Table** button in the toolbar overflow menu for an interactive grid picker, right-click any cell to add or remove rows and columns, or copy rows from Excel / Google Sheets and use **Paste as Table**.
 
 ## Column Alignment Showcase
-| Feature | Support | Latency / Size |
+| Feature | Available | Feel |
 | :--- | :---: | ---: |
-| Left, Center & Right Columns | Built-in | `< 1 ms` |
-| Escaped Pipe Cell (`A\\|B`) | Safe | Exact |
-| Trailing Spaces in Cell | Stays Inside Cell | Fixed |
-| TSV / CSV Clipboard Import | Ready | 1-Click |
+| Left, Center & Right Columns | Yes | Instant |
+| Special Symbols (`A\\|B`) | Safe | Clean |
+| Extra Spaces in a Cell | Kept in Cell | Smooth |
+| Copy From Spreadsheet | Ready | 1-Click |
 
-## Quarterly Studio Plan
+## Studio Schedule
 | Milestone | Owner | Status | Progress |
 | :--- | :--- | :---: | ---: |
-| Bezier Duotone Icons | Design | Done | 100% |
-| Atelier Glass Toolbar | UI | Done | 100% |
-| Demo Vault & Screenshots | QA | Ready | 100% |
-| Android Parity Sync | Mobile | Queued | Next |
+| Fresh Icon Set | Design | Done | 100% |
+| Floating Glass Toolbar | UI | Done | 100% |
+| Starter Notebook | QA | Ready | 100% |
+| Mobile Sync Update | Mobile | Planned | Next |
 
-## Sample TSV Snippet (Try Copying & Paste as Table)
+## Sample Spreadsheet Rows (Try Copying & Paste as Table)
 ```text
 Item\tQty\tPrice
 Cotton Paper Pad\t2\t$14
@@ -534,22 +532,22 @@ See also [[Work/Project Brief]] and [[Welcome to Raeen Notes]].
 
     let media = "\
 ---
-tags: [demo, media, sketch, ocr]
+tags: [guide, media, sketch]
 ---
 
 # Media, Sketch & Diagrams
 
-Images and vector sketches are stored cleanly inside `assets/` next to your Markdown notes — copy, paste, drag-drop, resize, align, caption, crop, or extract text with built-in Windows OCR.
+Photos and hand-drawn sketches are saved right alongside your notes — copy, paste, drag-drop, resize, align, add captions, crop, or extract text straight from an image.
 
 ## Centered & Sized Banner Image
 ![Atelier Studio Banner|width=500|align=center](assets/studio-banner.png)
 
 > [!TIP] Right-click any image to **Edit Caption**, **Crop**, **Resize** (`25%` / `50%` / `75%` / `Full`), **Align**, **Copy Text (OCR)**, or **Save As**.
 
-## Interactive Vector Ink Sketch (`.ink.json`)
-![Shared Core Architecture Sketch](assets/atelier-sketch.ink.json)
+## Interactive Hand-Drawn Sketch
+![Workflow Sketch](assets/atelier-sketch.ink.json)
 
-Right-click the sketch above to re-open it in the **Ink Studio** with Monoline Pen, Fountain Calligraphy, Pencil, Brush, Highlighter, Stroke Eraser, and Lasso Select.
+Right-click the sketch above to re-open it in the **Drawing Studio** with Pen, Calligraphy, Pencil, Brush, Highlighter, Eraser, and Lasso Select.
 
 Return to [[Welcome to Raeen Notes]].
 ";
@@ -557,25 +555,24 @@ Return to [[Welcome to Raeen Notes]].
 
     let enc_guide = "\
 ---
-tags: [demo, security, encryption]
+tags: [guide, privacy]
 ---
 
-# Safe Code & Encryption Guide
+# Privacy & Locked Notes
 
-Real locked notes use AES-GCM encryption via the **Lock** button on the top-right utility bar — they stay protected until you enter your password.
+Private notes stay on your computer and can be locked behind a password using the **Lock** button in the top-right toolbar.
 
-## Fence-Aware Detection Test
-Mentions of the envelope prefix inside a fenced code block (like documentation or snippets below) will **not** falsely lock this note:
+## How Locking Works
+- Click the **Lock** icon on any note and choose a password
+- Locked notes hide their contents until unlocked again
+- You can browse all locked items under **Locked** in the sidebar
 
-```text
-SLATE-ENC-V1:example-only-not-a-real-encrypted-note
-```
-
-You can edit, format, and save this note normally!
+## Adding Tags to Any Note
+Simply type `#work`, `#ideas`, or `#personal/travel` anywhere in a note, or list them in a top note header block (`tags: [work, ideas]`). All tags automatically appear in the left sidebar for quick filtering.
 
 Back to [[Welcome to Raeen Notes]].
 ";
-    let _ = save_file_atomic(&showcase.join("Safe Code & Encryption Guide.md"), enc_guide);
+    let _ = save_file_atomic(&showcase.join("Privacy & Locked Notes.md"), enc_guide);
 
     let meeting = "\
 ---
@@ -584,18 +581,18 @@ tags: [work, meeting, roadmap]
 
 # Product Roadmap & Meeting
 
-**Date:** 2027-01-01 · **Topic:** Atelier Windows Release
+**Date:** 2027-01-01 · **Topic:** Release Planning
 
 ## Agenda
-1. Review smooth Bezier duotone icons across toolbars & popovers
-2. Confirm Atelier floating paper sheet and glass dock contrast
-3. Prepare next sprint items for Android visual parity
+1. Review updated icons across toolbars and menus
+2. Confirm paper sheet contrast in light and dark themes
+3. Finalize checklist items for the next mobile release
 
 ## Decisions & Action Items
-- [x] Ship unified `ACTION_OVERFLOW_ITEMS` list with truthful labels
-- [ ] Run visual inspection across Paper and Dark themes
-TODO: Share demo screenshots note with testers
-action: Verify PDF incremental save after annotation rotation
+- [x] Update toolbar menu labels so every option matches its action
+- [ ] Review all 10 appearance themes side by side
+TODO: Share the visual tour note with testers
+action: Double-check PDF annotation saving and rotation
 
 ## Cross-References
 Linked notes: [[Welcome to Raeen Notes]] · [[Work/Project Brief]] · [[Feature Showcase/Tables & Spreadsheets]]
@@ -609,21 +606,21 @@ tags: [work, planning]
 
 # Project Brief
 
-> [!NOTE] Shared Rust engine (`slate-core`) keeps Windows and Android fast and consistent.
+> [!NOTE] One calm workspace designed for fast writing across desktop and mobile.
 
 ## Goals
-- Zero-lag Direct2D / DirectComposition canvas on Windows
-- Pure UTF-8 Markdown storage with local SQLite search & backlinks
-- Tactile stationery aesthetics that stay serene for daily writing
+- Smooth, responsive writing even on large notes
+- Private local storage inside simple folders you own
+- Warm, tactile paper feel that stays easy on the eyes
 
 ## Milestones
 | Phase | Status | Target |
 | :--- | :---: | ---: |
-| Core Engine | Ready | Done |
-| Atelier Windows UI | Active | Done |
-| Android Visual Sync | Planned | Next |
+| Writing Workspace | Ready | Done |
+| Theme Gallery | Ready | Done |
+| Mobile Polish | Planned | Next |
 
-- [x] Move themes, parser, and templates into `slate-core`
+- [x] Organize starter notebook and sample template
 - [ ] Review PDF export layout with annotated pages
 
 See [[Work/Product Roadmap & Meeting]] and [[Welcome to Raeen Notes]].
@@ -637,17 +634,17 @@ tags: [personal, tasks, habits]
 
 # Tasks & Daily Habits
 
-Open **Tasks** in the left sidebar to view and check off tasks gathered across every note in your vault.
+Open **Tasks** in the left sidebar to see and check off tasks gathered from every note.
 
 ## Today
-- [ ] Sketch next app icon refinement in Ink Studio
-- [ ] Capture screenshots for the visual tour
-- [x] Verify all 10 curated themes in the Theme Gallery
+- [ ] Sketch a quick idea in the Drawing Studio
+- [ ] Try switching between Paper, Sepia, Sage, and Midnight themes
+- [x] Check off completed items right from the Tasks view
 
 ## Weekly Habits
-- [ ] Back up `Documents/Slate Notes` folder
+- [ ] Back up your notes folder
 - [ ] Review open action items from [[Work/Product Roadmap & Meeting]]
-- [x] Keep every note readable in plain Markdown
+- [x] Keep notes tidy inside folders and tags
 ";
     let _ = save_file_atomic(&personal.join("Tasks & Daily Habits.md"), tasks);
 
@@ -664,9 +661,7 @@ Quiet books, essays, and references worth revisiting.
 - [ ] *The Design of Everyday Things* — Don Norman
 - [ ] *Working in Public* — Nadia Eghbal
 
-> [!NOTE] Highlight favorite passages with `==double equals==` so they pop off the cream sheet.
-
-Useful reference: [Direct2D Documentation](https://learn.microsoft.com/en-us/windows/win32/direct2d/direct2d-portal)
+> [!NOTE] Highlight favorite passages with `==double equals==` so they stand out gently on the page.
 ";
     let _ = save_file_atomic(&personal.join("Reading List.md"), reading);
 
