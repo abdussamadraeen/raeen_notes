@@ -1082,6 +1082,19 @@ fn nested_inline_clear_format_tsv_action_items_and_bug_regressions() {
 
     // 9. Symmetric Unicode lowercase fuzzy matching
     assert!(fuzzy_match_utf16("i", "İ").is_some() || fuzzy_match_utf16("İ", "İ").is_some());
+
+    // 10. Public fence-aware encrypted document detection
+    assert!(!slate_core::is_encrypted_note_doc("```md\nSLATE-ENC-V1:example\n```\nHello"));
+    assert!(slate_core::is_encrypted_note_doc("SLATE-ENC-V1:real_payload"));
+
+    // 11. Table separator detection with stripped alignment comment
+    let (sep_vis, sep_align) = slate_core::split_align_comment("| --- | :---: | ---: | <!-- align:center -->");
+    assert_eq!(sep_align, slate_core::TextAlign::Center);
+    assert!(slate_core::is_table_separator(sep_vis.trim()));
+    assert_eq!(
+        slate_core::table_col_alignments(sep_vis.trim()),
+        vec![slate_core::TextAlign::Left, slate_core::TextAlign::Center, slate_core::TextAlign::Right]
+    );
 }
 
 

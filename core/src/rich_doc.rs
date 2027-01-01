@@ -377,6 +377,11 @@ fn find_closing_single_star(slice: &str) -> Option<usize> {
     None
 }
 
+/// Returns `true` when `md` contains a real `SLATE-ENC-V1:` envelope outside fenced code blocks.
+pub fn is_encrypted_note_doc(md: &str) -> bool {
+    is_real_encrypted_doc(md)
+}
+
 fn is_real_encrypted_doc(md: &str) -> bool {
     let mut in_fence = false;
     let mut fence_ch = b'`';

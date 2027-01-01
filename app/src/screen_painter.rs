@@ -113,6 +113,7 @@ pub(crate) const fn pt(x: f32, y: f32) -> Vector2 {
 pub(crate) struct TableCellLayout {
     pub raw_start_u16: usize,
     pub raw_end_u16: usize,
+    pub raw_outer_end_u16: usize,
     pub disp_u16: Vec<u16>,
     pub disp_u16_len: usize,
     pub disp_to_raw_u16: Vec<u16>,
@@ -435,6 +436,7 @@ pub struct ScreenPainter {
     layout_cache: HashMap<LayoutKey, (IDWriteTextLayout, Vec<u16>, bool)>,
     rich_line_cache: HashMap<u64, CachedRichLine>,
     pub(crate) rich_doc: Option<Rc<RichDocLayout>>,
+    sticky_trail_cache: Option<(String, u64, usize, Vec<slate_core::OutlineHeading>)>,
     pub(crate) sticky_hits: Vec<([f32; 4], usize)>,
     pub(crate) fold_hits: Vec<([f32; 4], usize)>,
     image_cache: HashMap<PathBuf, Option<(ID2D1Bitmap1, u32, u32)>>,
@@ -525,6 +527,7 @@ impl ScreenPainter {
             layout_cache: HashMap::new(),
             rich_line_cache: HashMap::new(),
             rich_doc: None,
+            sticky_trail_cache: None,
             sticky_hits: Vec::new(),
             fold_hits: Vec::new(),
             image_cache: HashMap::new(),
@@ -554,6 +557,7 @@ impl ScreenPainter {
         self.layout_cache.clear();
         self.rich_line_cache.clear();
         self.rich_doc = None;
+        self.sticky_trail_cache = None;
         self.linear_grad_cache.borrow_mut().clear();
         *self.spectrum_bmp.borrow_mut() = None;
         *self.hue_bmp.borrow_mut() = None;
@@ -722,6 +726,7 @@ impl ScreenPainter {
     pub fn invalidate_cache(&mut self) {
         // Keep `layout_cache` and `rich_line_cache` warm across tab switches (both key on revision/hash/font/theme).
         self.rich_doc = None;
+        self.sticky_trail_cache = None;
     }
 
     pub fn invalidate_sketch_cache(&mut self, path: &Path) {
@@ -1528,22 +1533,9 @@ impl ScreenPainter {
         let mut color_brush_cache: HashMap<String, ID2D1SolidColorBrush> = HashMap::new();
 
         let total_lines = tab.engine.line_count().max(1);
-        let head_len = tab.engine.len_bytes().min(2048);
+        let head_len = tab.engine.len_bytes().min(4096);
         let head = tab.engine.slice_to_string(0, head_len);
-        let is_enc = {
-            let mut in_f = false;
-            let mut fc = b'`';
-            let mut fl = 0usize;
-            head.lines().any(|l| {
-                let t = l.trim();
-                if let Some((c, len)) = slate_core::parse_fence_marker(t) {
-                    if !in_f { in_f = true; fc = c; fl = len; }
-                    else if c == fc && len >= fl { in_f = false; }
-                    return false;
-                }
-                !in_f && t.starts_with("SLATE-ENC-V1:")
-            })
-        };
+        let is_enc = slate_core::is_encrypted_note_doc(&head);
         if is_enc {
             let doc = Rc::new(RichDocLayout {
                 key,
@@ -1566,6 +1558,7 @@ impl ScreenPainter {
         let mut blocks = Vec::with_capacity(total_lines.saturating_sub(fm_skip));
         let mut cur_y = 22.0f32;
         let mut in_fence = false;
+        let mut active_table_aligns: Option<Vec<TextAlign>> = None;
         let mut total_words = 0usize;
 
         let dwrite = self.dwrite.clone();
@@ -1802,9 +1795,14 @@ impl ScreenPainter {
             }
 
             // Markdown Pipe Tables
-            if vis_trimmed.starts_with('|') && vis_trimmed.matches('|').count() >= 2 {
+            let is_tbl_line = vis_trimmed.starts_with('|') && vis_trimmed.matches('|').count() >= 2;
+            if !is_tbl_line {
+                active_table_aligns = None;
+            }
+            if is_tbl_line {
                 let raw_u16_len = raw.encode_utf16().count();
                 if is_table_separator(vis_trimmed) {
+                    active_table_aligns = Some(table_col_alignments(vis_trimmed));
                     blocks.push(VisualBlock {
                         line_idx,
                         line_start_b,
@@ -1825,39 +1823,34 @@ impl ScreenPainter {
                     cur_y += 2.0;
                     continue;
                 }
-                let next_is_sep = if line_idx + 1 < total_lines {
+                let next_sep_aligns: Option<Vec<TextAlign>> = if line_idx + 1 < total_lines {
                     let ns = tab.engine.line_start_byte(line_idx + 1);
                     let ne = tab.engine.line_end_byte(line_idx + 1, false);
                     let nb = tab.engine.slice_bytes(ns, ne);
-                    is_table_separator(String::from_utf8_lossy(&nb).trim())
-                } else {
-                    false
-                };
-                let col_aligns: Vec<TextAlign> = if next_is_sep {
-                    let ns = tab.engine.line_start_byte(line_idx + 1);
-                    let ne = tab.engine.line_end_byte(line_idx + 1, false);
-                    let sep_s = String::from_utf8_lossy(&tab.engine.slice_bytes(ns, ne)).into_owned();
-                    table_col_alignments(&sep_s)
-                } else {
-                    let mut scan = line_idx;
-                    let mut found = Vec::new();
-                    let limit = line_idx.saturating_sub(256);
-                    while scan > limit {
-                        scan -= 1;
-                        let s_b = tab.engine.line_start_byte(scan);
-                        let e_b = tab.engine.line_end_byte(scan, false);
-                        let row_s = String::from_utf8_lossy(&tab.engine.slice_bytes(s_b, e_b)).into_owned();
-                        let tr = row_s.trim();
-                        if !tr.starts_with('|') {
-                            break;
-                        }
-                        if is_table_separator(tr) {
-                            found = table_col_alignments(tr);
-                            break;
-                        }
+                    let ns_str = String::from_utf8_lossy(&nb);
+                    let (n_vis, _) = split_align_comment(&ns_str);
+                    let n_tr = n_vis.trim();
+                    if is_table_separator(n_tr) {
+                        Some(table_col_alignments(n_tr))
+                    } else {
+                        None
                     }
-                    found
+                } else {
+                    None
                 };
+                let next_is_sep = next_sep_aligns.is_some();
+                if let Some(ref aligns) = next_sep_aligns {
+                    active_table_aligns = Some(aligns.clone());
+                }
+                let col_aligns: &[TextAlign] = if let Some(ref aligns) = next_sep_aligns {
+                    aligns.as_slice()
+                } else {
+                    active_table_aligns.as_deref().unwrap_or(&[])
+                };
+                let mut pipes: Vec<usize> = vis_raw.match_indices('|').map(|(pi, _)| pi).collect();
+                if !vis_raw.trim_end().ends_with('|') {
+                    pipes.push(vis_raw.len());
+                }
                 let cell_ranges = slate_core::split_table_cell_ranges(vis_raw);
                 if !cell_ranges.is_empty() {
                     let col_w = (pane_text_w / cell_ranges.len() as f32).max(24.0);
@@ -1868,6 +1861,8 @@ impl ScreenPainter {
                         let cell_align = col_aligns.get(ci).copied().unwrap_or(TextAlign::Left);
                         let rs_u16 = vis_raw[..cs_b].encode_utf16().count();
                         let re_u16 = vis_raw[..ce_b].encode_utf16().count();
+                        let pipe_end_b = pipes.get(ci + 1).copied().unwrap_or(vis_raw.len());
+                        let ro_u16 = vis_raw[..pipe_end_b].encode_utf16().count().max(re_u16);
                         let sub = &vis_raw[cs_b..ce_b];
                         let stripped = strip_inline_rich(sub, 0);
                         let (layout, du16, disp_len, ch) =
@@ -1876,6 +1871,7 @@ impl ScreenPainter {
                         cells.push(TableCellLayout {
                             raw_start_u16: rs_u16,
                             raw_end_u16: re_u16,
+                            raw_outer_end_u16: ro_u16,
                             disp_u16: du16,
                             disp_u16_len: disp_len,
                             disp_to_raw_u16: stripped.disp_to_raw_u16,
@@ -2341,13 +2337,15 @@ impl ScreenPainter {
                 let col_w = (pane.text_area_w / cells.len() as f32).max(24.0);
                 let mut ci = cells.len() - 1;
                 for (idx, c) in cells.iter().enumerate() {
-                    if raw_u16 <= c.raw_end_u16 {
+                    if raw_u16 <= c.raw_outer_end_u16 {
                         ci = idx;
                         break;
                     }
                 }
                 let cell = &cells[ci];
-                let local_raw = raw_u16.saturating_sub(cell.raw_start_u16);
+                let local_raw = raw_u16
+                    .saturating_sub(cell.raw_start_u16)
+                    .min(cell.raw_to_disp_u16.len().saturating_sub(1));
                 let disp_u16 = cell
                     .raw_to_disp_u16
                     .get(local_raw)
@@ -2552,7 +2550,7 @@ impl ScreenPainter {
             if !cells.is_empty() {
                 let ci = cells
                     .iter()
-                    .position(|c| raw_u16 <= c.raw_end_u16)
+                    .position(|c| raw_u16 <= c.raw_outer_end_u16)
                     .unwrap_or(cells.len() - 1);
                 let cell = &cells[ci];
                 if dir > 0 && raw_u16 < cell.raw_end_u16 {
@@ -3056,11 +3054,16 @@ impl ScreenPainter {
             self.fill_rect(dc, brush, 0.0, 0.0, width, TITLEBAR_H, chrome_color);
             self.draw_titlebar(dc, brush, rs, width, tabs, ui, vault_root, &metrics);
 
-            // 2. Subtle depth gradient Canvas backdrop & crisp titlebar divider
+            // 2. Atmospheric Atelier studio desk gradient & crisp titlebar divider
+            let canvas_top = color_mix(
+                theme.canvas_bg,
+                theme.accent,
+                if theme.kind.is_dark() { 0.045 } else { 0.028 },
+            );
             let canvas_bot = if theme.kind.is_dark() {
-                color_mix(theme.canvas_bg, hex(0x000000, 1.0), 0.16)
+                color_mix(theme.canvas_bg, hex(0x000000, 1.0), 0.22)
             } else {
-                color_mix(theme.canvas_bg, hex(0x0F172A, 1.0), 0.035)
+                color_mix(theme.canvas_bg, hex(0x0F172A, 1.0), 0.055)
             };
             self.fill_linear_gradient_rect(
                 dc,
@@ -3069,8 +3072,8 @@ impl ScreenPainter {
                 width,
                 metrics.editor_h,
                 (0.0, metrics.editor_top),
-                (0.0, metrics.editor_top + metrics.editor_h),
-                &[(0.0, theme.canvas_bg), (1.0, canvas_bot)],
+                (width * 0.25, metrics.editor_top + metrics.editor_h),
+                &[(0.0, canvas_top), (0.45, theme.canvas_bg), (1.0, canvas_bot)],
             );
             self.fill_rect(dc, brush, 0.0, TITLEBAR_H - 1.0, width, 1.0, theme.border_subtle);
 
@@ -3130,8 +3133,22 @@ impl ScreenPainter {
                         let sw = metrics.primary.text_area_w + 72.0;
                         let sy = metrics.primary.y + 8.0;
                         let sh = (metrics.primary.h - 14.0).max(40.0);
-                        self.fill_soft_shadow_rounded(dc, brush, sx, sy, sw, sh, 12.0, 8.0);
-                        self.fill_elevated_surface(dc, brush, sx, sy, sw, sh, 12.0, sheet_col, theme.border_subtle);
+                        self.fill_soft_shadow_rounded(dc, brush, sx, sy + 2.0, sw, sh, 16.0, 11.0);
+                        self.fill_elevated_surface(dc, brush, sx, sy, sw, sh, 16.0, sheet_col, theme.border_subtle);
+                        self.draw_top_glass_rim(dc, brush, sx, sy, sw, 16.0);
+                        // Signature Atelier bookmark gradient hairline along top of paper sheet
+                        let bm_hi = color_mix(theme.accent, hex(0xFFFFFF, 1.0), if theme.kind.is_dark() { 0.18 } else { 0.34 });
+                        self.fill_linear_gradient_rounded(
+                            dc,
+                            sx + 24.0,
+                            sy + 0.8,
+                            (sw * 0.28).clamp(80.0, 180.0),
+                            2.6,
+                            1.3,
+                            (sx + 24.0, sy),
+                            (sx + 24.0 + (sw * 0.28).clamp(80.0, 180.0), sy),
+                            &[(0.0, theme.accent), (0.65, bm_hi), (1.0, D2D1_COLOR_F { a: 0.0, ..theme.accent })],
+                        );
                         (sx, sy, sw, sh)
                     } else {
                         self.fill_rect(dc, brush, metrics.primary.x, metrics.primary.y, metrics.primary.w, metrics.primary.h, sheet_col);
@@ -3194,13 +3211,14 @@ impl ScreenPainter {
                                 format!("{words} words · {mins} min")
                             };
                             let pw = (info.chars().count() as f32 * 6.2 + 18.0).clamp(66.0, 156.0);
-                            let px = ps_x + ps_w - pw - 14.0;
-                            let py = (ps_y + ps_h - 24.0).max(metrics.primary.y + 40.0);
+                            let px = ps_x + ps_w - pw - 16.0;
+                            let py = (ps_y + ps_h - 26.0).max(metrics.primary.y + 40.0);
                             if let Some(ref ufmt) = self.ui_micro_fmt {
                                 dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-                                self.fill_rounded(dc, brush, px, py, pw, 18.0, 9.0, D2D1_COLOR_F { a: 0.72, ..theme.surface_bg });
-                                self.stroke_rounded(dc, brush, px, py, pw, 18.0, 9.0, theme.border_subtle, 0.8);
-                                self.draw_ui_text(dc, brush, ufmt, &info, px, py, px + pw, py + 18.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_CENTER);
+                                self.fill_soft_shadow_rounded(dc, brush, px, py + 1.0, pw, 20.0, 10.0, 3.0);
+                                self.fill_rounded(dc, brush, px, py, pw, 20.0, 10.0, D2D1_COLOR_F { a: 0.84, ..theme.surface_bg });
+                                self.stroke_rounded(dc, brush, px, py, pw, 20.0, 10.0, theme.border_subtle, 0.8);
+                                self.draw_ui_text(dc, brush, ufmt, &info, px, py, px + pw, py + 20.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_CENTER);
                             }
                         }
                     }
@@ -3770,7 +3788,7 @@ impl ScreenPainter {
                         None
                     };
                     let active_ci = caret_u16_on_row.map(|cu| {
-                        cells.iter().position(|c| cu <= c.raw_end_u16).unwrap_or(cells.len() - 1)
+                        cells.iter().position(|c| cu <= c.raw_outer_end_u16).unwrap_or(cells.len() - 1)
                     });
                     for (ci, cell) in cells.iter().enumerate() {
                         let cx = pane.text_x + ci as f32 * col_w;
@@ -4573,11 +4591,23 @@ impl ScreenPainter {
         top_line: usize,
         ui: &UiSnapshot,
     ) {
-        let trail = slate_core::sticky_heading_trail(&tab.engine, top_line);
+        let cached_matches = self
+            .sticky_trail_cache
+            .as_ref()
+            .is_some_and(|(id, rev, ln, _)| *rev == tab.revision && *ln == top_line && *id == tab.doc_id);
+        let trail = if cached_matches {
+            self.sticky_trail_cache.take().unwrap().3
+        } else {
+            slate_core::sticky_heading_trail(&tab.engine, top_line)
+        };
         if trail.is_empty() {
+            self.sticky_trail_cache = Some((tab.doc_id.clone(), tab.revision, top_line, trail));
             return;
         }
-        let Some(ref sfmt) = self.ui_micro_fmt else { return };
+        let Some(ref sfmt) = self.ui_micro_fmt else {
+            self.sticky_trail_cache = Some((tab.doc_id.clone(), tab.revision, top_line, trail));
+            return;
+        };
         let theme = self.theme;
         let sheet_framed = pane.w > pane.text_area_w + 68.0;
         let bx0 = if sheet_framed {
@@ -4594,7 +4624,7 @@ impl ScreenPainter {
         let bh = 24.0;
         let bg = D2D1_COLOR_F { a: 0.94, ..theme.drawer_bg };
         if sheet_framed {
-            self.fill_rounded(dc, brush, bx0, by, bw, bh, 8.0, bg);
+            self.fill_rounded(dc, brush, bx0, by, bw, bh, 12.0, bg);
         } else {
             self.fill_rect(dc, brush, bx0, by, bw, bh, bg);
         }
@@ -4632,6 +4662,7 @@ impl ScreenPainter {
             );
             x += tw + 2.0;
         }
+        self.sticky_trail_cache = Some((tab.doc_id.clone(), tab.revision, top_line, trail));
     }
 
     fn get_or_build_source_layout(

@@ -47,7 +47,7 @@ pub use rich_doc::{
     comment_token_for_path, delete_duplicate_lines_smart, enclosing_color_span,
     enclosing_inline_pair, enclosing_inline_span, expand_selection_range, extract_outline_headings,
     find_matching_bracket, inline_close_advance, inline_extra_styles_at_cursor,
-    inline_styles_at_cursor, is_table_separator, join_lines_smart, parse_color_span_open,
+    inline_styles_at_cursor, is_encrypted_note_doc, is_table_separator, join_lines_smart, parse_color_span_open,
     parse_numbered_prefix, parse_fence_marker, parse_rich_doc, preserve_lines_clear_inline,
     renumber_numbered_list_lines, rich_doc_to_json,
     rich_link_at_line_byte, set_line_alignment, set_table_col_alignment,

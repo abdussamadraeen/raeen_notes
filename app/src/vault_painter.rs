@@ -402,6 +402,18 @@ impl ScreenPainter {
                     let hovered = ui.vault.hover_nav == Some(view);
                     if active {
                         self.fill_rounded(dc, brush, vx + 8.0, iy, fw - 16.0, 28.0, 7.0, theme.accent_soft);
+                        let bar_hi = crate::screen_painter::color_mix(theme.accent, hex(0xFFFFFF, 1.0), 0.25);
+                        self.fill_linear_gradient_rounded(
+                            dc,
+                            vx + 9.0,
+                            iy + 7.0,
+                            3.0,
+                            14.0,
+                            1.5,
+                            (vx + 9.0, iy + 7.0),
+                            (vx + 9.0, iy + 21.0),
+                            &[(0.0, bar_hi), (1.0, theme.accent)],
+                        );
                     } else if hovered {
                         self.fill_rounded(dc, brush, vx + 8.0, iy, fw - 16.0, 28.0, 7.0, theme.surface_hover);
                     }
@@ -456,6 +468,18 @@ impl ScreenPainter {
                         let hovered = ui.vault.hover_folder == Some(idx);
                         if active {
                             self.fill_rounded(dc, brush, vx + 8.0, fy, fw - 16.0, 27.0, 7.0, theme.accent_soft);
+                            let bar_hi = crate::screen_painter::color_mix(theme.accent, hex(0xFFFFFF, 1.0), 0.25);
+                            self.fill_linear_gradient_rounded(
+                                dc,
+                                vx + 9.0,
+                                fy + 6.5,
+                                3.0,
+                                14.0,
+                                1.5,
+                                (vx + 9.0, fy + 6.5),
+                                (vx + 9.0, fy + 20.5),
+                                &[(0.0, bar_hi), (1.0, theme.accent)],
+                            );
                         } else if hovered {
                             self.fill_rounded(dc, brush, vx + 8.0, fy, fw - 16.0, 27.0, 7.0, theme.surface_hover);
                         }
@@ -958,7 +982,7 @@ impl ScreenPainter {
         let gx0 = hx;
         let now_day = current_local_day();
         let active_path = tabs.get(ui.active_tab).and_then(|t| t.path.as_ref());
-        let notes_snap = ui.vault.notes.clone();
+        let notes_snap = &ui.vault.notes;
         if notes_snap.is_empty() {
             let empty_msg = if !ui.vault.search_query.is_empty() {
                 "No notes match your search"
@@ -981,7 +1005,16 @@ impl ScreenPainter {
             let hovered = ui.vault.hover_card == Some(idx);
             let is_open = active_path == Some(&note.abs_path);
 
-            self.fill_soft_shadow_rounded(dc, brush, cx, cy, card_w, thumb_h, 14.0, 6.0);
+            // Tactile layered paper-folio stack silhouette behind each card!
+            let back_col = crate::screen_painter::color_mix(
+                theme.sheet_bg,
+                theme.canvas_bg,
+                if theme.kind.is_dark() { 0.45 } else { 0.38 },
+            );
+            self.fill_rounded(dc, brush, cx + 4.0, cy + 4.0, card_w, thumb_h, 14.0, back_col);
+            self.stroke_rounded(dc, brush, cx + 4.0, cy + 4.0, card_w, thumb_h, 14.0, theme.border_subtle, 0.8);
+
+            self.fill_soft_shadow_rounded(dc, brush, cx, cy, card_w, thumb_h, 14.0, if hovered { 8.0 } else { 5.5 });
             self.fill_elevated_surface(
                 dc,
                 brush,
@@ -995,6 +1028,20 @@ impl ScreenPainter {
             );
             if is_open || hovered {
                 self.stroke_rounded(dc, brush, cx, cy, card_w, thumb_h, 14.0, theme.accent, 1.6);
+            }
+            if is_open {
+                let hi = crate::screen_painter::color_mix(theme.accent, hex(0xFFFFFF, 1.0), 0.30);
+                self.fill_linear_gradient_rounded(
+                    dc,
+                    cx + 16.0,
+                    cy + 1.0,
+                    card_w - 32.0,
+                    3.0,
+                    1.5,
+                    (cx + 16.0, cy),
+                    (cx + card_w - 16.0, cy),
+                    &[(0.0, theme.accent), (0.6, hi), (1.0, D2D1_COLOR_F { a: 0.0, ..theme.accent })],
+                );
             }
 
             let thumb_path = note

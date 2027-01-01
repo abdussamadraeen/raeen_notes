@@ -162,7 +162,7 @@ struct WindowState {
     anim_last_at: Option<Instant>,
     wal_timer_armed: bool,
     vtabs_hover_pending: bool,
-    lightbox_crop_drag: Option<(f32, f32)>,
+    lightbox_crop_drag: Option<(f32, f32, f32, f32, f32, f32)>,
     last_hover_pos: (f32, f32),
     ipc_rx: mpsc::Receiver<IpcRequest>,
     index_rx: mpsc::Receiver<IndexDoneMsg>,
@@ -1311,20 +1311,15 @@ impl WindowState {
     }
 
     fn on_mouse_move(&mut self, x: f32, y: f32) {
-        if let Some((sx0, sy0)) = self.lightbox_crop_drag {
+        if let Some((sx0, sy0, dx, dy, dw, dh)) = self.lightbox_crop_drag {
             if self.ui.overlay == OverlayKind::ImageLightbox && self.ui.lightbox_crop_mode {
-                if let Some(ref lp) = self.ui.vault.lightbox_path {
-                    if let Ok((_, iw, ih)) = crate::media_store::decode_image_pbgra(lp) {
-                        let [dx, dy, dw, dh] = ScreenPainter::lightbox_image_rect(iw, ih, self.ui.width, self.ui.height);
-                        let nx0 = ((sx0 - dx) / dw.max(1.0)).clamp(0.0, 1.0);
-                        let ny0 = ((sy0 - dy) / dh.max(1.0)).clamp(0.0, 1.0);
-                        let nx1 = ((x - dx) / dw.max(1.0)).clamp(0.0, 1.0);
-                        let ny1 = ((y - dy) / dh.max(1.0)).clamp(0.0, 1.0);
-                        if (nx1 - nx0).abs() >= 0.02 && (ny1 - ny0).abs() >= 0.02 {
-                            self.ui.lightbox_crop = [nx0.min(nx1), ny0.min(ny1), nx0.max(nx1), ny0.max(ny1)];
-                            self.request_redraw();
-                        }
-                    }
+                let nx0 = ((sx0 - dx) / dw.max(1.0)).clamp(0.0, 1.0);
+                let ny0 = ((sy0 - dy) / dh.max(1.0)).clamp(0.0, 1.0);
+                let nx1 = ((x - dx) / dw.max(1.0)).clamp(0.0, 1.0);
+                let ny1 = ((y - dy) / dh.max(1.0)).clamp(0.0, 1.0);
+                if (nx1 - nx0).abs() >= 0.02 && (ny1 - ny0).abs() >= 0.02 {
+                    self.ui.lightbox_crop = [nx0.min(nx1), ny0.min(ny1), nx0.max(nx1), ny0.max(ny1)];
+                    self.request_redraw();
                 }
                 return;
             }
@@ -5431,8 +5426,8 @@ impl WindowState {
             Ok(loaded) => {
                 let le = loaded.engine.detect_line_ending();
                 let doc_id = AppPaths::doc_id_for_path(&clean_p);
-                let head_b = loaded.engine.len_bytes().min(2048);
-                let is_locked = loaded.engine.slice_to_string(0, head_b).contains("SLATE-ENC-V1:");
+                let head_b = loaded.engine.len_bytes().min(4096);
+                let is_locked = slate_core::is_encrypted_note_doc(&loaded.engine.slice_to_string(0, head_b));
                 let history = HistoryTree::new(loaded.engine.clone(), 0);
                 let mut tab = TabDoc {
                     doc_id,
@@ -5511,8 +5506,8 @@ impl WindowState {
         }
         if let Ok(loaded) = load_file(path) {
             let le = loaded.engine.detect_line_ending();
-            let head_b = loaded.engine.len_bytes().min(2048);
-            let is_locked = loaded.engine.slice_to_string(0, head_b).contains("SLATE-ENC-V1:");
+            let head_b = loaded.engine.len_bytes().min(4096);
+            let is_locked = slate_core::is_encrypted_note_doc(&loaded.engine.slice_to_string(0, head_b));
             let doc_id = {
                 let tab = &mut self.tabs[target_idx];
                 let prev_cursor = tab.cursor.min(loaded.engine.len_bytes());
@@ -6233,10 +6228,11 @@ impl WindowState {
     }
 
     fn check_active_disk_change(&mut self) {
-        let (path_opt, prev_stamp, dirty) = {
+        let (path_opt, prev_stamp, dirty, is_pdf) = {
             let t = self.active_tab();
-            (t.path.clone(), t.disk_stamp, t.is_dirty())
+            (t.path.clone(), t.disk_stamp, t.is_dirty(), t.pdf.is_some())
         };
+        if is_pdf { return; }
         let Some(path) = path_opt else { return };
         let Some(now_stamp) = file_stamp(&path) else { return };
         if Some(now_stamp) != prev_stamp {
@@ -6778,12 +6774,29 @@ impl WindowState {
         let sess = SessionState::load(&self.paths.session_file);
         let mut draft_seq = 0usize;
         for st in sess.tabs {
+            let is_pdf_path = st
+                .path
+                .as_deref()
+                .is_some_and(|p| p.to_ascii_lowercase().ends_with(".pdf"));
+            if is_pdf_path {
+                if let Some(p) = st.path {
+                    let pb = PathBuf::from(&p);
+                    if pb.exists() {
+                        self.import_pdf_file(&pb);
+                        if let Some(tab) = self.tabs.last_mut() {
+                            tab.scroll_px = st.scroll_px;
+                            tab.target_scroll_px = st.scroll_px;
+                        }
+                    }
+                }
+                continue;
+            }
             let log_path = self.paths.recovery_path_for_id(&st.doc_id);
             if st.dirty && log_path.exists() {
                 if let Ok(rec) = SafetyLog::replay(&log_path) {
                     let path_opt = st.path.map(PathBuf::from).or_else(|| rec.file_path.map(PathBuf::from));
                     let le = rec.text.detect_line_ending();
-                    let is_enc = rec.text.slice_to_string(0, rec.text.len_bytes().min(2048)).contains("SLATE-ENC-V1:");
+                    let is_enc = slate_core::is_encrypted_note_doc(&rec.text.slice_to_string(0, rec.text.len_bytes().min(4096)));
                     let is_md = path_opt.as_deref().is_none_or(|p| {
                         matches!(
                             p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(),
@@ -7686,15 +7699,23 @@ impl WindowState {
                         self.request_redraw();
                     }
                     6 => self.clear_inline_formatting(),
-                    7 => self.set_paragraph_alignment(TextAlign::Center),
-                    8 => self.toggle_line_prefix("- "),
-                    9 => self.toggle_line_prefix("1. "),
-                    10 => self.toggle_line_prefix("- [ ] "),
-                    11 => self.handle_tab(false),
-                    12 => self.toggle_line_prefix("> "),
-                    13 => { self.ui.popover = PopoverKind::TablePicker; self.request_redraw(); }
-                    14 => { self.ui.popover = PopoverKind::InsertMenu; self.request_redraw(); }
-                    15 => { self.ui.popover = PopoverKind::NoteStyle; self.request_redraw(); }
+                    7 => self.set_paragraph_alignment(TextAlign::Left),
+                    8 => self.set_paragraph_alignment(TextAlign::Center),
+                    9 => self.set_paragraph_alignment(TextAlign::Right),
+                    10 => self.set_paragraph_alignment(TextAlign::Justify),
+                    11 => self.toggle_line_prefix("- "),
+                    12 => self.toggle_line_prefix("1. "),
+                    13 => self.toggle_line_prefix("- [ ] "),
+                    14 => self.handle_tab(true),
+                    15 => self.handle_tab(false),
+                    16 => self.toggle_line_prefix("> "),
+                    17 => {
+                        let eol = self.active_tab().line_ending.as_str().to_owned();
+                        self.insert_user_text(&format!("{eol}---{eol}"));
+                    }
+                    18 => { self.ui.popover = PopoverKind::TablePicker; self.request_redraw(); }
+                    19 => { self.ui.popover = PopoverKind::InsertMenu; self.request_redraw(); }
+                    20 => { self.ui.popover = PopoverKind::NoteStyle; self.request_redraw(); }
                     _ => {
                         let _ = self.vault.sync_vault(true);
                         self.ui.vault.folders = self.vault.list_folders();
@@ -8157,8 +8178,13 @@ impl WindowState {
                 self.request_redraw();
             }
             HitRegion::OverlayBody if self.ui.overlay == OverlayKind::ImageLightbox && self.ui.lightbox_crop_mode => {
-                self.lightbox_crop_drag = Some((click_x, click_y));
-                unsafe { SetCapture(self.hwnd); }
+                if let Some(ref lp) = self.ui.vault.lightbox_path {
+                    if let Ok((_, iw, ih)) = crate::media_store::decode_image_pbgra(lp) {
+                        let [dx, dy, dw, dh] = ScreenPainter::lightbox_image_rect(iw, ih, self.ui.width, self.ui.height);
+                        self.lightbox_crop_drag = Some((click_x, click_y, dx, dy, dw, dh));
+                        unsafe { SetCapture(self.hwnd); }
+                    }
+                }
             }
             HitRegion::ModalCancel => {
                 self.ui.overlay = OverlayKind::None;
@@ -8262,7 +8288,7 @@ impl WindowState {
 
     fn toggle_markdown_checkbox_at_line(&mut self, line_idx: usize) {
         let idx = self.editing_tab_idx();
-        if !self.tabs[idx].is_markdown || self.tabs[idx].read_only { return; }
+        if !self.tabs[idx].is_markdown || self.tabs[idx].read_only || self.tabs[idx].pdf.is_some() { return; }
         let Some(new_done) = toggle_task_line(&mut self.tabs[idx].engine, line_idx) else { return };
         let cur = self.tabs[idx].cursor.min(self.tabs[idx].engine.len_bytes());
         self.tabs[idx].cursor = cur;
@@ -8272,8 +8298,10 @@ impl WindowState {
         self.tabs[idx].history.record(snap, cur, cur, "Toggle Task", CoalesceKind::None);
         self.painter.invalidate_cache();
         self.arm_wal_timer();
-        if let Some(p) = self.tabs[idx].path.clone() {
-            if p.starts_with(&self.vault.vault_root) { let _ = self.save_tab_to_path(idx, &p); }
+        if !self.tabs[idx].disk_conflict {
+            if let Some(p) = self.tabs[idx].path.clone() {
+                if p.starts_with(&self.vault.vault_root) { let _ = self.save_tab_to_path(idx, &p); }
+            }
         }
         self.show_toast(if new_done { "Completed" } else { "Reopened" });
         self.request_redraw();
@@ -8492,8 +8520,8 @@ impl WindowState {
 
     fn open_lock_modal(&mut self) {
         let idx = self.editing_tab_idx();
-        let head = self.tabs[idx].engine.slice_to_string(0, self.tabs[idx].engine.len_bytes().min(2048));
-        let is_enc = head.contains("SLATE-ENC-V1:");
+        let head = self.tabs[idx].engine.slice_to_string(0, self.tabs[idx].engine.len_bytes().min(4096));
+        let is_enc = slate_core::is_encrypted_note_doc(&head);
         self.ui.vault.pending_unlock_path = self.tabs[idx].path.clone();
         self.ui.overlay = if is_enc { OverlayKind::UnlockNote } else { OverlayKind::LockNote };
         self.ui.overlay_input.clear();
@@ -8937,7 +8965,7 @@ impl WindowState {
         new_align: Option<MediaAlign>,
     ) {
         let idx = self.editing_tab_idx();
-        if line_idx >= self.tabs[idx].engine.line_count() || self.tabs[idx].read_only { return; }
+        if line_idx >= self.tabs[idx].engine.line_count() || self.tabs[idx].read_only || self.tabs[idx].pdf.is_some() { return; }
         let raw = self.tabs[idx].engine.line_text(line_idx);
         let Some((alt_raw, target)) = parse_media_embed(raw.trim()) else { return };
         let mut attrs = parse_media_attrs(alt_raw);
@@ -8955,8 +8983,10 @@ impl WindowState {
         self.ui.selected_media_line = Some(line_idx);
         self.painter.invalidate_cache();
         self.arm_wal_timer();
-        if let Some(p) = self.tabs[idx].path.clone() {
-            if p.starts_with(&self.vault.vault_root) { let _ = self.save_tab_to_path(idx, &p); }
+        if !self.tabs[idx].disk_conflict {
+            if let Some(p) = self.tabs[idx].path.clone() {
+                if p.starts_with(&self.vault.vault_root) { let _ = self.save_tab_to_path(idx, &p); }
+            }
         }
         self.request_redraw();
     }
@@ -9091,7 +9121,7 @@ impl WindowState {
         let idx = self.editing_tab_idx();
         {
             let tab = &mut self.tabs[idx];
-            if tab.read_only || line_idx >= tab.engine.line_count() {
+            if tab.read_only || tab.pdf.is_some() || line_idx >= tab.engine.line_count() {
                 return;
             }
             let ls = tab.engine.line_start_byte(line_idx);
@@ -9117,9 +9147,11 @@ impl WindowState {
         self.ui.selected_media_line = None;
         self.painter.invalidate_cache();
         self.arm_wal_timer();
-        if let Some(p) = self.tabs[idx].path.clone() {
-            if p.starts_with(&self.vault.vault_root) {
-                let _ = self.save_tab_to_path(idx, &p);
+        if !self.tabs[idx].disk_conflict {
+            if let Some(p) = self.tabs[idx].path.clone() {
+                if p.starts_with(&self.vault.vault_root) {
+                    let _ = self.save_tab_to_path(idx, &p);
+                }
             }
         }
         self.show_toast("Removed photo");

@@ -18,7 +18,32 @@ use crate::ink_store::{PaperStyle, INK_PALETTE};
 use crate::screen_painter::{pt, ScreenPainter};
 use crate::theme::hex;
 
-pub(crate) const ACTION_BAR_H: f32 = 44.0;
+pub(crate) const ACTION_BAR_H: f32 = 50.0;
+
+pub(crate) const ACTION_OVERFLOW_ITEMS: &[(IconKind, &str)] = &[
+    (IconKind::Sparkle, "Smart Format (Alt+Shift+F)"),
+    (IconKind::PaintBrush, "Format Painter (Alt+Shift+C)"),
+    (IconKind::FileText, "New from Template…"),
+    (IconKind::Link, "Backlinks… (Ctrl+Shift+B)"),
+    (IconKind::Undo, "Version History… (Alt+H)"),
+    (IconKind::TextColor, "Text Color…"),
+    (IconKind::ClearFormat, "Clear Inline Formatting"),
+    (IconKind::AlignLeft, "Align Left (Ctrl+L)"),
+    (IconKind::AlignCenter, "Align Center (Ctrl+E)"),
+    (IconKind::AlignRight, "Align Right (Ctrl+R)"),
+    (IconKind::AlignJustify, "Justify (Ctrl+Shift+J)"),
+    (IconKind::Bullet, "Bullet List"),
+    (IconKind::NumberedList, "Numbered List"),
+    (IconKind::Tasks, "Checklist Item"),
+    (IconKind::Outdent, "Outdent (Shift+Tab)"),
+    (IconKind::Indent, "Indent (Tab)"),
+    (IconKind::Quote, "Quote Block"),
+    (IconKind::Divider, "Horizontal Line"),
+    (IconKind::Table, "Insert Table…"),
+    (IconKind::Plus, "Insert Photo / Sketch / PDF…"),
+    (IconKind::Palette, "Note Style & Line Spacing…"),
+    (IconKind::Folder, "Move to Folder…"),
+];
 
 pub(crate) fn filter_slash_options(query: &str) -> Vec<(usize, &'static SlashOption)> {
     let q = query.trim().to_ascii_lowercase();
@@ -244,11 +269,11 @@ fn layout_action_buttons(
     voice_recording: bool,
 ) -> (Vec<ActionBtn>, [f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4]) {
     let mut btns = Vec::with_capacity(28);
-    let by = y + 7.0;
+    let by = y + 10.0;
     let bh = 30.0;
 
     let mut right_btns = Vec::with_capacity(4);
-    let mut rx = x1 - 10.0;
+    let mut rx = x1 - 22.0;
     let src_w = 60.0;
     rx -= src_w;
     right_btns.push(ActionBtn {
@@ -279,7 +304,7 @@ fn layout_action_buttons(
 
     let fw = (folder_lbl.chars().count() as f32 * 6.8 + 40.0).clamp(68.0, 126.0);
     let mut folder_rect = [0.0; 4];
-    if rx - fw > x0 + 140.0 {
+    if rx - fw > x0 + 170.0 {
         rx -= fw;
         folder_rect = [rx, by, fw, bh];
         right_btns.push(ActionBtn {
@@ -290,8 +315,8 @@ fn layout_action_buttons(
         });
     }
 
-    let mut lx = x0 + 10.0;
-    let limit = rx - 6.0;
+    let mut lx = x0 + 22.0;
+    let limit = rx - 14.0;
     let mut text_style_rect = [0.0; 4];
     let mut text_color_rect = [0.0; 4];
     let mut table_rect = [0.0; 4];
@@ -424,8 +449,8 @@ fn layout_action_buttons(
                 break;
             }
         }
-        let ox = lx.min((limit - ow).max(x0 + 8.0));
-        if ox + ow <= rx {
+        let ox = lx.min((limit - ow).max(x0 + 20.0));
+        if ox + ow <= rx - 8.0 {
             overflow_rect = [ox, by, ow, bh];
             btns.push(ActionBtn {
                 rect: overflow_rect,
@@ -657,30 +682,48 @@ impl ScreenPainter {
             return;
         }
 
-        let bar_top = crate::screen_painter::color_mix(
-            theme.sheet_bg,
+        // Sculpted floating Atelier glass pill dock (transparent outside so the studio desk breathes!)
+        let dock_x = x0 + 14.0;
+        let dock_y = y + 5.0;
+        let dock_w = (x1 - x0 - 28.0).max(120.0);
+        let dock_h = (h - 10.0).max(34.0);
+        let dock_bg = D2D1_COLOR_F {
+            a: if theme.kind.is_dark() { 0.88 } else { 0.92 },
+            ..crate::screen_painter::color_mix(
+                theme.surface_bg,
+                theme.sheet_bg,
+                if theme.kind.is_dark() { 0.30 } else { 0.55 },
+            )
+        };
+        let dock_hi = crate::screen_painter::color_mix(
+            dock_bg,
             hex(0xFFFFFF, 1.0),
-            if theme.kind.is_dark() { 0.03 } else { 0.35 },
+            if theme.kind.is_dark() { 0.05 } else { 0.45 },
         );
-        self.fill_linear_gradient_rect(
+        self.fill_soft_shadow_rounded(dc, brush, dock_x, dock_y + 1.0, dock_w, dock_h, 14.0, 6.0);
+        self.fill_linear_gradient_rounded(
             dc,
-            x0,
-            y,
-            x1 - x0,
-            h,
-            (x0, y),
-            (x0, y + h),
-            &[(0.0, bar_top), (1.0, theme.sheet_bg)],
+            dock_x,
+            dock_y,
+            dock_w,
+            dock_h,
+            14.0,
+            (dock_x, dock_y),
+            (dock_x, dock_y + dock_h),
+            &[(0.0, dock_hi), (1.0, dock_bg)],
         );
-        self.fill_rect(
+        self.stroke_rounded(
             dc,
             brush,
-            x0,
-            y + h - 1.0,
-            (x1 - x0).max(0.0),
-            1.0,
+            dock_x,
+            dock_y,
+            dock_w,
+            dock_h,
+            14.0,
             theme.border_subtle,
+            1.0,
         );
+        self.draw_top_glass_rim(dc, brush, dock_x, dock_y, dock_w, 14.0);
 
         let Some(ref ui_small) = self.ui_small_fmt else { return };
         let Some(ref ui_bold) = self.ui_bold_fmt else { return };
@@ -693,6 +736,15 @@ impl ScreenPainter {
         let can_undo = tab.history.current().parent.is_some();
         let can_redo = !tab.history.current().children.is_empty();
         let (btns, _, _, _, _, _, _, _) = layout_action_buttons(x0, x1, y, &folder_lbl, ui.vault.voice_recording);
+        // Subtle translucent well behind right utility cluster (Folder / Pin / Lock / Source)
+        let right_min_x = btns
+            .iter()
+            .filter(|b| matches!(b.region, HitRegion::FmtFolderBtn | HitRegion::FmtPinBtn | HitRegion::FmtLockBtn | HitRegion::FmtSourceBtn))
+            .map(|b| b.rect[0])
+            .fold(f32::MAX, f32::min);
+        if right_min_x < x1 - 24.0 && right_min_x > x0 + 60.0 {
+            self.fill_rect(dc, brush, right_min_x - 8.0, dock_y + 9.0, 1.0, dock_h - 18.0, theme.border_subtle);
+        }
         for b in btns {
             let [bx, by, bw, bh] = b.rect;
             let is_hovered = ui.hover_region == b.region;
@@ -904,6 +956,17 @@ impl ScreenPainter {
                         || (b.region == HitRegion::FmtRedo && !can_redo);
                     if is_active {
                         self.fill_rounded(dc, brush, bx, by, bw, bh, 7.0, theme.accent_soft);
+                        self.stroke_rounded(
+                            dc,
+                            brush,
+                            bx,
+                            by,
+                            bw,
+                            bh,
+                            7.0,
+                            D2D1_COLOR_F { a: 0.28, ..theme.accent },
+                            0.9,
+                        );
                     } else if is_hovered && !disabled {
                         self.fill_rounded(dc, brush, bx, by, bw, bh, 7.0, theme.surface_hover);
                     }
@@ -1236,9 +1299,9 @@ impl ScreenPainter {
                 let px = anchor_x.clamp(12.0, (ui.width - pw - 12.0).max(12.0));
                 let py = metrics.editor_top + metrics.action_bar_h + 4.0;
 
-                self.fill_rounded(dc, brush, px + 2.0, py + 8.0, pw, ph, 12.0, theme.shadow);
-                self.fill_rounded(dc, brush, px, py, pw, ph, 12.0, theme.overlay_bg);
-                self.stroke_rounded(dc, brush, px, py, pw, ph, 12.0, theme.overlay_border, 1.0);
+                self.fill_soft_shadow_rounded(dc, brush, px, py, pw, ph, 12.0, 8.0);
+                self.fill_elevated_surface(dc, brush, px, py, pw, ph, 12.0, theme.overlay_bg, theme.overlay_border);
+                self.draw_top_glass_rim(dc, brush, px, py, pw, 12.0);
 
                 for (idx, lbl, is_bold) in styles {
                     let ry = py + 6.0 + idx as f32 * row_h;
@@ -1274,9 +1337,9 @@ impl ScreenPainter {
                 let px = anchor_x.clamp(12.0, (ui.width - pw - 12.0).max(12.0));
                 let py = metrics.editor_top + metrics.action_bar_h + 4.0;
 
-                self.fill_rounded(dc, brush, px + 2.0, py + 8.0, pw, ph, 14.0, theme.shadow);
-                self.fill_rounded(dc, brush, px, py, pw, ph, 14.0, theme.overlay_bg);
-                self.stroke_rounded(dc, brush, px, py, pw, ph, 14.0, theme.overlay_border, 1.0);
+                self.fill_soft_shadow_rounded(dc, brush, px, py, pw, ph, 14.0, 9.0);
+                self.fill_elevated_surface(dc, brush, px, py, pw, ph, 14.0, theme.overlay_bg, theme.overlay_border);
+                self.draw_top_glass_rim(dc, brush, px, py, pw, 14.0);
 
                 self.draw_ui_text(dc, brush, ui_bold, "Page Templates", px + 14.0, py + 8.0, px + pw - 14.0, py + 26.0, theme.text_muted, DWRITE_TEXT_ALIGNMENT_LEADING);
                 let tpls = [
@@ -1501,40 +1564,22 @@ impl ScreenPainter {
                 }
             }
             PopoverKind::ActionOverflow => {
-                let items = [
-                    (0u8, IconKind::Sparkle, "Smart Format (Alt+Shift+F)"),
-                    (1, IconKind::PaintBrush, "Format Painter"),
-                    (2, IconKind::FileText, "New from Template…"),
-                    (3, IconKind::Link, "Backlinks…"),
-                    (4, IconKind::Undo, "Version History…"),
-                    (5, IconKind::TextColor, "Text Color…"),
-                    (6, IconKind::ClearFormat, "Clear Inline Formatting"),
-                    (7, IconKind::AlignLeft, "Align Left / Center / Right"),
-                    (8, IconKind::Bullet, "Bullet List"),
-                    (9, IconKind::NumberedList, "Numbered List"),
-                    (10, IconKind::Tasks, "Checklist Item"),
-                    (11, IconKind::Indent, "Indent / Outdent"),
-                    (12, IconKind::Quote, "Quote Block"),
-                    (13, IconKind::Table, "Insert Table…"),
-                    (14, IconKind::Plus, "Insert Photo / Sketch / PDF"),
-                    (15, IconKind::Palette, "Note Style & Line Spacing"),
-                    (16, IconKind::Folder, "Move to Folder…"),
-                ];
-                let pw = 248.0;
-                let row_h = 26.0;
-                let ph = items.len() as f32 * row_h + 12.0;
+                let pw = 258.0;
+                let row_h = 24.0;
+                let ph = ACTION_OVERFLOW_ITEMS.len() as f32 * row_h + 12.0;
                 let anchor_x = if metrics.overflow_btn[2] > 0.0 { metrics.overflow_btn[0] } else { metrics.vault_w + 14.0 };
                 let px = anchor_x.clamp(12.0, (ui.width - pw - 12.0).max(12.0));
-                let py = metrics.editor_top + metrics.action_bar_h + 4.0;
+                let py = (metrics.editor_top + metrics.action_bar_h + 4.0)
+                    .min((ui.height - ph - 8.0).max(metrics.editor_top + 4.0));
                 self.fill_soft_shadow_rounded(dc, brush, px, py, pw, ph, 12.0, 8.0);
                 self.fill_elevated_surface(dc, brush, px, py, pw, ph, 12.0, theme.overlay_bg, theme.overlay_border);
                 self.draw_top_glass_rim(dc, brush, px, py, pw, 12.0);
-                for (slot, ico, lbl) in items {
+                for (slot, &(ico, lbl)) in ACTION_OVERFLOW_ITEMS.iter().enumerate() {
                     let ry = py + 6.0 + slot as f32 * row_h;
-                    if ui.hover_region == HitRegion::ActionOverflowItem(slot) {
-                        self.fill_rounded(dc, brush, px + 6.0, ry + 1.0, pw - 12.0, row_h - 2.0, 7.0, theme.overlay_hover);
+                    if ui.hover_region == HitRegion::ActionOverflowItem(slot as u8) {
+                        self.fill_rounded(dc, brush, px + 6.0, ry + 1.0, pw - 12.0, row_h - 2.0, 6.0, theme.overlay_hover);
                     }
-                    draw_icon(dc, brush, rs, ico, px + 20.0, ry + row_h * 0.5, 13.0, theme.accent, 1.3);
+                    draw_icon(dc, brush, rs, ico, px + 20.0, ry + row_h * 0.5, 12.5, theme.accent, 1.3);
                     self.draw_ui_text(dc, brush, ui_small, lbl, px + 36.0, ry, px + pw - 12.0, ry + row_h, theme.text, DWRITE_TEXT_ALIGNMENT_LEADING);
                 }
             }
@@ -1691,9 +1736,9 @@ impl ScreenPainter {
                 let px = 8.0f32.clamp(8.0, (ui.width - pw - 8.0).max(8.0));
                 let py = metrics.editor_top + 36.0;
 
-                self.fill_rounded(dc, brush, px + 2.0, py + 8.0, pw, ph, 12.0, theme.shadow);
-                self.fill_rounded(dc, brush, px, py, pw, ph, 12.0, theme.overlay_bg);
-                self.stroke_rounded(dc, brush, px, py, pw, ph, 12.0, theme.overlay_border, 1.0);
+                self.fill_soft_shadow_rounded(dc, brush, px, py, pw, ph, 12.0, 8.0);
+                self.fill_elevated_surface(dc, brush, px, py, pw, ph, 12.0, theme.overlay_bg, theme.overlay_border);
+                self.draw_top_glass_rim(dc, brush, px, py, pw, 12.0);
 
                 // Row 1: Turn off vertical tabs
                 let ry1 = py + 8.0;
@@ -2690,16 +2735,18 @@ impl ScreenPainter {
                 }
             }
             PopoverKind::ActionOverflow => {
-                let pw = 248.0;
-                let row_h = 26.0;
-                let ph = 17.0 * row_h + 12.0;
+                let pw = 258.0;
+                let row_h = 24.0;
+                let count = ACTION_OVERFLOW_ITEMS.len();
+                let ph = count as f32 * row_h + 12.0;
                 let anchor_x = if m.overflow_btn[2] > 0.0 { m.overflow_btn[0] } else { m.vault_w + 14.0 };
                 let px = anchor_x.clamp(12.0, (width - pw - 12.0).max(12.0));
-                let py = m.editor_top + m.action_bar_h + 4.0;
+                let py = (m.editor_top + m.action_bar_h + 4.0)
+                    .min((height - ph - 8.0).max(m.editor_top + 4.0));
                 if x >= px && x <= px + pw && y >= py && y <= py + ph {
                     if y >= py + 6.0 {
                         let slot = ((y - (py + 6.0)) / row_h).floor() as usize;
-                        if slot < 17 {
+                        if slot < count {
                             return Some(HitRegion::ActionOverflowItem(slot as u8));
                         }
                     }
