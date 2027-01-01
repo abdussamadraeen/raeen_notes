@@ -1505,7 +1505,7 @@ impl WindowState {
             HitRegion::VaultCard(i) | HitRegion::VaultCardPin(i) | HitRegion::VaultCardTrash(i) => { self.ui.vault.hover_card = Some(i); IDC_ARROW }
             HitRegion::VaultFolderRow(i) | HitRegion::VaultFolderRename(i) | HitRegion::VaultFolderDelete(i) => { self.ui.vault.hover_folder = Some(i); IDC_ARROW }
             HitRegion::VaultNavView(v) => { self.ui.vault.hover_nav = Some(v); IDC_ARROW }
-            HitRegion::VaultDailyNote | HitRegion::VaultSearchScopeToggle => IDC_HAND,
+            HitRegion::VaultSearchScopeToggle => IDC_HAND,
             HitRegion::StickyHeading(_) | HitRegion::GutterFold(_) => IDC_HAND,
             HitRegion::VaultSearchBox | HitRegion::VaultTaskInput => IDC_IBEAM,
             HitRegion::EditorPane(0) if self.is_rich_active() => {
@@ -7093,13 +7093,30 @@ impl WindowState {
         self.ui.vault.notes = if self.ui.vault.view == VaultView::Locked {
             self.vault.list_locked_notes()
         } else if self.ui.vault.search_query.trim().is_empty() {
-            self.vault.list_notes_in_folder(folder_ref, pinned_only, trashed_only, tag_ref, 400)
+            let mut list = self.vault.list_notes_in_folder(folder_ref, pinned_only, trashed_only, tag_ref, 400);
+            if self.ui.vault.view == VaultView::Today {
+                let today = crate::vault_painter::current_local_day();
+                list.retain(|n| {
+                    n.mtime_ms > 0
+                        && crate::vault_painter::local_day_from_epoch_ms(n.mtime_ms) >= today
+                });
+            }
+            list
         } else {
-            self.vault
+            let mut list: Vec<_> = self
+                .vault
                 .search_hybrid_filtered(&self.ui.vault.search_query, scoped_folder, pinned_only, trashed_only, false, tag_ref, 300)
                 .into_iter()
                 .map(|h| h.note)
-                .collect()
+                .collect();
+            if self.ui.vault.view == VaultView::Today {
+                let today = crate::vault_painter::current_local_day();
+                list.retain(|n| {
+                    n.mtime_ms > 0
+                        && crate::vault_painter::local_day_from_epoch_ms(n.mtime_ms) >= today
+                });
+            }
+            list
         };
         self.ui.vault.tags = self.vault.list_all_tags();
         self.ui.vault.locked_notes = self.vault.list_locked_notes();
@@ -7755,7 +7772,6 @@ impl WindowState {
                 self.ui.popover = PopoverKind::None;
                 self.create_note_from_template(slot);
             }
-            HitRegion::VaultDailyNote => self.open_daily_note(),
             HitRegion::VaultSearchScopeToggle => {
                 self.ui.vault.search_in_folder = !self.ui.vault.search_in_folder;
                 let _ = self.refresh_vault(false);
@@ -8244,11 +8260,18 @@ impl WindowState {
     }
 
     fn detach_or_close_deleted_tabs(&mut self, target: &Path, is_dir: bool) {
+        let tgt_norm = target.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+        let tgt_prefix = if tgt_norm.ends_with('\\') { tgt_norm.clone() } else { format!("{tgt_norm}\\") };
         let mut i = self.tabs.len();
         while i > 0 {
             i -= 1;
             let matches = self.tabs[i].path.as_ref().is_some_and(|p| {
-                if is_dir { p.starts_with(target) } else { p.as_path() == target }
+                let p_norm = p.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+                if is_dir {
+                    p_norm == tgt_norm || p_norm.starts_with(&tgt_prefix)
+                } else {
+                    p_norm == tgt_norm
+                }
             });
             if !matches { continue; }
             let old_id = self.tabs[i].doc_id.clone();

@@ -593,7 +593,6 @@ pub(crate) fn chrome_tooltip(reg: HitRegion) -> Option<&'static str> {
         HitRegion::FmtTable => "Insert Table…",
         HitRegion::FmtDivider => "Horizontal Line",
         HitRegion::FmtSmartFormat => "Smart Format Note (Alt+Shift+F)",
-        HitRegion::VaultDailyNote => "Today's Daily Note (Ctrl+Alt+T)",
         HitRegion::VaultSearchScopeToggle => "Toggle Search Scope (This Folder / All Notes)",
         HitRegion::FmtInsertBtn => "Insert (PDF, Photo, Voice, Sketch, Sticky)",
         HitRegion::ActionOverflowBtn => "More Formatting & Actions",

@@ -73,7 +73,7 @@ fn vtabs_inline_new_tab_y(top: f32, bottom: f32, tab_count: usize, scroll: f32) 
     }
 }
 
-fn local_day_from_epoch_ms(ms: i64) -> i64 {
+pub(crate) fn local_day_from_epoch_ms(ms: i64) -> i64 {
     // Shift UTC epoch ms by current local wall-clock offset so Today / Yesterday matches OS clock.
     let now_utc_s = (slate_core::history_tree::now_ms() / 1000) as i64;
     let (_, _, _, hh, mm) = local_now_parts();
@@ -102,13 +102,14 @@ fn note_date_bucket(mtime_ms: i64, now_day: i64) -> (&'static str, &'static str)
     }
 }
 
-fn current_local_day() -> i64 {
+pub(crate) fn current_local_day() -> i64 {
     local_day_from_epoch_ms(slate_core::history_tree::now_ms() as i64)
 }
 
 fn nav_items(ui: &UiSnapshot) -> Vec<(VaultView, IconKind, &'static str, usize)> {
     let open_tasks = ui.vault.tasks.iter().filter(|t| !t.done).count();
     let mut items = vec![
+        (VaultView::Today, IconKind::Calendar, "Today", 0),
         (VaultView::AllNotes, IconKind::Notes, "All Notes", 0),
         (VaultView::Pinned, IconKind::Pin, "Pinned", 0),
         (VaultView::Tasks, IconKind::Tasks, "Tasks", open_tasks),
@@ -378,24 +379,6 @@ impl ScreenPainter {
 
             if let (Some(ui_small), Some(ui_micro)) = (&self.ui_small_fmt.clone(), &self.ui_micro_fmt.clone()) {
                 let mut iy = top + 12.0;
-                // Quick-jump Today's Daily Note
-                if ui.hover_region == HitRegion::VaultDailyNote {
-                    self.fill_rounded(dc, brush, vx + 8.0, iy, fw - 16.0, 28.0, 7.0, theme.surface_hover);
-                }
-                draw_icon(dc, brush, rs, IconKind::Calendar, vx + 22.0, iy + 14.0, 14.0, theme.accent, 1.35);
-                self.draw_ui_text(
-                    dc,
-                    brush,
-                    ui_small,
-                    "Today",
-                    vx + 35.0,
-                    iy,
-                    vx + fw - 14.0,
-                    iy + 28.0,
-                    theme.text,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                );
-                iy += 31.0;
 
                 for (view, icon, label, count) in nav_items(ui) {
                     let active = ui.vault.view == view && (view != VaultView::Folder);
@@ -565,6 +548,7 @@ impl ScreenPainter {
 
         let heading = match ui.vault.view {
             VaultView::Trash => "Recently Deleted".to_owned(),
+            VaultView::Today => "Today".to_owned(),
             VaultView::Pinned => "Pinned".to_owned(),
             VaultView::Locked => "Locked Notes".to_owned(),
             VaultView::Folder => ui
@@ -903,6 +887,7 @@ impl ScreenPainter {
 
         let heading = match ui.vault.view {
             VaultView::Trash => "Recently Deleted".to_owned(),
+            VaultView::Today => "Today".to_owned(),
             VaultView::Pinned => "Pinned".to_owned(),
             VaultView::Locked => "Locked Notes".to_owned(),
             VaultView::Folder => ui
@@ -1311,10 +1296,6 @@ impl ScreenPainter {
             }
 
             let mut iy = m.editor_top + 12.0;
-            if y >= iy && y <= iy + 28.0 {
-                return Some(HitRegion::VaultDailyNote);
-            }
-            iy += 31.0;
             for (view, _, _, _) in nav_items(ui) {
                 if y >= iy && y <= iy + 28.0 {
                     return Some(HitRegion::VaultNavView(view));

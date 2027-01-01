@@ -62,6 +62,7 @@ pub struct FormatPainterStyle {
 pub enum VaultView {
     #[default]
     AllNotes,
+    Today,
     Folder,
     Pinned,
     Tasks,
@@ -610,7 +611,6 @@ pub enum HitRegion {
     PaletteRow(usize),
     OverlayBody,
     // Pane 1: Folders & Navigation
-    VaultDailyNote,
     VaultNavView(VaultView),
     VaultGalleryToggle,
     VaultImportPdf,
